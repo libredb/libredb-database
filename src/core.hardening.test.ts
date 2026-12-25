@@ -382,6 +382,22 @@ test("a throwing onRecovery callback does not leak the WAL file handle", () => {
   expect(closed).toBe(2);
 });
 
+test("a close() that fails while an open is refused does not mask the original error", () => {
+  const { fs, file } = faultFs();
+  file.data.push(...new TextEncoder().encode("not a database"));
+  const closeFails: FileSystem = {
+    open(path) {
+      return {
+        ...fs.open(path),
+        close() {
+          throw new Error("injected: EIO on close");
+        },
+      };
+    },
+  };
+  expect(errorFrom(() => open({ path: "wal", fs: closeFails })).code).toBe("NOT_A_DATABASE");
+});
+
 test("recovery reports a torn tail through onRecovery instead of dropping it silently", () => {
   const path = tempPath("reported");
   const db = openNode({ path });
