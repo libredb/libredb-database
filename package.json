@@ -55,10 +55,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "format": "biome format src eslint.config.js",
-    "format:fix": "biome format --write src eslint.config.js",
-    "lint": "oxlint && eslint .",
+    "typecheck": "bun scripts/check-bun-version.ts && bun check --no-script --incremental false",
+    "format": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config --check src",
+    "format:fix": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config src",
+    "lint": "bun scripts/check-bun-version.ts && bun lint --no-script && bun lint --no-script -c .oxlintrc.type-aware.json",
     "test": "bun test --coverage",
     "build": "tsc --project tsconfig.build.json",
     "compile": "bun build --compile src/cli/main.ts --outfile libredb",
@@ -80,20 +80,16 @@
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.4",
-    "@biomejs/biome": "^2.5.1",
     "@changesets/cli": "2.31.0",
     "@commitlint/cli": "21.2.0",
     "@commitlint/config-conventional": "21.2.0",
     "@secretlint/secretlint-rule-preset-recommend": "13.0.2",
     "@size-limit/preset-small-lib": "^12.1.0",
     "@types/bun": "latest",
-    "eslint": "^10.0.0",
     "knip": "^6.20.0",
-    "oxlint": "^1.71.0",
     "publint": "^0.3.21",
     "secretlint": "13.0.2",
     "size-limit": "^12.1.0",
-    "typescript": "^6.0.0",
-    "typescript-eslint": "^8.0.0"
+    "typescript": "^7.0.0"
   }
 }

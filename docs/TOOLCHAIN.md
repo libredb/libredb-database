@@ -26,15 +26,15 @@ errors in the first-pass research; the corrections are baked into the configs be
 
 | Category | Decision | Package(s) | One-line reason |
 |----------|----------|-----------|-----------------|
-| Formatter | ADOPT | `@biomejs/biome` (format-only) | Repo has no formatter today - the one unambiguous gap |
-| Linter (syntactic) | ADOPT | `oxlint` | Fast Rust linter, more correctness rules; sub-second |
-| Linter (type-aware) | KEEP (narrow) | `typescript-eslint` + `eslint` | Real TS-checker safety net for the durability core |
-| Linter (replacement) | REJECT | ~~`biome`~~ | Re-implemented inference with drift risk vs the real TS checker |
+| Formatter | ADOPT | `bun fmt` (built into Bun) | Prettier-style output, no package to install |
+| Linter (syntactic) | ADOPT | `bun lint` (built into Bun) | Reads `.oxlintrc.json`; every rule Oxlint had on is still on |
+| Linter (type-aware) | ADOPT (narrow) | `bun lint` + `.oxlintrc.type-aware.json` | The six rules ESLint ran, on Bun's own type checker |
+| Type check | ADOPT | `bun check` (built into Bun) | A port of TypeScript 7; the build still runs the real `tsc` |
 | Unused code/deps | KEEP | `knip` | Already wired into the gate |
 | Type-resolution check | ADOPT | `@arethetypeswrong/cli` | Validates shipped `.d.ts` resolve across module modes |
 | Package correctness | ADOPT | `publint` | Validates the published `exports`/`types` are consistent |
 | Bundle size budget | ADOPT | `size-limit` + `@size-limit/preset-small-lib` | Byte budget = runtime analog of the LOC discipline |
-| Build | KEEP + extend | `tsc` + `isolatedDeclarations` | No bundler needed; fast, honest `.d.ts` emit |
+| Build | KEEP + extend | `tsc` 7 + `isolatedDeclarations` | No bundler needed; fast, honest `.d.ts` emit |
 | Test runner | KEEP | `bun test` | Locked; Bun-native; DST harness depends on it |
 | Git hooks | ADOPT (zero-dep) | `.githooks/` + `core.hooksPath` | No dependency, no Bun postinstall footgun |
 | Commit quality | ADOPT | `@commitlint/cli` + `@commitlint/config-conventional` | Conventional commits feed the changelog; cz-git rejected |
@@ -60,45 +60,41 @@ These bite more than one tool and must be handled during implementation:
 - **Bun blocks postinstall by default.** This is why lefthook (downloads a Go binary via postinstall) is
   rejected in favor of the zero-dependency `.githooks` approach - no `trustedDependencies` dance, no
   silent "hooks never installed" footgun.
-- **Removing `@eslint/js`.** Once ESLint is reduced to a type-aware-only config, `@eslint/js` is unused
-  and knip will flag it - it must be removed from devDependencies.
 
 ## Adopt now (local)
 
-### Linter + formatter stack
+### Formatter, linter, type checker: Bun's built-ins
 
-Recommended stack: **Biome** (formatter only, fills the gap) + **Oxlint** (primary syntactic linter) +
-**typescript-eslint** kept as a narrow type-aware-only gate + **knip** (unchanged).
+Since December 2026 all three are commands of Bun 1.5: `bun fmt`, `bun lint` and `bun check`. They
+replaced Biome, Oxlint, and ESLint with typescript-eslint, and took 85 packages out of the lockfile.
+LibreDB Studio runs the same setup.
 
-Formatter choice (re-decided): Biome formatter over Oxfmt. The formatter is pure developer experience -
-it has no bearing on type-aware correctness or runtime reliability - so it is judged independently of
-the oxc-based linter, on maturity, IDE support, deterministic output, and long-term maintenance. On all
-four, Biome's formatter (production-ready since 2023, v2.5; first-party VS Code / JetBrains / Zed; frozen
-opinionated output) beats Oxfmt (beta, Feb 2026; "the API may shift slightly, pin versions" - a churn
-risk across upgrades). Oxfmt is faster and supports more languages, but for a database that values frozen
-output and clean diffs, a mature formatter wins. Biome is configured formatter-only (`linter` and
-`assist` disabled); all linting stays with Oxlint + typescript-eslint.
+Measured on this repo before the switch (Bun 1.5.0 against Oxlint 1.72, ESLint 10.17 and Biome 2.5):
 
-`lineWidth` is 120, not the Prettier/Biome default of 80. The 80 default is terminal-era inertia and,
-for code (scanned, not read like prose - the 50-75 char "optimal" rule is a prose-typography finding),
+- **Lint:** every rule that was active is still active, plus two new ones. A file seeded with nine kinds
+  of fault got the same nine reports from both sides.
+- **Format:** same style, same width. Four spots in three source files changed, layout only.
+- **Build output:** with the reformatting and TypeScript 7, `dist/` is the same as before, apart from two
+  lint comments that were reworded.
+
+`bun check` is a port of TypeScript 7, not `tsc` itself. The gate runs both: `bun run build` still
+compiles the shipped source with the real `tsc`, so a disagreement between the two fails the gate.
+
+The tools are part of Bun, so the Bun version decides their verdict. `format`, `lint` and `typecheck`
+therefore run `scripts/check-bun-version.ts` first, which refuses any Bun but the one `.bun-version`
+pins. It also stops an endless loop: before Bun 1.5 `bun lint` is not built in, so `bun lint --no-script`
+runs the `lint` script again.
+
+`printWidth` is 120 (`[fmt]` in `bunfig.toml`), not the default of 80. The 80 default is terminal-era
+inertia and, for code (scanned, not read like prose - the 50-75 char "optimal" rule is a prose-typography finding),
 it forces a single logical statement to fragment across lines, which the manifesto's "open code up
 rather than compress it" stance argues against. Reformatting this repo from 80 to 120 was a net -245
 lines: width-80 had over-wrapped signatures and calls that fit cleanly on one line at 120. 120 is the
 JetBrains default and the modern wide-but-still-review-friendly choice (140 was rejected: it strains
-side-by-side review and drifts furthest from the ~80-wrapped prose comments, which Biome does not reflow).
+side-by-side review and drifts furthest from the ~80-wrapped prose comments, which the formatter does
+not reflow).
 
-Why not Biome: Biome's type-aware rules use a re-implemented inference engine that its own authors say
-"cannot guarantee full coverage or alignment with TS." For a project whose ethos is reliability +
-honesty, type-aware checks on `core.ts` should use the genuine TypeScript checker. Why not
-`oxlint --type-aware` yet: it wraps `tsgolint` (tsgo), which is still alpha in mid-2026. Revisit when it
-stabilizes; at that point typescript-eslint can be retired and the stack collapses to one `oxlint` call.
-
-LibreDB-specific note: the core is synchronous - verified zero `async`/`await`/`Promise`/`any` in
-non-test `src/`. The flagship type-aware rules (promise misuse, no-unsafe-*) cannot fire today, so
-keeping typescript-eslint is cheap insurance for the guarded core and against future async drift, not a
-hot path. (This is the genuine sub-decision below: keep it, or drop ESLint entirely for now.)
-
-`.oxlintrc.json`:
+`bun lint` reads Oxlint's config format, so `.oxlintrc.json` did not change:
 ```json
 {
   "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
@@ -116,35 +112,20 @@ making those collide with the natural variable names for what they create - shad
 not a bug, and correctness is guarded by tsc + tests. `oxc/approx-constant` is off because it
 false-flags `3.14` used as plain test data as an approximation of `Math.PI`.
 
-`eslint.config.js` (reduced to type-aware only; **corrected** to register the TS parser - the first-pass
-config omitted it and would have failed to parse every `.ts` file):
-```js
-import tseslint from "typescript-eslint";
+`.oxlintrc.type-aware.json` holds the six type-aware rules ESLint ran: `no-floating-promises`,
+`no-misused-promises`, `await-thenable`, `switch-exhaustiveness-check`, `no-unnecessary-condition` (a
+warning) and `restrict-template-expressions` (numbers allowed). It is a second `bun lint` run with a config
+of its own, because turning type-aware linting on in `.oxlintrc.json` would also enable every other
+type-aware rule of its categories.
 
-export default tseslint.config(
-  { ignores: ["dist/**", "coverage/**", "node_modules/**", ".remember/**", "eslint.config.js"] },
-  {
-    files: ["src/**/*.ts"],
-    extends: [tseslint.configs.base], // registers tseslint.parser (the omitted piece)
-    languageOptions: {
-      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
-    },
-    rules: {
-      "@typescript-eslint/no-floating-promises": "error",
-      "@typescript-eslint/no-misused-promises": "error",
-      "@typescript-eslint/await-thenable": "error",
-      "@typescript-eslint/switch-exhaustiveness-check": "error",
-      "@typescript-eslint/no-unnecessary-condition": "warn",
-      "@typescript-eslint/restrict-template-expressions": ["error", { "allowNumber": true }]
-    },
-  },
-);
-```
+LibreDB-specific note: the core is synchronous - verified zero `async`/`await`/`Promise`/`any` in
+non-test `src/`. The promise rules cannot fire today, so they are cheap insurance against future async
+drift, not a hot path.
 
-Scripts: `"format": "biome format src eslint.config.js"`, `"format:fix": "biome format --write src eslint.config.js"`, `"lint": "oxlint && eslint ."`. A `biome.json` enables the formatter only (`linter` and `assist` disabled).
-Remove `@eslint/js` from devDependencies.
-
-Packages: `oxlint@^1.71`, `@biomejs/biome@^2.5` (formatter only), `typescript-eslint@^8.0`, `eslint@^10.0`.
+Scripts, after the version check: `format` is `bun fmt --no-script --no-config --check src`, `format:fix` is
+the same without `--check`, `lint` is `bun lint --no-script` and then the same with
+`-c .oxlintrc.type-aware.json`, and `typecheck` is `bun check --no-script --incremental false`.
+`--no-script` runs the built-in even when package.json has a script of the same name.
 
 ### Packaging correctness: attw + publint
 
@@ -214,11 +195,14 @@ not the base `tsconfig.json` (which has `noEmit: true` and would error TS5069). 
 `bun run build` enforces explicit export types, not `bun run typecheck`. Expect one TS9010 at
 `src/lens/catalog.ts:45` needing an explicit return-type annotation.
 
+`bun build` was measured as a replacement and cannot take over: with `--no-bundle` it leaves the `.ts`
+import specifiers in the emitted `.js`, and bundling would change the one-to-one file layout.
+
 ### Reproducible environment
 
 Deliberately tiny, as implemented: `.editorconfig` (2-space, LF, UTF-8, final newline, trim trailing
 whitespace; markdown exempted from the trim since hard breaks use trailing spaces); `.bun-version`
-pinning the toolchain to `1.3.14` (corepack does NOT support Bun, so a `packageManager` field is omitted
+pinning the toolchain to `1.5.0` (corepack does NOT support Bun, so a `packageManager` field is omitted
 - it would be a false signal); `bunfig.toml [install] exact = true` for reproducible installs. The CI
 workflows read `.bun-version` via `setup-bun`'s `bun-version-file`.
 
@@ -311,7 +295,7 @@ contributor fixes by editing the title - no force-push.)
 
 A git-tracked `.githooks/` directory wired via `git config core.hooksPath .githooks`, set by a
 `prepare` script. No dependency, no Bun postinstall issue. Hooks: `commit-msg` runs commitlint;
-`pre-commit` runs `secretlint` + `biome format` (fast); `pre-push` runs the full `bun run gate` + `bun audit`.
+`pre-commit` runs `secretlint` + `bun fmt --check` (fast); `pre-push` runs the full `bun run gate` + `bun audit`.
 lefthook is the documented upgrade path if parallelism / staged-file scoping is ever needed.
 
 ### Release: Changesets
@@ -420,9 +404,12 @@ enabled later if the project wants a stronger posture):
 ## Rejected
 
 - **vitest** - `bun test` is locked (DESIGN 6.4); vitest adds a dependency and steps back from Bun-native.
-- **Biome** - re-implemented type inference with acknowledged drift risk vs the real TS checker.
+- **Biome, Oxlint, ESLint + typescript-eslint** - used until December 2026, then replaced by Bun's built-ins.
 - **cz-git** - interactive commit ceremony, against "fast at the edges."
-- **Bundlers (tsdown/tsup/bunup)** - no multi-format / treeshake / dual-CJS problem to solve; tsc is honest.
+- **Bundlers (tsdown/tsup/bunup, `bun build`)** - no multi-format / treeshake / dual-CJS problem to solve; tsc is honest.
+- **`bun compile` for the release binaries** - experimental, and it cannot cross-compile, while the release
+  job builds five targets on one Linux runner. Worth another look once it is stable: on linux-x64 the CLI
+  came out at 70 MB, against 154 MB from `bun build --compile`.
 - **lefthook** - the zero-dependency `.githooks` approach is more aligned and avoids the Bun postinstall footgun.
 
 ## Security finding (act during implementation)
@@ -445,4 +432,5 @@ Each phase ended green through the gate, committed individually.
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.
 8. **License (done):** runtime-only tripwire via `scripts/license-check.sh` (bunx, no devDependency).
 9. **Release (done):** changesets init + config + first changeset (Node 22 / ES2024 / sideEffects, patch).
+10. **Bun built-ins (done):** `bun fmt`, `bun lint` and `bun check` replace Biome, Oxlint and ESLint; Bun 1.5.0, TypeScript 7.
 10. **CI (done):** `ci.yml` + `sonarcloud.yml` + `publish.yml` committed, SHA-pinned, and now live on GitHub; Dependabot was added afterwards (`.github/dependabot.yml`), optional security workflows remain deferred (see "Deliberately NOT added now").

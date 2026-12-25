@@ -17,6 +17,11 @@ coveragePathIgnorePatterns = ["src/cli/main.ts"]
 # src/coverage-gate.test.ts proves that the threshold really fails a run.
 coverageThreshold = { lines = 1.0, functions = 1.0, statements = 1.0 }
 
+[fmt]
+# bun run format. This is the whole configuration: the script passes --no-config,
+# so no .editorconfig or Prettier file can change the verdict.
+printWidth = 120
+
 [install]
 # Pin exact versions on `bun add` for reproducible installs. The lockfile
 # already locks the resolved tree; this keeps package.json ranges exact too.
