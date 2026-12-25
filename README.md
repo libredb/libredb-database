@@ -155,11 +155,12 @@ npx libredb import data.libredb seed.json # bulk-set from a JSON object, atomica
 
 Read commands open the file read-only, so inspection never mutates it. Write commands take an
 advisory `<path>.lock` to refuse a second concurrent writer. A lock left by a writer that crashed on
-the same host is reclaimed automatically — no flag needed. Use `--force` only for a lock whose
-holder cannot be verified (an anonymous lock or one written on another host); it refuses a holder
-that is verifiably alive, so it cannot knowingly admit two live writers. The remaining risk is the
-unverifiable case: a live writer on another machine sharing the file can still be forced past, which
-can corrupt the file.
+the same host is reclaimed automatically, with no flag needed, and so is one left in a container that
+was killed and restarted. Use `--force` only for a lock whose holder cannot be verified (an anonymous
+lock, or one written on another host or in another container); it refuses a holder that is verifiably
+alive, so it cannot knowingly admit two live writers. The remaining risk is the unverifiable case: a
+live writer on another machine or in another container sharing the file can still be forced past,
+which can corrupt the file.
 
 Prefer a standalone binary with no Node or Bun installed? Each release attaches self-contained
 executables (Linux and macOS on x64 and arm64; Windows on x64) with `.sha256` checksums on its

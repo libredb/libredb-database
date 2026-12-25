@@ -15,7 +15,15 @@ import { join } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { LibreDbError } from "../core.ts";
-import { forceUnlock, fsyncDirectoryOf, isStaleLock, LOCK_SENTINEL, nodeFileSystem } from "./node-fs.ts";
+import {
+  containerOf,
+  forceUnlock,
+  fsyncDirectoryOf,
+  isStaleLock,
+  LOCK_SENTINEL,
+  nodeFileSystem,
+  startOf,
+} from "./node-fs.ts";
 
 const dirs: string[] = [];
 const tempPath = (name: string): string => {
@@ -325,6 +333,96 @@ test("isStaleLock: ONLY a verifiably dead holder is stale", () => {
   expect(isStaleLock(lockPath)).toBe(false);
   writeFileSync(lockPath, "not a lock at all");
   expect(isStaleLock(lockPath)).toBe(false);
+});
+
+// --- a pid names a process only within one container and one run ---
+
+/** The lock this process takes, read back from a real lock() call: the format as written, not as retyped here. */
+function ownLock(): string {
+  const path = tempPath("own");
+  const release = nodeFileSystem().lock?.(path) as () => void;
+  const contents = readFileSync(`${path}.lock`, "utf8");
+  release();
+  return contents;
+}
+
+/** `ownLock()` with one line replaced, as another holder would have written it. */
+function lockWith(line: number, value: string): string {
+  const lines = ownLock().split("\n");
+  lines[line] = value;
+  return lines.join("\n");
+}
+const PID = 1;
+const STARTED = 4;
+const CONTAINER = 5;
+
+// Linux tells when a process started and which container it runs in; elsewhere both lines are empty and the pid
+// alone decides, as it did before they existed.
+const onLinux = test.if(existsSync("/proc/self/stat"));
+
+onLinux("a lock an earlier process with our own pid left is reclaimed", () => {
+  // A container restarts with the same host name and hands out the same pids, so after a SIGKILL the leftover lock
+  // names the very process that finds it. That process did not take it: its start time says so.
+  const path = tempPath("db");
+  writeFileSync(`${path}.lock`, lockWith(STARTED, "an-earlier-boot 1"));
+  const release = nodeFileSystem().lock?.(path) as () => void;
+  expect(readFileSync(`${path}.lock`, "utf8")).not.toContain("an-earlier-boot");
+  release();
+  expect(existsSync(`${path}.lock`)).toBe(false);
+});
+
+onLinux("a lock whose pid now belongs to an unrelated process is reclaimed", () => {
+  // Pid 1 always runs and is never the holder here: a reused pid is not a live holder.
+  const path = tempPath("db");
+  const lines = lockWith(STARTED, "an-earlier-boot 1").split("\n");
+  lines[PID] = "1";
+  writeFileSync(`${path}.lock`, lines.join("\n"));
+  expect(isStaleLock(`${path}.lock`)).toBe(true);
+});
+
+onLinux("a holder in another container is never judged by its pid", () => {
+  // Two containers on the host's network share its host name, and each has its own pid 1: neither "no such pid" nor
+  // "started at another time" says anything about a process this container cannot see.
+  const path = tempPath("db");
+  const elsewhere = lockWith(CONTAINER, "/var/lib/docker/containers/another/hostname").split("\n");
+  elsewhere[STARTED] = "an-earlier-boot 1";
+  for (const pid of [String(process.pid), String(DEAD_PID)]) {
+    elsewhere[PID] = pid;
+    writeFileSync(`${path}.lock`, elsewhere.join("\n"));
+    let caught: unknown;
+    try {
+      nodeFileSystem().lock?.(path);
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as LibreDbError).code).toBe("LOCKED");
+  }
+  forceUnlock(path); // the explicit escape hatch for a holder nobody here can probe
+  expect(existsSync(`${path}.lock`)).toBe(false);
+});
+
+test("containerOf() reads the container's id from its /etc/hostname mount, and nothing outside one", () => {
+  // Two lines as Docker mounts them, ids shortened: the same path after a restart, another one per container.
+  const inDocker = [
+    "843 790 0:71 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+    "856 790 259:10 /var/lib/docker/containers/c014ee81/hostname /etc/hostname rw,relatime - ext4 /dev/nvme0n1p10 rw",
+    "",
+  ].join("\n");
+  expect(containerOf(inDocker)).toBe("/var/lib/docker/containers/c014ee81/hostname");
+  expect(containerOf("22 1 259:8 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p8 rw\n")).toBe("");
+  expect(containerOf("")).toBe(""); // no /proc: macOS, Windows
+});
+
+test("startOf() counts fields past a command name that holds spaces and parentheses", () => {
+  const after = Array.from({ length: 49 }, (_, i) => String(i + 3)); // field n holds the number n
+  expect(startOf(7, `7 (a b) (c) ${after.join(" ")}`)).toEndWith(" 22");
+  expect(startOf(7, "")).toBe("");
+});
+
+test("our own live lock is not stale, however it was read", () => {
+  const path = tempPath("db");
+  writeFileSync(`${path}.lock`, ownLock());
+  expect(isStaleLock(`${path}.lock`)).toBe(false);
 });
 
 // --- forceUnlock: the CLI's --force ---

@@ -41,12 +41,56 @@ import { LibreDbError, type FileSystem } from "../core.ts";
  * tell a real lock from an unrelated file that merely shares the name. */
 export const LOCK_SENTINEL = "libredb-lock";
 
-/** What a lock file records about its holder. `pid`/`host` let a later opener
- * detect a stale lock (the holder died); `nonce` proves ownership on release. */
+/** What a lock file records about its holder. The other fields let a later
+ * opener detect a stale lock (the holder died); `nonce` proves ownership on
+ * release. */
 interface LockOwner {
   readonly pid: number;
   readonly host: string;
   readonly nonce: string;
+  /** When that pid's process started (see {@link startOf}); "" when unknown. */
+  readonly started: string;
+  /** The container it runs in (see {@link containerOf}); undefined in a lock
+   * that 0.2.x or older wrote, which records neither. */
+  readonly container: string | undefined;
+}
+
+/** The text of a Linux /proc file, or "" where there is none to read: another
+ * platform, or the entry of a process that is gone. */
+function readProc(file: string): string {
+  try {
+    return readFileSync(`/proc/${file}`, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * When process `pid` started: the machine's boot and the clock tick since it, or
+ * "" where the platform does not say. A pid is reused, a (pid, start) pair is
+ * not. In a container reuse is the rule, not the exception: killed and
+ * restarted, it hands its first process pid 1 again, which then finds its
+ * predecessor's lock naming its own pid. Exported, like its input, for the tests.
+ */
+export function startOf(pid: number, stat: string = readProc(`${pid}/stat`)): string {
+  if (stat === "") return "";
+  // Field 2 is the command name in parentheses and may itself hold spaces and
+  // parentheses, so count from the LAST one: the start is field 22, 20th after.
+  const tick = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  return `${readProc("sys/kernel/random/boot_id").trim()} ${tick}`;
+}
+
+/**
+ * The container this process runs in: the file its runtime mounts as
+ * /etc/hostname, whose path on the machine carries the container's id. It
+ * survives a restart, and it tells apart two containers that share a host name
+ * (`--network host` gives both the machine's). "" outside a container. Exported,
+ * like its input, for the tests.
+ */
+export function containerOf(mountinfo: string = readProc("self/mountinfo")): string {
+  // A line's 4th field is the mounted file's own path, its 5th where it appears.
+  const lines = mountinfo.split("\n").map((line) => line.split(" "));
+  return lines.find((fields) => fields[4] === "/etc/hostname")?.[3] ?? "";
 }
 
 /** Parse a lock file's contents. Returns undefined for an empty file or a
@@ -56,7 +100,7 @@ interface LockOwner {
  * ("libredb-locksmith...") is foreign, not ours. */
 function parseLock(contents: string): LockOwner | undefined | null {
   if (contents === "") return undefined; // a create interrupted before the write
-  const [first, pid, host, nonce] = contents.split("\n");
+  const [first, pid, host, nonce, started = "", container] = contents.split("\n");
   if (first !== LOCK_SENTINEL) return null; // not ours
   if (pid === undefined || host === undefined || nonce === undefined || nonce === "") {
     return undefined; // sentinel-only legacy lock: ours, but anonymous
@@ -67,21 +111,26 @@ function parseLock(contents: string): LockOwner | undefined | null {
   // Unparseable owner info downgrades to anonymous: never auto-stale.
   const parsedPid = Number(pid);
   if (!Number.isInteger(parsedPid) || parsedPid <= 0) return undefined;
-  return { pid: parsedPid, host, nonce };
+  return { pid: parsedPid, host, nonce, started, container };
 }
 
-/** Can the process behind `owner` be probed on THIS host, and is it alive?
- * "verified dead" means same host and signal-0 says the pid is gone; a holder
- * on another host is never verifiable either way. */
+/** Can the process behind `owner` be probed from HERE, and is it alive?
+ * "verified dead" means same host, same container, and either signal-0 says the
+ * pid is gone or the pid now belongs to a process that started at another time;
+ * a holder on another host, or in another container, whose pids are numbered
+ * apart from ours, is never verifiable either way. */
 function livenessOf(owner: LockOwner): "alive" | "dead" | "unverifiable" {
   if (owner.host !== hostname()) return "unverifiable";
+  if (owner.container !== undefined && owner.container !== containerOf()) return "unverifiable";
   try {
     process.kill(owner.pid, 0); // signal 0: existence probe, no signal sent
-    return "alive";
   } catch (error) {
-    // ESRCH: no such process (dead). EPERM: exists but not ours (alive).
-    return (error as { code?: string }).code === "EPERM" ? "alive" : "dead";
+    // ESRCH: no such process (dead). EPERM: exists but not ours.
+    if ((error as { code?: string }).code !== "EPERM") return "dead";
   }
+  const started = startOf(owner.pid);
+  if (owner.started !== "" && started !== "" && owner.started !== started) return "dead";
+  return "alive";
 }
 
 /**
@@ -272,7 +321,8 @@ export function nodeFileSystem(): FileSystem {
     lock(path) {
       const lockPath = `${path}.lock`;
       const nonce = randomBytes(8).toString("hex");
-      const contents = `${LOCK_SENTINEL}\n${process.pid}\n${hostname()}\n${nonce}\n`;
+      const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
+      const contents = `${owner.join("\n")}\n`;
       // Two attempts: the second runs only after a stale lock (a crashed
       // holder's leftover) was reclaimed. A live holder never yields.
       for (let attempt = 0; attempt < 2; attempt++) {

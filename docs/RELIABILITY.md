@@ -22,7 +22,12 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. A lock whose holder is verifiably dead is
-  reclaimed automatically.
+  reclaimed automatically. A pid alone does not verify that, because pids are reused (a container
+  killed and restarted hands out the same ones), so on Linux the lock also records when the holder
+  started, and in which container: the same pid with another start is a dead holder, and a holder in
+  another container is never judged by its pid. A container that crashed and was then *replaced* (not
+  restarted) leaves a lock nobody can verify: make sure nothing else has the file open, then remove
+  the `.lock` file, or let the CLI's `--force` do it.
 - **A file that is not a LibreDB database is refused, untouched.** New databases carry an `LRDB`
   magic/version header; a foreign file (a typo'd path) throws `code: "NOT_A_DATABASE"` and is left
   byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path.
