@@ -72,7 +72,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
           // write would persist a torn record while fsync reports success. This
           // mirrors the node-fs adapter's writeSync loop.
           const base = handle.getSize();
-          for (let written = 0; written < data.length; ) {
+          for (let written = 0; written < data.length;) {
             written += handle.write(data.subarray(written), { at: base + written });
           }
         },
