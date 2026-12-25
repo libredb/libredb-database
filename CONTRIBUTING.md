@@ -30,7 +30,7 @@ If you are new, the edges are the best place to start.
 ## Getting set up
 
 LibreDB uses [Bun](https://bun.com) as its runtime, package manager, and test runner. The version is
-pinned in `.bun-version`.
+pinned in `.bun-version`, and the gate refuses any other.
 
 ```sh
 bun install
@@ -43,9 +43,9 @@ bun run gate
 typecheck -> format -> lint -> knip -> build -> size -> test
 ```
 
-- **typecheck** — `tsc --noEmit`.
-- **format** — Biome (formatter only). Run `bun run format:fix` to apply.
-- **lint** — Oxlint plus a narrow type-aware typescript-eslint pass.
+- **typecheck** — `bun check`.
+- **format** — `bun fmt`. Run `bun run format:fix` to apply.
+- **lint** — `bun lint`, plus a narrow type-aware pass.
 - **knip** — no unused files, exports, or dependencies.
 - **build** — `tsc` emits `dist/` with isolated declarations.
 - **size** — byte budgets on the shipped entries, public and browser (`.size-limit.json`); a heavy

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
+  // The type-aware pass: six rules that need the type checker. It is a config of its own because
+  // turning typeAware on in .oxlintrc.json would also enable every other type-aware rule of the
+  // categories that file turns on. The promise rules are near no-ops today (the core is
+  // synchronous) but cost nothing and guard against future async drift.
+  "plugins": ["typescript"],
+  "categories": { "correctness": "off", "suspicious": "off", "perf": "off", "pedantic": "off", "style": "off" },
+  "options": { "typeAware": true },
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/no-unnecessary-condition": "warn",
+    "typescript/restrict-template-expressions": ["error", { "allowNumber": true }]
+  },
+  "ignorePatterns": ["dist/**", "coverage/**", "node_modules/**", ".remember/**"]
+}

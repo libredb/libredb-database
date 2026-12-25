@@ -76,7 +76,7 @@ function matchesType(value: string | number | boolean | object, type: ColumnType
       // typeof null === "object" at runtime, so this null guard is real
       // defensive validation even though the static Row type excludes null:
       // a JS caller (no TypeScript) can still pass null into a column.
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+      // oxlint-disable-next-line typescript/no-unnecessary-condition
       return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 }
