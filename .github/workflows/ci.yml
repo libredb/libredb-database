@@ -31,10 +31,6 @@ jobs:
       # Dependency audit: kept out of the inner `gate` (which stays offline) and
       # run here + in the pre-push hook, where network access is expected. Uses
       # `bun run audit` so CI and the hook share one ignore policy (package.json).
-      # Documented exception: GHSA-h67p-54hq-rp68 (js-yaml moderate ReDoS) — a
-      # dev-only transitive dep (changesets -> @manypkg/get-packages ->
-      # read-yaml-file@1 -> js-yaml@3), never shipped (zero runtime deps), with no
-      # upstream fix yet. Remove the --ignore once @manypkg bumps read-yaml-file.
       - id: audit
         run: bun run audit
       # License tripwire: gates only RUNTIME deps (zero today). Fails if a
