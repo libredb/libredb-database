@@ -13,7 +13,9 @@ coverageSkipTestFiles = true
 coveragePathIgnorePatterns = ["src/cli/main.ts"]
 # Start at 100% and hold it. When the kernel lands this stays the bar for core.ts.
 # Bun enforces line/function/statement (not branch); all three held at 100%.
-coverageThreshold = { line = 1.0, function = 1.0, statement = 1.0 }
+# The keys are plural. Bun ignores an unknown key without a warning, so
+# src/coverage-gate.test.ts proves that the threshold really fails a run.
+coverageThreshold = { lines = 1.0, functions = 1.0, statements = 1.0 }
 
 [install]
 # Pin exact versions on `bun add` for reproducible installs. The lockfile

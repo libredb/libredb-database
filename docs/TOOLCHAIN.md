@@ -342,6 +342,8 @@ Kept out of the gate (release-phase tool); knip's changesets plugin counts the C
 Coverage is enforced locally by Bun's own `coverageThreshold` (bunfig.toml): **line, function, and
 statement are held at 100%** and `bun test` (hence the gate) fails below. That is the local coverage
 gate - no Sonar-style tool is needed for enforcement; the threshold is stricter than most Sonar gates.
+The keys are plural (`lines`, `functions`, `statements`). Bun ignores an unknown key without a warning,
+so `src/coverage-gate.test.ts` proves that a run below the threshold really fails.
 
 **Branch coverage is a known gap, and Monocart Coverage Reports (MCR) does NOT close it for Bun.**
 Verified empirically on Bun 1.3.14: a deliberately uncovered inline branch (`x > 0 ? 1 : 2`, tested only

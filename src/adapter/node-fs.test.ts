@@ -268,6 +268,22 @@ test("a lock that turns out live at claim time (the reclaim race) is put back an
   }
 });
 
+test("a lock that cannot be claimed is left in place and the failure surfaces unchanged", () => {
+  // The claim renames the lock to a longer name. With a lock name this close to the 255-byte limit
+  // that rename fails for every user; a permission error would not fail under root.
+  const path = tempPath("d".repeat(245));
+  const lockPath = `${path}.lock`;
+  writeFileSync(lockPath, deadLock());
+  let caught: unknown;
+  try {
+    forceUnlock(path);
+  } catch (error) {
+    caught = error;
+  }
+  expect((caught as { code?: string }).code).toBe("ENAMETOOLONG");
+  expect(readFileSync(lockPath, "utf8")).toBe(deadLock());
+});
+
 test("release() does not delete a lock someone else re-acquired after a force", () => {
   const path = tempPath("db");
   const fs = nodeFileSystem();
