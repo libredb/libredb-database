@@ -43,6 +43,14 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   old recovery cannot recognize the header). Never downgrade past this version with live data; back up
   first. Also: a headerless legacy file whose only record is torn now refuses to open (it is
   indistinguishable from a foreign file); 0.1.3 opened it as empty.
+- **Compaction never puts the log at risk.** `compact()` writes the live data to a second file,
+  `<path>.libredb-compact`, fsyncs it, and only then renames it over the log, so a crash at any moment
+  leaves the old log or the new one, each complete. If writing fails (a full disk), the error
+  surfaces, the second file is removed and the database goes on with the log it had; if the rename
+  fails, the database latches like after a failed commit. A crash can leave the second file behind:
+  the next compaction replaces it, and deleting it is always safe. A log that something else replaced
+  while the database was open (a restored backup, a sync tool) is not overwritten: `compact()`
+  refuses.
 - **A short read is an IO fault, not missing data.** If the filesystem returns fewer bytes than the
   file holds, recovery throws (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail
   and truncating committed transactions.
@@ -71,6 +79,10 @@ and the database latches instead of appending past damage. A separate seeded fuz
 and values (the full byte alphabet, empty and multi-KB payloads) through commit/crash/recovery and
 asserts the recovered store is exactly the model and strictly sorted.
 
+Compaction is the one operation that replaces the log instead of appending to it, so it is tortured
+exhaustively rather than at one seeded point: for every seed, power is lost in the middle of each
+write the rewrite does, one run per write, and what reopens must be exactly the committed state.
+
 ## Running it
 
 The DST suite runs as part of the normal gate:
@@ -84,6 +96,7 @@ Run a longer soak by raising the seed count (and optionally the base seed):
 ```sh
 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
+LIBREDB_DST_SEEDS=5000 bun test src/sim/compact.test.ts   # the same for compaction
 ```
 
 ## Replaying a failure

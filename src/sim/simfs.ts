@@ -19,8 +19,11 @@
  * only ever damage the last, un-fsync'd record, so recovery can trust every
  * record up to the first torn/corrupt one. Everything is driven by a seeded
  * PRNG, so any failure is replayable byte-for-byte from its seed.
+ *
+ * A file that is to replace another (compaction) has the same two pools and no
+ * path until its commit(), so one put in place without an fsync is torn too.
  */
-import type { FileSystem, WalFile } from "../core.ts";
+import type { FileSystem, RewriteFile, WalFile } from "../core.ts";
 import { mulberry32 } from "./prng.ts";
 
 /** The persisted state of one simulated file: fsync'd bytes plus the not-yet
@@ -50,6 +53,9 @@ export class SimFS implements FileSystem {
   /** When set, the NEXT fsync throws — the bytes stay pending (not durable),
    * modelling a durability point that failed after the write. */
   private fsyncErrorArmed = false;
+  /** Writes (append, fsync, commit) left before the power goes; see
+   * {@link SimFS.cutPowerAfter}. */
+  private writesLeft = Infinity;
 
   constructor(seed: number) {
     this.random = mulberry32(seed);
@@ -61,12 +67,16 @@ export class SimFS implements FileSystem {
       file = { durable: [], pending: [] };
       this.files.set(path, file);
     }
-    const f = file;
+    return this.handle(path, file);
+  }
+
+  private handle(path: string, f: SimFile): WalFile {
     return {
       size: () => f.durable.length + f.pending.length,
       read: (offset, length) => this.readFrom(f, offset, length),
       append: (b) => {
-        if (this.appendErrorArmed) {
+        const cut = this.powerFails();
+        if (cut || this.appendErrorArmed) {
           this.appendErrorArmed = false;
           // A STRICT prefix, never the full record. kept may be ZERO — a
           // failure before any byte reached the disk is as real an ENOSPC
@@ -75,11 +85,13 @@ export class SimFS implements FileSystem {
           // tear, is pinned separately in core.hardening.test.ts.)
           const kept = Math.floor(this.random() * b.length);
           for (const byte of b.subarray(0, kept)) f.pending.push(byte);
-          throw new Error("simfs: injected append fault (ENOSPC)");
+          throw new Error(cut ? "simfs: the power went" : "simfs: injected append fault (ENOSPC)");
         }
         for (const byte of b) f.pending.push(byte);
       },
       fsync: () => {
+        // Cut short, it leaves the bytes pending: any prefix may have got there.
+        if (this.powerFails()) throw new Error("simfs: the power went");
         if (this.fsyncErrorArmed) {
           this.fsyncErrorArmed = false;
           throw new Error("simfs: injected fsync fault (EIO)");
@@ -91,7 +103,37 @@ export class SimFS implements FileSystem {
       // A real close() does NOT make pending bytes durable; only fsync does.
       // The pools persist on the SimFS across close/reopen, like a real file.
       close: () => {},
+      rewrite: () => this.rewrite(path),
     };
+  }
+
+  private rewrite(path: string): RewriteFile {
+    const fresh: SimFile = { durable: [], pending: [] };
+    return {
+      ...this.handle(path, fresh),
+      commit: () => {
+        // One step, as the seam promises: cut short, it has happened or it has not.
+        const cut = this.powerFails();
+        if (!cut || this.random() < 0.5) this.files.set(path, fresh);
+        if (cut) throw new Error("simfs: the power went");
+      },
+    };
+  }
+
+  /**
+   * Let `writes` more writes (append, fsync, commit) complete and cut the power
+   * in the middle of the next one: it does a seeded part of its work and throws.
+   * Every later one throws and does nothing, until {@link SimFS.crash} settles
+   * what the disk holds and the power is back.
+   */
+  cutPowerAfter(writes: number): void {
+    this.writesLeft = writes;
+  }
+
+  /** Count one write down; true when the power goes in the middle of it. */
+  private powerFails(): boolean {
+    if (this.writesLeft < 0) throw new Error("simfs: there is no power");
+    return this.writesLeft-- === 0;
   }
 
   /** Arm a one-shot append fault: the next {@link WalFile.append} persists a
@@ -117,6 +159,7 @@ export class SimFS implements FileSystem {
    * (it is what survived); the rest is gone.
    */
   crash(): void {
+    this.writesLeft = Infinity;
     for (const f of this.files.values()) {
       const kept = Math.floor(this.random() * (f.pending.length + 1));
       f.durable = f.durable.concat(f.pending.slice(0, kept));

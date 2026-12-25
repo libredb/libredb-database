@@ -8,13 +8,26 @@
  * a second writer into a loud LOCKED error. Both are pinned here, alongside the
  * read/append/truncate mechanics the WAL drives.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 
-import { LibreDbError } from "../core.ts";
+import { LibreDbError, type RewriteFile, type WalFile } from "../core.ts";
 import {
   containerOf,
   forceUnlock,
@@ -112,6 +125,118 @@ test("fsyncDirectoryOf fsyncs an existing parent directory without error", () =>
   const path = tempPath("synced");
   writeFileSync(path, "x");
   expect(() => fsyncDirectoryOf(path)).not.toThrow();
+});
+
+// --- replacing the file (compaction) ---
+
+const bytes = (contents: string): Uint8Array => new TextEncoder().encode(contents);
+const rewrite = (file: WalFile): RewriteFile => (file.rewrite as () => RewriteFile)();
+
+/** Go through a whole replacement the way the kernel does. */
+const replaceWith = (file: WalFile, contents: string): RewriteFile => {
+  const fresh = rewrite(file);
+  fresh.append(bytes(contents));
+  fresh.fsync();
+  file.close();
+  fresh.commit();
+  return fresh;
+};
+
+test("commit() puts the new file at the path with the old one's permissions, and leaves nothing beside it", () => {
+  for (const mode of [0o600, 0o666]) {
+    const path = tempPath("db");
+    const file = nodeFileSystem().open(path);
+    chmodSync(path, mode);
+    file.append(bytes("old contents"));
+    const fresh = rewrite(file);
+    fresh.append(bytes("new"));
+    fresh.fsync();
+    expect(readFileSync(path, "utf8")).toBe("old contents"); // untouched until commit()
+    file.close();
+    fresh.commit();
+    fresh.append(bytes(", and on")); // the handle is the file's from here on
+    expect(fresh.read(0, 100)).toEqual(bytes("new, and on"));
+    replaceWith(fresh, "newer").close(); // and can be replaced in its turn
+    expect(readFileSync(path, "utf8")).toBe("newer");
+    expect(statSync(path).mode & 0o777).toBe(mode);
+    expect(readdirSync(dirname(path))).toEqual(["db"]);
+  }
+});
+
+test("closing a rewrite before commit() discards it and leaves the file as it is", () => {
+  const path = tempPath("db");
+  const file = nodeFileSystem().open(path);
+  file.append(bytes("old contents"));
+  const fresh = rewrite(file);
+  fresh.append(bytes("half of a ne"));
+  fresh.close();
+  file.append(bytes(", and on"));
+  file.close();
+  expect(readFileSync(path, "utf8")).toBe("old contents, and on");
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
+});
+
+test("what a crash left of an earlier rewrite is not carried into the next one", () => {
+  const path = tempPath("db");
+  const file = nodeFileSystem().open(path);
+  rewrite(file).append(bytes("half of a ne")); // never closed, as when the process is killed
+  expect(readdirSync(dirname(path)).sort()).toEqual(["db", "db.libredb-compact"]);
+  replaceWith(file, "new").close();
+  expect(readFileSync(path, "utf8")).toBe("new");
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
+});
+
+test("a file opened through a symbolic link is replaced where it lies, and the link stays", () => {
+  const path = tempPath("db");
+  const link = join(dirname(path), "link");
+  writeFileSync(path, "old contents");
+  symlinkSync("db", link);
+  replaceWith(nodeFileSystem().open(link), "new").close();
+  expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  expect(readFileSync(path, "utf8")).toBe("new");
+});
+
+test("a relative path means the file it named when it was opened, not where the process is by now", () => {
+  const [here, there] = [tempPath("db"), tempPath("db")];
+  writeFileSync(here, "ours");
+  writeFileSync(there, "another database");
+  const cwd = process.cwd();
+  try {
+    process.chdir(dirname(here));
+    const file = nodeFileSystem().open("db");
+    process.chdir(dirname(there));
+    replaceWith(file, "ours, new").close();
+  } finally {
+    process.chdir(cwd);
+  }
+  expect(readFileSync(here, "utf8")).toBe("ours, new");
+  expect(readFileSync(there, "utf8")).toBe("another database");
+});
+
+test("a file put in the opened one's place meanwhile is not ours to replace", () => {
+  // What a restored backup or a sync tool does: rename another file over a live database.
+  const path = tempPath("db");
+  const file = nodeFileSystem().open(path);
+  const restored = join(dirname(path), "restored");
+  writeFileSync(restored, "a backup somebody restored");
+  renameSync(restored, path);
+  expect(() => rewrite(file)).toThrow(/replaced/);
+  expect(readFileSync(path, "utf8")).toBe("a backup somebody restored");
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
+  file.close();
+});
+
+test("a commit() that fails leaves what is at the path, and close() still discards the new file", () => {
+  const path = tempPath("db");
+  const file = nodeFileSystem().open(path);
+  const fresh = rewrite(file);
+  file.close();
+  rmSync(path);
+  mkdirSync(path); // a file cannot be renamed over a directory
+  expect(() => fresh.commit()).toThrow();
+  fresh.close();
+  expect(statSync(path).isDirectory()).toBe(true);
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
 });
 
 // --- the exclusive open lock ---

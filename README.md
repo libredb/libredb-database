@@ -299,8 +299,9 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
   quadratic in store size and will look hung on large seeds. **Wrap bulk loads in one `transact()`**
   (or use `libredb import`, which already does): one copy, one fsync, one record for the whole batch.
 - **No secondary indexes**: a `find`/`where` is an O(n) scan by design in v1.
-- **The log grows without bound** until compaction lands (tracked in
-  [#12](https://github.com/libredb/libredb-database/issues/12)); reopening replays the whole log.
+- **The log grows with every write**, not with the data, and reopening replays all of it.
+  `db.compact()` rewrites it to hold only the live data. When to do that is yours to decide: it runs
+  synchronously, and a file that has doubled since the last time is a fair sign.
 
 ## Documentation
 
@@ -324,14 +325,13 @@ tested, and the durability contract above is enforced — but the API may still 
 the recommended home is still test/dev data.
 
 - **Done:** the ordered key-value kernel (transactions, WAL with a versioned on-disk header, crash
-  recovery that refuses corruption and foreign files, an IO-failure latch, an exclusive open lock);
+  recovery that refuses corruption and foreign files, compaction, an IO-failure latch, an exclusive
+  open lock);
   the key-value, document, and relational lenses; the self-describing catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
 - **Next:** secondary indexes and a richer query surface; more query operators; additional lenses;
-  WAL compaction/checkpointing
-  ([#12](https://github.com/libredb/libredb-database/issues/12)); real-browser OPFS verification
-  ([#10](https://github.com/libredb/libredb-database/issues/10)).
+  real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
 
 ## The LibreDB family
 

@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 
+import { open } from "../index.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 const dirs: string[] = [];
@@ -67,4 +68,16 @@ test("truncate is a no-op: the file on disk is left untouched", () => {
 
 test("opening an absent file throws", () => {
   expect(() => readonlyFileSystem().open(join(tmpdir(), "libredb-does-not-exist-xyz"))).toThrow();
+});
+
+test("compact() is refused: a database opened for inspection is never replaced", () => {
+  const path = tempFile(new Uint8Array());
+  const writer = open({ path });
+  for (const value of [1, 2]) writer.transact((tx) => tx.set(new Uint8Array([1]), new Uint8Array([value])));
+  writer.close();
+  const original = readFileSync(path);
+  const reader = open({ path, fs: readonlyFileSystem() });
+  expect(() => reader.compact()).toThrow(/replace a file/);
+  reader.close();
+  expect(readFileSync(path)).toEqual(original);
 });

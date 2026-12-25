@@ -132,6 +132,44 @@ export function runSeed(seed: number, options?: WorkloadOptions): SeedResult {
   return { seed, recovered, expected, passed: mapEqual(recovered, expected) };
 }
 
+/** What a compaction left behind, whether it finished or the power went. */
+export interface CompactionResult {
+  readonly recovered: Map<string, string>;
+  readonly expected: Map<string, string>;
+  /** False when the power went before the compaction was over. */
+  readonly finished: boolean;
+  /** True when the path names the new log, false when it still names the old. */
+  readonly replaced: boolean;
+}
+
+/**
+ * Run one seed's workload, compact it with the power cut in the middle of the
+ * write after `cutAfter` others, crash and reopen. Every commit was acknowledged
+ * before the compaction began, so the only legal outcome is the whole model.
+ * Going through `cutAfter` = 0, 1, 2... until a run finishes covers every write a
+ * compaction does; like {@link runSeed}, the arguments replay a run exactly.
+ */
+export function runCompaction(seed: number, cutAfter: number): CompactionResult {
+  const fs = new SimFS(seed);
+  const steps = generateWorkload(seed);
+  const db = open({ path: WAL_PATH, fs });
+  runWorkload(db, steps);
+  const before = fs.durableBytes(WAL_PATH).length;
+
+  fs.cutPowerAfter(cutAfter);
+  let finished = true;
+  try {
+    db.compact();
+  } catch {
+    finished = false; // the power went; what that did is judged on what comes back
+  }
+  fs.crash();
+
+  const recovered = dump(open({ path: WAL_PATH, fs }));
+  const replaced = fs.durableBytes(WAL_PATH).length < before;
+  return { recovered, expected: modelAfter(steps), finished, replaced };
+}
+
 /** Render a string map as a stable, sorted `{k=v, ...}` for failure messages. */
 function mapToString(map: Map<string, string>): string {
   return (

@@ -121,3 +121,12 @@ test("recovery truncates a torn tail through the handle", () => {
   expect(backing.bytes.length).toBe(committedSize);
   second.close();
 });
+
+test("compact() is refused, because a sync access handle cannot take another file's place", () => {
+  const backing = makeBacking();
+  const db = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  expect(() => db.compact()).toThrow(/replace a file/);
+  db.transact((tx) => tx.set(bytes(2), bytes(20))); // refused, not latched
+  db.close();
+});

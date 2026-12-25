@@ -176,6 +176,11 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   latch, the exclusive-lock seam, typed errors) plus the prose that keeps each mechanism teachable.
   Comprehension time remains the governing metric; the ~1,000-physical-line starting target still
   holds, with the code half comfortably inside the original budget.
+  **Update (2026-12-26, compaction):** `core.ts` is 1,040 physical lines, 492 of them code. That is 40
+  past the ~1,000-line starting target, and the code half is still under ~500. Compaction itself is
+  about 40 lines of code; it is here and not beside the kernel because it replaces the log, the most
+  dangerous thing done to it. What it needs from the platform (a second file, an atomic rename) stays
+  in the adapter, behind one optional method of the seam.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded
@@ -189,8 +194,13 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   production." The deterministic-simulation-testing dependency is now DISCHARGED (resolved above); what
   remains is a hardening checklist. Directory fsync on first file creation shipped in the 2026-07 hardening
   wave (`src/adapter/node-fs.ts` fsyncs the parent directory when the file is created), and a short
-  read during recovery now fails loudly with INCOMPLETE_READ instead of being a deferred note; WAL
-  compaction/checkpointing remains a known limitation and a tracked-later task.
+  read during recovery now fails loudly with INCOMPLETE_READ instead of being a deferred note.
+  **WAL compaction (RESOLVED 2026-12-26):** `Database.compact()` rewrites the log to hold the committed
+  state and nothing else, as a second file renamed over the first, and the DST loses power in the
+  middle of every write it does. "The WAL is the database" stands: there is still no separate data
+  file and no checkpoint. Decided along with it: the trigger is manual, because the rewrite is
+  synchronous and only the application knows when a pause is welcome; and OPFS does not have it,
+  because a sync access handle cannot take another file's place.
 
 ## 8. Lineage of the idea
 

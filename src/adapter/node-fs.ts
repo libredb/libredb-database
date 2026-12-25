@@ -11,31 +11,37 @@
  *
  * Everything runs on one file descriptor opened in append mode: positional
  * reads, appends, fsync and truncate all address the same inode, so a path
- * swapped out from under a live database cannot split reads from writes. Two
+ * swapped out from under a live database cannot split reads from writes. Three
  * durability details live here because they are platform facts, not kernel
  * logic: creating the file fsyncs the PARENT DIRECTORY (POSIX does not make a
- * new directory entry durable until then), and the exclusive {@link
- * FileSystem.lock} is a `<path>.lock` file so a second writer — same process or
- * another one — fails loudly instead of silently corrupting the log.
+ * new directory entry durable until then), replacing it (compaction) renames a
+ * finished file over it, the one way to do that a crash cannot split, and the
+ * exclusive {@link FileSystem.lock} is a `<path>.lock` file so a second writer,
+ * in this process or another one, fails loudly instead of silently corrupting
+ * the log.
  */
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fchmodSync,
+  fchownSync,
   fstatSync,
   fsyncSync,
   ftruncateSync,
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-import { LibreDbError, type FileSystem } from "../core.ts";
+import { LibreDbError, type FileSystem, type RewriteFile, type WalFile } from "../core.ts";
 
 /** The first line of every LibreDB lock file, so tooling (and `--force`) can
  * tell a real lock from an unrelated file that merely shares the name. */
@@ -279,6 +285,84 @@ export function fsyncDirectoryOf(path: string, io: DirSyncIo = { openSync, fsync
   }
 }
 
+/** The {@link WalFile} open as `fd` at the absolute `path`. */
+function walFile(fd: number, path: string): WalFile {
+  return {
+    size() {
+      return fstatSync(fd).size;
+    },
+    read(offset, length) {
+      // Positional reads on the WAL's own descriptor, looped because a
+      // single readSync may legally return fewer bytes than asked. Fewer
+      // bytes than the file holds would otherwise read as a torn tail and
+      // truncate committed data; the kernel treats that as an IO fault.
+      const out = new Uint8Array(length);
+      let filled = 0;
+      while (filled < length) {
+        const count = readSync(fd, out, filled, length - filled, offset + filled);
+        if (count === 0) break; // end of file
+        filled += count;
+      }
+      return filled === length ? out : out.subarray(0, filled);
+    },
+    append(bytes) {
+      for (let written = 0; written < bytes.length;) {
+        written += writeSync(fd, bytes, written);
+      }
+    },
+    fsync() {
+      fsyncSync(fd);
+    },
+    truncate(length) {
+      ftruncateSync(fd, length);
+    },
+    close() {
+      closeSync(fd);
+    },
+    rewrite() {
+      return startRewrite(fd, path);
+    },
+  };
+}
+
+/**
+ * Start the file that is to replace the one open as `fd`. It is written beside
+ * that one, because a rename is a single step only within one file system, and
+ * under a name nothing else uses, so that what a crash left there can go.
+ */
+function startRewrite(fd: number, path: string): RewriteFile {
+  const target = realpathSync(path); // through a symbolic link: the link itself stays
+  const beside = `${target}.libredb-compact`;
+  rmSync(beside, { force: true });
+  const freshFd = openSync(beside, "ax+", 0o600);
+  let committed = false;
+  const fresh: RewriteFile = {
+    ...walFile(freshFd, target),
+    commit() {
+      renameSync(beside, target);
+      committed = true; // the path names it now: whatever follows, close() must not delete it
+      fsyncDirectoryOf(target);
+    },
+    close() {
+      closeSync(freshFd);
+      if (!committed) rmSync(beside);
+    },
+  };
+  try {
+    const opened = fstatSync(fd);
+    const found = statSync(target);
+    if (found.ino !== opened.ino || found.dev !== opened.dev) {
+      throw new Error(`${path} was replaced by another file since it was opened; refusing to overwrite that one`);
+    }
+    fchownSync(freshFd, opened.uid, opened.gid);
+    fchmodSync(freshFd, opened.mode);
+    return fresh;
+  } catch (error) {
+    fresh.close();
+    throw error;
+  }
+}
+
 /** Build the default node:fs-backed {@link FileSystem}. */
 export function nodeFileSystem(): FileSystem {
   return {
@@ -286,39 +370,7 @@ export function nodeFileSystem(): FileSystem {
       const creating = !existsSync(path);
       const fd = openSync(path, "a+"); // read + append-only writes; creates if missing
       if (creating) fsyncDirectoryOf(path);
-      return {
-        size() {
-          return fstatSync(fd).size;
-        },
-        read(offset, length) {
-          // Positional reads on the WAL's own descriptor, looped because a
-          // single readSync may legally return fewer bytes than asked. Fewer
-          // bytes than the file holds would otherwise read as a torn tail and
-          // truncate committed data — the kernel treats that as an IO fault.
-          const out = new Uint8Array(length);
-          let filled = 0;
-          while (filled < length) {
-            const count = readSync(fd, out, filled, length - filled, offset + filled);
-            if (count === 0) break; // end of file
-            filled += count;
-          }
-          return filled === length ? out : out.subarray(0, filled);
-        },
-        append(bytes) {
-          for (let written = 0; written < bytes.length;) {
-            written += writeSync(fd, bytes, written);
-          }
-        },
-        fsync() {
-          fsyncSync(fd);
-        },
-        truncate(length) {
-          ftruncateSync(fd, length);
-        },
-        close() {
-          closeSync(fd);
-        },
-      };
+      return walFile(fd, resolve(path)); // resolved now: the working directory may change
     },
     lock(path) {
       const lockPath = `${path}.lock`;
