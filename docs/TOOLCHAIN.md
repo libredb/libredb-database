@@ -270,13 +270,8 @@ exec bunx license-checker-rseidelsohn@5.0.1 --production \
 - `bun audit` (built into Bun 1.3, zero new dependency). Kept OUT of the inner `gate` (which must stay
   offline/deterministic - a newly published CVE should not fail a build mid-edit for unchanged code) and
   run instead in the `pre-push` hook and CI, where network access is expected. Run via the
-  `audit` package.json script (so the hook and CI share one policy), which carries one **documented
-  ignore**: `--ignore GHSA-h67p-54hq-rp68` (js-yaml moderate ReDoS in merge-key handling). It is a
-  dev-only transitive dependency (`@changesets/cli -> @manypkg/get-packages -> read-yaml-file@1 ->
-  js-yaml@3`), never shipped (LibreDB has zero runtime deps), and the trigger requires
-  attacker-controlled YAML - but these tools only parse the project's own trusted config. There is no
-  upstream fix yet (the fixed `js-yaml >= 4.2` cannot be forced into `read-yaml-file@1`, which uses the
-  removed 3.x API). Remove the ignore once `@manypkg/get-packages` bumps `read-yaml-file`.
+  `audit` package.json script, so the hook and CI share one policy. It carries no ignores today. If an
+  advisory ever has no upstream fix, add an `--ignore` to that script and record the reason here.
 - **Secret scanning: secretlint, not gitleaks (deviation from the first-pass plan).** Both were installed
   and compared on the same planted secrets: detection was equal (each caught the Slack + Stripe keys,
   each correctly ignored the AWS doc example key), gitleaks was ~10x faster and can scan git history.

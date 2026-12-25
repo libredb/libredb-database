@@ -65,7 +65,7 @@
     "size": "size-limit",
     "attw": "rm -rf .attw && bun pm pack --quiet --destination .attw && attw .attw/*.tgz --profile esm-only",
     "publint": "publint",
-    "audit": "bun audit --ignore GHSA-h67p-54hq-rp68",
+    "audit": "bun audit",
     "secrets": "secretlint '**/*'",
     "commitlint": "commitlint",
     "license:check": "sh scripts/license-check.sh",
