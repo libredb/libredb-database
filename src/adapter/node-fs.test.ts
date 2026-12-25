@@ -8,9 +8,9 @@
  * a second writer into a loud LOCKED error. Both are pinned here, alongside the
  * read/append/truncate mechanics the WAL drives.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 
@@ -277,9 +277,14 @@ test("a lock that turns out live at claim time (the reclaim race) is put back an
 });
 
 test("a lock that cannot be claimed is left in place and the failure surfaces unchanged", () => {
-  // The claim renames the lock to a longer name. With a lock name this close to the 255-byte limit
+  // The claim renames the lock to a longer path. With a lock path this close to the system's limit
   // that rename fails for every user; a permission error would not fail under root.
-  const path = tempPath("d".repeat(245));
+  const limit = process.platform === "darwin" ? 1024 : 4096; // PATH_MAX, its terminating zero included
+  const room = limit - "/d.lock".length - 1;
+  let dir = dirname(tempPath("d"));
+  while (dir.length + 1 < room) dir = join(dir, "d".repeat(Math.min(200, room - dir.length - 1)));
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "d");
   const lockPath = `${path}.lock`;
   writeFileSync(lockPath, deadLock());
   let caught: unknown;
@@ -301,6 +306,19 @@ test("release() does not delete a lock someone else re-acquired after a force", 
   writeFileSync(`${path}.lock`, theirs);
   release(); // must notice the nonce mismatch and leave their lock alone
   expect(readFileSync(`${path}.lock`, "utf8")).toBe(theirs);
+});
+
+test("release() removes the lock of a database whose name is as long as a lock allows", () => {
+  // 250 + ".lock" is the 255-byte limit of a file name. The claim aside must fit too: when it did not, release()
+  // failed without a word and the database stayed locked for the life of the process.
+  const path = tempPath("d".repeat(250));
+  const fs = nodeFileSystem();
+  for (let open = 0; open < 2; open++) {
+    const release = fs.lock?.(path) as () => void;
+    expect(existsSync(`${path}.lock`)).toBe(true);
+    release();
+    expect(existsSync(`${path}.lock`)).toBe(false);
+  }
 });
 
 test("release() tolerates the lock file already being gone", () => {

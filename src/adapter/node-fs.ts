@@ -33,7 +33,7 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LibreDbError, type FileSystem } from "../core.ts";
 
@@ -192,7 +192,9 @@ function tryCreateLock(lockPath: string, contents: string): boolean {
  * Returns "removed" | "gone" (nothing to claim) | never (verdict threw).
  */
 function claimAndRemoveLock(lockPath: string, verdict: (contents: string) => void): "removed" | "gone" {
-  const claimed = `${lockPath}.claim-${process.pid}-${randomBytes(4).toString("hex")}`;
+  // Beside the lock but not named after it: a suffix would push the name of a
+  // long-named database's lock past the file system's limit, and the rename fail.
+  const claimed = join(dirname(lockPath), `.libredb-claim-${process.pid}-${randomBytes(4).toString("hex")}`);
   try {
     renameSync(lockPath, claimed);
   } catch (error) {
