@@ -8,7 +8,7 @@ Because LibreDB is an embedded database, the CLI is a *local* tool — like
 `sqlite3` or `cat`: it opens the file path you give it, on your machine. There is
 no server and no daemon.
 
-> Three ways to run the exact same CLI: via the package (`npx libredb`, below), a
+> Three ways to run the exact same CLI: via the package (`npx @libredb/libredb`, below), a
 > [standalone binary](./BINARY.md) (no Node/Bun needed), or a
 > [Docker image](./DOCKER.md). The command set in this document applies to all three.
 
@@ -18,8 +18,8 @@ no server and no daemon.
 
 ```sh
 # one-off, via the published package (no install)
-npx libredb <command> <path> [args]    # npm
-bunx libredb <command> <path> [args]    # bun
+npx @libredb/libredb <command> <path> [args]    # npm
+bunx @libredb/libredb <command> <path> [args]    # bun
 
 # or install it
 npm install -g @libredb/libredb        # then: libredb <command> ...

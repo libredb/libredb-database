@@ -143,14 +143,14 @@ Next.js / Astro setup — is in [`docs/BROWSER.md`](./docs/BROWSER.md).
 The package ships a `libredb` bin for inspecting and editing `.libredb` files — no code required:
 
 ```sh
-npx libredb inspect data.libredb          # namespaces, kinds, and table schemas
-npx libredb stats data.libredb            # file size and namespace counts
-npx libredb get data.libredb user:1       # print one value
-npx libredb scan data.libredb user:       # print key=value under a prefix
-npx libredb export data.libredb dump.json # dump every key as import-compatible JSON
-npx libredb set data.libredb user:1 Ada   # set a key
-npx libredb delete data.libredb user:1    # remove a key
-npx libredb import data.libredb seed.json # bulk-set from a JSON object, atomically
+npx @libredb/libredb inspect data.libredb          # namespaces, kinds, and table schemas
+npx @libredb/libredb stats data.libredb            # file size and namespace counts
+npx @libredb/libredb get data.libredb user:1       # print one value
+npx @libredb/libredb scan data.libredb user:       # print key=value under a prefix
+npx @libredb/libredb export data.libredb dump.json # dump every key as import-compatible JSON
+npx @libredb/libredb set data.libredb user:1 Ada   # set a key
+npx @libredb/libredb delete data.libredb user:1    # remove a key
+npx @libredb/libredb import data.libredb seed.json # bulk-set from a JSON object, atomically
 ```
 
 Read commands open the file read-only, so inspection never mutates it. Write commands take an
@@ -309,7 +309,7 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 |-------|-------|
 | Lens guides (kv, document, relational, catalog) | [`docs/guides/`](./docs/guides/) |
 | Browser — embed in a web app with no backend (in-memory + OPFS) | [`docs/BROWSER.md`](./docs/BROWSER.md) |
-| CLI — inspect and edit `.libredb` files (`npx libredb`) | [`docs/CLI.md`](./docs/CLI.md) |
+| CLI — inspect and edit `.libredb` files (`npx @libredb/libredb`) | [`docs/CLI.md`](./docs/CLI.md) |
 | Standalone binaries — download and run, no Node/Bun | [`docs/BINARY.md`](./docs/BINARY.md) |
 | Docker — run the CLI from a container | [`docs/DOCKER.md`](./docs/DOCKER.md) |
 | Architecture — the guided tour under the hood | [`ARCHITECTURE.md`](./ARCHITECTURE.md) |
