@@ -954,10 +954,10 @@ export const open: Open = (options) => {
   // off the log, but on a disk that has just failed that can fail as well and
   // leave a torn record at the tail; appending MORE records after it would let
   // the next recovery truncate them away even though their transact() returned
-  // success. Refusing all further writes until reopen (which repairs the tail)
-  // is what keeps an acknowledged commit durable. Compaction latches
-  // for the same reason when the new log fails to take the old one's place: the
-  // next commit could go to the one the path does not name.
+  // success. Refusing all further writes until reopen (which cuts that one off)
+  // is what keeps an acknowledged commit durable. Compaction latches for the
+  // same reason when the new log fails to take the old one's place: the next
+  // commit could go to the one the path does not name.
   let failed = false;
   // Guards against re-entrancy. The API is synchronous and single-threaded, so
   // a transaction body runs to completion before the next one begins — making

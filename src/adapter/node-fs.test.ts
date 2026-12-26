@@ -26,7 +26,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 
 import { LibreDbError, type RewriteFile, type WalFile } from "../core.ts";
 import {
@@ -36,6 +36,7 @@ import {
   isStaleLock,
   LOCK_SENTINEL,
   nodeFileSystem,
+  parseLock,
   startOf,
 } from "./node-fs.ts";
 
@@ -66,6 +67,9 @@ const DEAD_PID = 4194304;
 const liveLock = (): string => `${LOCK_SENTINEL}\n${process.pid}\n${hostname()}\nnonce\n`;
 const deadLock = (): string => `${LOCK_SENTINEL}\n${DEAD_PID}\n${hostname()}\nnonce\n`;
 const otherHostLock = (): string => `${LOCK_SENTINEL}\n${DEAD_PID}\nsome-other-host\nnonce\n`;
+
+/** Whether a process in the container `here`, this one's own by default, may take the lock with these contents away. */
+const isStale = (contents: string, here?: string): boolean => isStaleLock(parseLock(contents), here);
 
 // --- file IO mechanics ---
 
@@ -416,7 +420,7 @@ test("a sentineled lock with a mangled pid is anonymous, never auto-stale", () =
   const lockPath = `${path}.lock`;
   for (const mangled of ["garbage", "-5", "3.14", ""]) {
     writeFileSync(lockPath, `${LOCK_SENTINEL}\n${mangled}\n${hostname()}\nnonce\n`);
-    expect(isStaleLock(lockPath)).toBe(false);
+    expect(isStale(readFileSync(lockPath, "utf8"))).toBe(false);
   }
   let caught: unknown;
   try {
@@ -468,6 +472,38 @@ test("a foreign file named <path>.lock is never treated as a stale lock", () => 
   expect(readFileSync(`${path}.lock`, "utf8")).toBe("user data that merely shares the name");
 });
 
+test("a lock is on the disk with its text, or not at all", () => {
+  // The open that follows makes the directory durable, and the lock's name with it. Text that is still in memory then is
+  // lost with the power, and an empty lock names nobody: it would refuse every later open. So would what a failure leaves.
+  const calls = (...failing: string[]): string =>
+    inChild(
+      `const fs = { ...await import("node:fs") };
+       const calls = [];
+       let text;
+       const step = (name) => (fd, ...rest) => {
+         if (name === "writeFileSync") text = rest[0];
+         calls.push(name === "fsyncSync" ? "fsync of " + (fs.fstatSync(fd).size === text?.length ? "all" : "a part") : name);
+         const fails = args.includes(name);
+         if (!fails || name === "closeSync") fs[name](fd, ...rest);
+         if (fails) throw new Error("EIO");
+       };
+       const stepped = Object.fromEntries(["fsyncSync", "closeSync", "writeFileSync"].map((name) => [name, step(name)]));
+       (await import("bun:test")).mock.module("node:fs", () => ({ ...fs, default: fs, ...stepped }));
+       LOAD;
+       fs.writeFileSync(args[0], "");
+       try { adapter.nodeFileSystem().lock(args[0]); } catch (error) { calls.push(error.message); }
+       calls.push(fs.existsSync(args[0] + ".lock") ? "a lock" : "nothing");
+       console.log(calls.join(", "));`,
+      tempPath("db"),
+      ...failing,
+    );
+  expect(calls()).toBe("writeFileSync, fsync of all, closeSync, a lock");
+  expect(calls("writeFileSync")).toBe("writeFileSync, closeSync, EIO, nothing");
+  expect(calls("writeFileSync", "closeSync")).toBe("writeFileSync, closeSync, EIO, nothing");
+  expect(calls("fsyncSync")).toBe("writeFileSync, fsync of all, closeSync, EIO, nothing");
+  expect(calls("closeSync")).toBe("writeFileSync, fsync of all, closeSync, EIO, nothing");
+});
+
 test("a non-EEXIST failure creating the lock surfaces unchanged (not LOCKED)", () => {
   const bogus = join(tmpdir(), "libredb-no-such-dir-xyz", "db");
   let caught: unknown;
@@ -490,44 +526,106 @@ test("a lock that cannot be written, as on a full disk, leaves no file to refuse
   expect(existsSync(`${path}.lock`)).toBe(false);
 });
 
-test("a lock that turns out live at claim time (the reclaim race) is put back and refused", () => {
-  // The race the double-check exists for: the holder looks dead at the
-  // isStaleLock pre-check but is alive when the claimed bytes are re-judged
-  // (in reality: a new writer's lock slid in between the two). Simulated
-  // deterministically by desyncing the two liveness probes.
-  const path = tempPath("db");
-  const lockPath = `${path}.lock`;
-  const contents = deadLock();
-  writeFileSync(lockPath, contents);
-  let probes = 0;
-  const killSpy = spyOn(process, "kill").mockImplementation(() => {
-    probes++;
-    if (probes === 1) {
-      const dead = new Error("ESRCH") as Error & { code: string };
-      dead.code = "ESRCH";
-      throw dead; // pre-check: verifiably dead
-    }
-    return true; // claim re-check: alive after all
-  });
-  try {
-    let caught: unknown;
-    try {
-      nodeFileSystem().lock?.(path);
-    } catch (error) {
-      caught = error;
-    }
-    expect((caught as LibreDbError).code).toBe("LOCKED");
-    // The refused lock was renamed back exactly as it was.
-    expect(readFileSync(lockPath, "utf8")).toBe(contents);
-    expect(probes).toBe(2);
-  } finally {
-    killSpy.mockRestore();
+/** A child's script: `lock` with every file system call of the adapter going through `interrupt` first, and `reset`, which
+ * leaves nothing in the directory but the database and the lock of a dead process. */
+const STEP_BY_STEP = `
+  const fs = { ...await import("node:fs") };
+  let interrupt = () => {};
+  const steps = ["openSync", "writeFileSync", "fsyncSync", "closeSync", "readFileSync", "rmSync", "existsSync", "lstatSync"];
+  const step = (name) => (...given) => {
+    if (!String(given[0]).startsWith("/proc/")) interrupt();
+    return fs[name](...given);
+  };
+  const stepped = Object.fromEntries(steps.map((name) => [name, step(name)]));
+  (await import("bun:test")).mock.module("node:fs", () => ({ ...fs, default: fs, ...stepped }));
+  LOAD;
+  const { lock } = adapter.nodeFileSystem();
+  const [path, stale] = args;
+  const directory = path.slice(0, -"/db".length);
+  const beside = () => fs.readdirSync(directory).filter((name) => name !== "db").map((name) => directory + "/" + name);
+  const reset = () => { beside().forEach((file) => fs.rmSync(file)); fs.writeFileSync(path + ".lock", stale); };`;
+
+test("however three openers of a database that a dead process locked meet, exactly one gets it", () => {
+  // Every meeting there is: the first opener is interrupted before each of its file system calls by the second, and that
+  // one by the third before each of its own, or the first one a second time.
+  const met = inChild(
+    `${STEP_BY_STEP}
+     let holders = 0;
+     const open = (meanwhile) => {
+       const outer = interrupt;
+       let calls = 0;
+       interrupt = () => meanwhile[calls++]?.();
+       try { lock(path); holders++; } catch (error) { if (error.code !== "LOCKED") throw error; }
+       interrupt = outer;
+       return calls;
+     };
+     reset();
+     const calls = open({});
+     const wrong = [];
+     let meetings = 0;
+     const meet = (how, meanwhile) => {
+       reset();
+       holders = 0;
+       open(meanwhile);
+       meetings++;
+       if (holders !== 1) wrong.push(how + ": " + holders);
+     };
+     for (let first = 0; first < calls; first++) {
+       for (let second = 0; second < calls; second++) {
+         meet(first + " in " + second, { [first]: () => open({ [second]: () => open({}) }) });
+         if (second > first) meet(first + " then " + second, { [first]: () => open({}), [second]: () => open({}) });
+       }
+     }
+     console.log(JSON.stringify({ enough: calls > 5 && meetings > 40, wrong }));`,
+    tempPath("db"),
+    deadLock(),
+  );
+  expect(JSON.parse(met)).toEqual({ enough: true, wrong: [] });
+});
+
+/** What the next opener gets after one that was killed at each step of `taking` the lock `stale` away: every outcome there
+ * is. Killed: no call after that step reaches the disk. */
+const afterKills = (taking: string, stale: string): string[] =>
+  inChild(
+    `${STEP_BY_STEP}
+     const gone = args[2];
+     const outcomes = new Set();
+     for (let at = 0, killed = true; killed; at++) {
+       reset();
+       let calls = 0;
+       interrupt = () => { if (calls++ >= at) throw "killed"; };
+       try { ${taking}; killed = false; } catch (error) { if (error !== "killed") throw error; }
+       interrupt = () => {};
+       for (const file of beside()) {
+         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("\\n" + process.pid + "\\n", "\\n" + gone + "\\n"));
+       }
+       const next = () => { try { lock(path)(); return "opens"; } catch (error) { return error.code; } };
+       const first = next();
+       if (first === "LOCKED") adapter.forceUnlock(path);
+       outcomes.add(first + (first === "LOCKED" ? ", with force " + next() : ""));
+     }
+     console.log([...outcomes].sort().join("\\n"));`,
+    tempPath("db"),
+    stale,
+    String(DEAD_PID),
+  ).split("\n");
+
+test("an opener killed at any step of taking a dead process's lock away does not keep the next one out", () => {
+  // The one thing it can leave that says nothing about it is a lock it had created and not yet written: --force it is.
+  expect(afterKills("lock(path)", deadLock())).toEqual(["LOCKED, with force opens", "opens"]);
+});
+
+test("a --force killed at any step can be done again, also on a lock that names nobody", () => {
+  for (const stale of [deadLock(), otherHostLock(), `${LOCK_SENTINEL}\n`, ""]) {
+    const outcomes = afterKills("adapter.forceUnlock(path)", stale);
+    expect(outcomes).toContain("opens");
+    expect(outcomes.filter((outcome) => outcome !== "opens" && outcome !== "LOCKED, with force opens")).toEqual([]);
   }
 });
 
 test("a lock that cannot be claimed is left in place and the failure surfaces unchanged", () => {
-  // The claim renames the lock to a longer path. With a lock path this close to the system's limit
-  // that rename fails for every user; a permission error would not fail under root.
+  // The file that claims the removal has a longer path than the lock. With a lock path this close to the system's limit
+  // creating it fails for every user; a permission error would not fail under root.
   const limit = process.platform === "darwin" ? 1024 : 4096; // PATH_MAX, its terminating zero included
   const room = limit - "/d.lock".length - 1;
   let dir = dirname(tempPath("d"));
@@ -558,10 +656,11 @@ test("release() does not delete a lock someone else re-acquired after a force", 
 });
 
 test("release() removes the lock of a database whose name is as long as a lock allows", () => {
-  // 250 + ".lock" is the 255-byte limit of a file name. The claim aside must fit too: when it did not, release()
-  // failed without a word and the database stayed locked for the life of the process.
+  // 250 + ".lock" is the 255-byte limit of a file name. What is created beside the lock to take a dead process's away
+  // must fit too.
   const path = tempPath("d".repeat(250));
   const fs = nodeFileSystem();
+  writeFileSync(`${path}.lock`, deadLock());
   for (let open = 0; open < 2; open++) {
     const release = fs.lock?.(path) as () => void;
     expect(existsSync(`${path}.lock`)).toBe(true);
@@ -570,36 +669,52 @@ test("release() removes the lock of a database whose name is as long as a lock a
   }
 });
 
-test("release() tolerates the lock file already being gone", () => {
+test("release() tolerates the lock file already being gone, or out of its reach", () => {
   const path = tempPath("db");
   const release = nodeFileSystem().lock?.(path) as () => void;
   rmSync(`${path}.lock`);
   expect(() => release()).not.toThrow();
+  mkdirSync(`${path}.lock`); // not even a file to read
+  expect(() => release()).not.toThrow();
+  expect(existsSync(`${path}.lock`)).toBe(true);
+});
+
+test("a lock that cannot be read surfaces the failure unchanged", () => {
+  const path = tempPath("db");
+  mkdirSync(`${path}.lock`);
+  let caught: unknown;
+  try {
+    nodeFileSystem().lock?.(path);
+  } catch (error) {
+    caught = error;
+  }
+  expect((caught as { code?: string }).code).toBe("EISDIR");
+});
+
+test("a link to a file that may only be read takes the lock of the file", () => {
+  const path = tempPath("db");
+  writeFileSync(path, "");
+  chmodSync(path, 0o444);
+  const link = join(dirname(path), "link");
+  symlinkSync("db", link);
+  const release = nodeFileSystem().lock?.(link) as () => void;
+  expect(existsSync(`${path}.lock`)).toBe(true);
+  release();
 });
 
 // --- staleness rules, pinned directly ---
 
-test("isStaleLock: a vanished lock file counts as stale (retryable)", () => {
-  expect(isStaleLock(join(tmpdir(), "libredb-vanished-xyz.lock"))).toBe(true);
-});
-
 test("isStaleLock: ONLY a verifiably dead holder is stale", () => {
-  const path = tempPath("db");
-  const lockPath = `${path}.lock`;
-  writeFileSync(lockPath, deadLock());
-  expect(isStaleLock(lockPath)).toBe(true); // same host, pid verifiably gone
+  expect(isStale(deadLock())).toBe(true); // same host, pid verifiably gone
   // Everything without verified death is non-stale: anonymity carries no
   // liveness info (and could be a concurrent create-then-write in flight).
-  writeFileSync(lockPath, "");
-  expect(isStaleLock(lockPath)).toBe(false);
-  writeFileSync(lockPath, `${LOCK_SENTINEL}\n`);
-  expect(isStaleLock(lockPath)).toBe(false);
-  writeFileSync(lockPath, liveLock());
-  expect(isStaleLock(lockPath)).toBe(false);
-  writeFileSync(lockPath, otherHostLock());
-  expect(isStaleLock(lockPath)).toBe(false);
-  writeFileSync(lockPath, "not a lock at all");
-  expect(isStaleLock(lockPath)).toBe(false);
+  expect(isStale("")).toBe(false);
+  expect(isStale(`${LOCK_SENTINEL}\n`)).toBe(false);
+  expect(isStale(liveLock())).toBe(false);
+  expect(isStale(otherHostLock())).toBe(false);
+  expect(isStale("not a lock at all")).toBe(false);
+  // The nonce names a file when the lock is taken away: one that is a path is no nonce of ours.
+  expect(isStale(deadLock().replace("nonce", "../nonce"))).toBe(false);
 });
 
 // --- a pid names a process only within one container and one run ---
@@ -640,11 +755,9 @@ onLinux("a lock an earlier process with our own pid left is reclaimed", () => {
 
 onLinux("a lock whose pid now belongs to an unrelated process is reclaimed", () => {
   // Pid 1 always runs and is never the holder here: a reused pid is not a live holder.
-  const path = tempPath("db");
   const lines = lockWith(STARTED, "an-earlier-boot 1").split("\n");
   lines[PID] = "1";
-  writeFileSync(`${path}.lock`, lines.join("\n"));
-  expect(isStaleLock(`${path}.lock`)).toBe(true);
+  expect(isStale(lines.join("\n"))).toBe(true);
 });
 
 onLinux("a holder in another container is never judged by its pid", () => {
@@ -668,8 +781,36 @@ onLinux("a holder in another container is never judged by its pid", () => {
   expect(existsSync(`${path}.lock`)).toBe(false);
 });
 
-/** /proc/self/mountinfo as a container has it, ids shortened: its root, with the overlay directory its writes go to, and
- * what the runtime mounts into it. */
+onLinux("a holder in another container is dead only once the machine it ran on was started again", () => {
+  // Its pids are not ours, so nothing about them says anything. The machine is the same one where the containers have the
+  // same id, as two with one network do, or none at all: then the host name stands for it.
+  const id = "614590b6".repeat(8);
+  const other = "aa07f3c2".repeat(8);
+  const pod = "pods/359048b2-5366/containers";
+  const cases: [holder: string, here: string, deadAfterRestart: boolean][] = [
+    [" pid:[4026532999]", "", true],
+    ["", " pid:[4026532999]", true],
+    [" pid:[4026532999]", " pid:[4026533111]", true],
+    [`${id} pid:[4026532999]`, `${id} pid:[4026533111]`, true],
+    [`${id} /snapshots/80803/fs`, `${id} /snapshots/80805/fs`, true],
+    [`${id} /snapshots/80803/fs`, `${other} /snapshots/80803/fs`, false],
+    [`${id} pid:[4026532999]`, `${other} pid:[4026532999]`, false],
+    [`${id} pid:[4026532999]`, "", false],
+    [`${pod}/studio`, `${pod}/backup`, false],
+  ];
+  for (const [holder, here, deadAfterRestart] of cases) {
+    const lock = lockWith(CONTAINER, holder).split("\n");
+    for (const pid of [process.pid, DEAD_PID]) {
+      lock[PID] = String(pid);
+      expect(isStale(lock.join("\n"), here)).toBe(false);
+      expect(isStale(lock.with(STARTED, "").join("\n"), here)).toBe(false); // it does not say when it started
+      expect(isStale(lock.with(STARTED, "an-earlier-boot 1").join("\n"), here)).toBe(deadAfterRestart);
+    }
+  }
+});
+
+/** /proc/self/mountinfo as a container has it: its root, with the overlay directory its writes go to, and what the
+ * runtime mounts into it. */
 const mountinfo = (layer: string, ...mounted: string[]): string =>
   [
     `6395 6331 0:113 / / rw,relatime - overlay overlay rw,lowerdir=/snapshots/7/fs:/snapshots/6/fs${layer},nouserxattr`,
@@ -678,13 +819,19 @@ const mountinfo = (layer: string, ...mounted: string[]): string =>
     "",
   ].join("\n");
 
-test("containerOf() tells a container from the one that shares its network", () => {
-  // As Docker mounts them. Both have the first one's host name and its file.
-  const hostname = "/var/lib/docker/containers/614590b6/hostname /etc/hostname";
-  const first = containerOf(mountinfo(",upperdir=/snapshots/80803/fs,workdir=/snapshots/80803/work", hostname));
-  const beside = containerOf(mountinfo(",upperdir=/snapshots/80805/fs,workdir=/snapshots/80805/work", hostname));
-  expect(first).toBe("/snapshots/80803/fs");
-  expect(beside).toBe("/snapshots/80805/fs");
+/** What Docker mounts into the container with the id `digits`, repeated to its length. */
+const dockerHostname = (digits: string): string =>
+  `/var/lib/docker/containers/${digits.repeat(8)}/hostname /etc/hostname`;
+const overlay = (number: number): string => `,upperdir=/snapshots/${number}/fs,workdir=/snapshots/${number}/work`;
+
+test("containerOf() tells a container from the one that shares its network, and from one on another machine", () => {
+  const names = [
+    mountinfo(overlay(80803), dockerHostname("614590b6")),
+    mountinfo(overlay(80805), dockerHostname("614590b6")), // on the first one's network, with its host name and file
+    mountinfo(overlay(80803), dockerHostname("aa07f3c2")), // another machine's layers are numbered from 1 as well
+  ].map((mounts) => containerOf(mounts));
+  expect(names[0]).toBe(`${"614590b6".repeat(8)} /snapshots/80803/fs`);
+  expect(new Set(names).size).toBe(3);
 });
 
 test("containerOf() knows a container in a Kubernetes pod by its place there, whatever is made anew with it", () => {
@@ -692,8 +839,8 @@ test("containerOf() knows a container in a Kubernetes pod by its place there, wh
   const inPod = (name: string, run: number): string =>
     containerOf(
       mountinfo(
-        `,upperdir=/snapshots/${run}/fs,workdir=/snapshots/${run}/work`,
-        `/k3s/sandboxes/${run}/hostname /etc/hostname`,
+        overlay(run),
+        `/k3s/sandboxes/${String(run).repeat(64)}/hostname /etc/hostname`,
         `/kubelet/pods/359048b2-5366/containers/${name}/a0f2472${run} /dev/termination-log`,
       ),
     );
@@ -702,30 +849,55 @@ test("containerOf() knows a container in a Kubernetes pod by its place there, wh
   expect(inPod("backup", 1)).not.toBe(inPod("studio", 1));
 });
 
-test("containerOf() gives a container it has no name for one that no other process gives it", () => {
-  const unnamed = mountinfo("", "/containers/614590b6/hostname /etc/hostname");
-  const name = containerOf(unnamed);
-  expect(name).not.toBe("");
-  expect(containerOf(unnamed)).toBe(name); // this process still knows its own lock
-  expect(inChild("LOAD; console.log(adapter.containerOf(args[0]));", unnamed)).not.toBe(name);
+test("containerOf() falls back on the pid namespace, and is empty on the machine itself", () => {
+  const own = "pid:[4026532999]";
+  const machine = "pid:[4026531836]";
+  const id = "614590b6".repeat(8);
+  // Docker on a file system of its own instead of overlays: the id still tells the machine from others.
+  expect(containerOf(mountinfo("", dockerHostname("614590b6")), own)).toBe(`${id} ${own}`);
+  for (const mounts of [
+    mountinfo(overlay(80803), "/etc/hostname /etc/hostname"), // the machine's own file, given to every container
+    mountinfo(overlay(80803)), // a live system's root is an overlay too
+    "22 1 259:8 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p8 rw\n",
+  ]) {
+    expect(containerOf(mounts, own)).toBe(` ${own}`);
+    expect(containerOf(mounts, machine)).toBe("");
+  }
+  expect(containerOf("", "")).toBe(""); // no /proc: macOS, Windows
 });
 
-test("containerOf() is empty outside a container", () => {
-  expect(containerOf("22 1 259:8 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p8 rw\n")).toBe("");
-  expect(containerOf(mountinfo(",upperdir=/writes,workdir=/work"))).toBe(""); // a live system's root is an overlay too
-  expect(containerOf("")).toBe(""); // no /proc: macOS, Windows
+onLinux("a live holder is not dead because one of the two cannot read when the machine was started", () => {
+  // A service whose /proc shows processes alone, as systemd's ProcSubset=pid makes it, has the same pids as everybody.
+  const judged = inChild(
+    `const fs = { ...await import("node:fs") };
+     let hidden;
+     const readFileSync = (path, ...how) => {
+       if (hidden && String(path).startsWith("/proc/sys/")) throw new Error("ENOENT");
+       return fs.readFileSync(path, ...how);
+     };
+     (await import("bun:test")).mock.module("node:fs", () => ({ ...fs, default: fs, readFileSync }));
+     LOAD;
+     for (const [fromHolder, fromOpener] of [[true, false], [false, true], [true, true]]) {
+       hidden = fromHolder;
+       const release = adapter.nodeFileSystem().lock(args[0]);
+       const owner = adapter.parseLock(fs.readFileSync(args[0] + ".lock", "utf8"));
+       hidden = fromOpener;
+       console.log(adapter.isStaleLock(owner), adapter.isStaleLock({ ...owner, container: " pid:[1]" }));
+       release();
+     }`,
+    tempPath("db"),
+  );
+  expect(judged.split("\n")).toEqual(Array(3).fill("false false"));
 });
 
 test("startOf() counts fields past a command name that holds spaces and parentheses", () => {
   const after = Array.from({ length: 49 }, (_, i) => String(i + 3)); // field n holds the number n
   expect(startOf(7, `7 (a b) (c) ${after.join(" ")}`)).toEndWith(" 22");
-  expect(startOf(7, "")).toBe("");
+  expect(startOf(DEAD_PID)).toBe(""); // gone, so there is nothing to read
 });
 
 test("our own live lock is not stale, however it was read", () => {
-  const path = tempPath("db");
-  writeFileSync(`${path}.lock`, ownLock());
-  expect(isStaleLock(`${path}.lock`)).toBe(false);
+  expect(isStale(ownLock())).toBe(false);
 });
 
 // --- forceUnlock: the CLI's --force ---

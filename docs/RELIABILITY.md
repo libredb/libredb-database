@@ -21,20 +21,27 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   fail as well, and then the tail may hold a torn record or the failed commit. So every later
   `transact()` throws (`code: "FAILED"`) until the file is closed and reopened, which repairs a torn
   tail. Without the latch, later "successful" commits would sit behind the torn record and be
-  silently destroyed by the next recovery.
+  silently destroyed by the next recovery. What no reopen can see is a failed commit that reads back
+  whole. After an error of the disk itself, call `compact()` once the database is open again: it
+  writes everything anew, to another file.
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic
   link is followed first: a second open through a link is refused too, and the lock lies beside the
-  file, not beside the link. A lock whose holder is verifiably dead is reclaimed automatically. A pid
-  alone does not verify that, because pids are reused (a container killed and restarted hands out the
-  same ones), so on Linux the lock also records when the holder started, and in which container: the
-  same pid with another start is a dead holder, and a holder in another container is never judged by
-  its pid, also when the two share a pod, a network or a host name. A container is known by what it
-  keeps when it is started again: in Kubernetes the pod and its name there, in Docker the directory of
-  its overlay that takes its writes. One that crashed and was then *replaced* (not restarted), or that
-  has neither (another storage driver), leaves a lock nobody can verify: make sure nothing else has the
-  file open, then remove the `.lock` file, or let the CLI's `--force` do it.
+  file, not beside the link. A lock whose holder is verifiably dead is reclaimed automatically, also
+  after a power loss, and of several openers that find one exactly one gets the file: a dead lock is
+  only ever removed under a lock of its own, and a live one is never touched. A pid alone does not
+  verify a death, because pids are reused (a container killed and restarted hands out the same ones),
+  so on Linux the lock also records when the holder started, and in which container: the same pid with
+  another start is a dead holder, and a holder in another container is never judged by its pid, also
+  when the two share a pod, a network or a host name. A container is known by what it keeps when it is
+  started again: in Kubernetes the pod and its name there, in Docker its id and the directory of its
+  overlay that takes its writes. One that crashed and was then *replaced* (not restarted) leaves a lock
+  nobody can verify. So does one that keeps less than that (another storage driver, another runtime, a
+  sandbox with pids of its own), until the machine is started again. Then make sure nothing else has
+  the file open and remove the `.lock` file, or let the CLI's `--force` do it. What has no such name is
+  known by its host name alone, so machines that share a file need host names of their own, and so do
+  system containers such as LXC.
 - **A file that is not a LibreDB database is refused, untouched.** New databases carry an `LRDB`
   magic/version header; a foreign file (a typo'd path) throws `code: "NOT_A_DATABASE"` and is left
   byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path.
