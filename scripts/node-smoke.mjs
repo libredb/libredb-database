@@ -2,11 +2,11 @@
 // job. The gate runs on Bun; this is the minimum proof that the BUILT package
 // actually works on the Node version package.json declares (engines >= 22):
 // open a file-backed database, write through each lens, hit the exclusive
-// lock, reopen, and read everything back. Run with `node scripts/node-smoke.mjs`
+// lock, also by a link, reopen, and read everything back. Run with `node scripts/node-smoke.mjs`
 // after `bun run build`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -33,6 +33,15 @@ try {
   }
   assert.ok(locked instanceof LibreDbError && locked.code === "LOCKED", "second open must throw LOCKED");
   db.close();
+
+  // By a link through a linked directory the lock is still the one file's. Node's own realpathSync goes elsewhere for
+  // the `..`, and Bun's does not, so the gate cannot see it.
+  mkdirSync(join(dir, "volume", "data"), { recursive: true });
+  symlinkSync("volume/data", join(dir, "data"));
+  symlinkSync("data/../linked.libredb", join(dir, "link"));
+  const linked = open({ path: join(dir, "link") });
+  assert.throws(() => open({ path: join(dir, "volume", "linked.libredb") }), { code: "LOCKED" });
+  linked.close();
 
   // Reopen: everything written above must have survived through the WAL.
   const reopened = open({ path });

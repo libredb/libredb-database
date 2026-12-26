@@ -32,7 +32,6 @@ import {
   lstatSync,
   openSync,
   readFileSync,
-  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -62,6 +61,11 @@ interface LockOwner {
    * that 0.2.x or older wrote, which records neither. */
   readonly container: string | undefined;
 }
+
+/** The path without any link in it, as the system itself goes there. Node's own
+ * realpathSync takes `..` as text: `link/../db` is then the db beside the link,
+ * while the system opens the one beside what the link leads to. */
+const realpath = realpathSync.native;
 
 /** The text of a Linux /proc file, or "" where there is none to read: another
  * platform, or the entry of a process that is gone. */
@@ -183,17 +187,14 @@ export function isStaleLock(lockPath: string): boolean {
 
 /**
  * The lock file of the database at `path`: beside the file itself and named
- * after it, also when `path` is a symbolic link, or a link to a file that does
- * not exist yet. Named after the link, it would let a writer in by each path.
+ * after it, also when `path` is a symbolic link. Named after the link, it would
+ * let a writer in by each path. Where a link leads is for the system to say, so
+ * a file that is not there yet is created first: empty, it is a new database.
  */
 function lockPathOf(path: string): string {
   if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return `${path}.lock`;
-  try {
-    return `${realpathSync(path)}.lock`;
-  } catch (error) {
-    if ((error as { code?: string }).code !== "ENOENT") throw error; // ELOOP: links in a circle
-    return lockPathOf(resolve(realpathSync(dirname(path)), readlinkSync(path)));
-  }
+  closeSync(openSync(path, "a+"));
+  return `${realpath(path)}.lock`;
 }
 
 /** One attempt to create `lockPath` exclusively. Returns false when it already

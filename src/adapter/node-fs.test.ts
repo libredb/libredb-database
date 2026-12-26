@@ -300,7 +300,7 @@ test("links to a database that is not there yet take the lock it will have", () 
   mkdirSync(join(dir, "volume"));
   symlinkSync("volume", join(dir, "mount"));
   symlinkSync("../new.libredb", join(dir, "volume", "inner"));
-  symlinkSync("mount/inner", join(dir, "outer"));
+  symlinkSync(join(dir, "mount", "inner"), join(dir, "outer"));
   const release = nodeFileSystem().lock?.(join(dir, "outer")) as () => void;
   expect(existsSync(`${path}.lock`)).toBe(true);
   nodeFileSystem().open(join(dir, "outer")).close();
@@ -322,6 +322,20 @@ test("links that lead in a circle are refused with the platform's own error", ()
   }
   expect((caught as { code?: string }).code).toBe("ELOOP");
   expect(readdirSync(dirname(path)).sort()).toEqual(["a", "b"]);
+});
+
+test("a link that leads back to itself through a directory that is not there is refused as the system refuses it", () => {
+  // The system looks for `missing` and stops. Taken as text, `missing/..` is nothing at all and the link its own target.
+  const path = tempPath("link");
+  symlinkSync("missing/../link", path);
+  const code = inChild(
+    `LOAD;
+     for (const step of ["lock", "open"])
+       try { adapter.nodeFileSystem()[step](args[0]); } catch (error) { console.log(error.code); }`,
+    path,
+  );
+  expect(code.split("\n")).toEqual(["ENOENT", "ENOENT"]);
+  expect(readdirSync(dirname(path))).toEqual(["link"]);
 });
 
 test("a stale lock (dead pid) is reclaimed and locking proceeds", () => {
