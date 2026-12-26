@@ -8,9 +8,13 @@ simulated filesystem — plus IO-fault injection and a binary fuzz suite.
 ## The contract
 
 **On a healthy disk, a `transact()` that returns has been fsync'd and survives a crash.** A crash can
-only ever damage the last, un-fsync'd record; recovery detects it (length framing + CRC-32), truncates
-it away, and reports the truncation through the `onRecovery` open option — never silently more than
-that one record.
+only ever damage the last, un-fsync'd record. The file then ends in the middle of it, or in zeros,
+because a file system can record the new size of a file before it writes the bytes (ext4 does so with
+its default settings). Recovery detects both (length framing + CRC-32), truncates the record away, and
+reports the truncation through the `onRecovery` open option: never silently, and never more than that
+one record. One tear it refuses instead (`CORRUPT_WAL`, below): of a commit that spans several pages,
+the first was lost and a later one was written, which cannot be told from damage in front of commits
+that were acknowledged.
 
 The failure modes *outside* the clean-crash model are handled explicitly rather than assumed away:
 
@@ -44,15 +48,20 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   system containers such as LXC.
 - **A file that is not a LibreDB database is refused, untouched.** New databases carry an `LRDB`
   magic/version header; a foreign file (a typo'd path) throws `code: "NOT_A_DATABASE"` and is left
-  byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path.
+  byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path. What
+  a crash can leave of a database's very first commit, less than the header or zeros in its place, is
+  refused too: nothing in it was acknowledged, so delete the file.
 - **Mid-log corruption refuses to open.** A record that fails its checksum with intact records *after*
   it cannot be a crash artifact (only the final append can tear) — it is damage to once-durable bytes
   (bit rot, a partial copy). Recovery throws `code: "CORRUPT_WAL"` and truncates nothing, preserving
   the evidence and the committed records behind it. The v1 record header additionally checksums its
   own *length field*, so a damaged length is also refused as corruption instead of being mistaken for
-  a torn tail (a tear cuts bytes off the end; it never rewrites bytes already written). Headerless
-  v0.1.x files have no header checksum, so a damaged legacy length field still reads as a torn tail —
-  a documented legacy limitation the v1 format closes.
+  a torn tail (a tear loses bytes at the end; it never rewrites bytes already written). Only with
+  nothing but zeros after it is it taken for one. Zeros that damage left at the end of the file look
+  the same and are cut off as well, however many commits they replaced: `truncatedBytes` says how much.
+  Headerless v0.1.x files have no header checksum, so a damaged legacy length field still reads as a
+  torn tail, and zeros read as empty records that nothing reports: documented legacy limitations the
+  v1 format closes.
 - **Downgrade warning.** A v1 file opened by LibreDB 0.1.3 or older is silently truncated to zero (the
   old recovery cannot recognize the header). Never downgrade past this version with live data; back up
   first. Also: a headerless legacy file whose only record is torn now refuses to open (it is
@@ -78,8 +87,8 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 ## How it works
 
 The kernel reaches the disk only through an injectable FS seam (`open({ path, fs })`), so a test can
-run the real engine on a `SimFS` that crashes on command, tears the un-fsync'd tail at a seeded point,
-and injects CRC corruption or short reads.
+run the real engine on a `SimFS` that crashes on command, tears the un-fsync'd tail at a seeded point
+or fills it with zeros from there on, and injects CRC corruption or short reads.
 
 Every run is driven by one integer seed and a seeded workload of `set` / `delete` / `transact`
 operations. After the crash and reopen, recovery must reproduce **a valid committed prefix** of the

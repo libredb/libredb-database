@@ -452,10 +452,10 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
 // The magic is what lets open() refuse a file that is NOT a LibreDB database
 // instead of misparsing arbitrary bytes (and destroying them); the version is
 // what lets the format evolve without ambushing older readers. The record
-// header carries a checksum OF ITSELF (the length field): a torn append can
-// only ever cut bytes off the end — it cannot rewrite the header it already
-// wrote — so a header that is present but fails its own checksum is damage,
-// not a crash, and recovery can refuse it instead of trusting a corrupted
+// header carries a checksum OF ITSELF (the length field): a torn append loses
+// bytes at the end, where the file then stops or reads as zeros, so a header
+// that fails its own checksum in front of anything else is taken for damage,
+// not for a crash, and recovery can refuse it instead of trusting a corrupted
 // length that would misclassify the damage as a torn tail. Files written by
 // v0.1.x predate the file header and use 8-byte record headers with no header
 // checksum; recovery still reads them (see recover()).
@@ -639,13 +639,15 @@ interface Recovery {
  *     shorter than a record header, is a TORN TAIL: the append a crash
  *     interrupted. Only the tail can tear (the log is append-only and every
  *     earlier record was fsync'd), so it is truncated away.
- *   - A v1 header that fails its OWN checksum is damage, never a tear: a torn
- *     append cuts bytes off the end, it does not rewrite bytes it already
- *     wrote. Trusting the corrupted length would misclassify the damage as a
- *     torn tail and silently truncate every committed record after it, so
- *     recovery THROWS. (The legacy format has no header checksum; a damaged
- *     legacy length field still reads as a torn tail — a documented v0.1.x
- *     limitation the v1 format exists to close.)
+ *   - A v1 header that fails its OWN checksum with nothing but zeros after it
+ *     is a TORN TAIL too. The disk may hold the file's new size before it holds
+ *     the bytes, and what is missing when the power goes reads as zeros.
+ *   - With anything else after it that header is taken for damage: a tear does
+ *     not rewrite bytes it already wrote. Trusting the corrupted length would
+ *     misclassify the damage as a torn tail and silently truncate every
+ *     committed record after it, so recovery THROWS. (The legacy format has no
+ *     header checksum; a damaged legacy length field still reads as a torn tail,
+ *     a documented v0.1.x limitation the v1 format exists to close.)
  *   - A record whose payload fails its checksum but ends exactly at the file's
  *     end is a DAMAGED TAIL — a half-flushed final block — and truncates.
  *   - A payload-checksum failure with more data AFTER it cannot be a crash
@@ -666,10 +668,13 @@ function replayLog(
   let replayed = 0;
   while (offset + header <= log.length) {
     const size = readU32(log, offset);
-    if (!legacy && crc32(log.subarray(offset, offset + 4)) !== readU32(log, offset + 4)) {
-      throw new LibreDbError("CORRUPT_WAL", `corrupt WAL record header at offset ${offset}; refusing to open`);
-    }
     const start = offset + header;
+    if (!legacy && crc32(log.subarray(offset, offset + 4)) !== readU32(log, offset + 4)) {
+      if (log.subarray(start).some((byte) => byte !== 0)) {
+        throw new LibreDbError("CORRUPT_WAL", `corrupt WAL record header at offset ${offset}; refusing to open`);
+      }
+      break; // torn tail: the size got there, the bytes did not
+    }
     const end = start + size;
     if (end > log.length) break; // torn tail: fewer bytes than the header promised
     const payload = log.subarray(start, end);
@@ -719,8 +724,8 @@ function recover(file: WalFile): Recovery {
   // foreign file that happens to share those bytes. When identity is
   // ambiguous, destroying is never the answer — refuse, untouched. (The cost
   // is that a crash inside the first 8 bytes of a database's first-ever
-  // commit needs the user to delete the file by hand; nothing in it was ever
-  // acknowledged.)
+  // commit, or one that left zeros in their place (see isLegacyLog), needs the
+  // user to delete the file by hand; nothing in it was ever acknowledged.)
   if (log.length < FILE_HEADER) {
     throw new LibreDbError("NOT_A_DATABASE", "file is too short to be a libredb database; refusing to touch it");
   }

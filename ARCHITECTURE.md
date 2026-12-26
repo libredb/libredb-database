@@ -408,11 +408,13 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 ```
   recover(file):
       replay each intact record in order, rebuilding the sorted array
-      a TORN TAIL -- a header promising more bytes than exist, or the FINAL
-      record's payload failing its crc32 -- is truncated away and fsynced,
+      a TORN TAIL -- a header promising more bytes than exist, the FINAL
+      record's payload failing its crc32, or a v1 header failing its own
+      checksum with nothing but zeros after it (the file's new size reached
+      the disk, the bytes did not) -- is truncated away and fsynced,
       and reported through the open option onRecovery({ truncatedBytes })
-      a payload crc32 failure with intact data AFTER it, or a v1 record
-      header failing its own checksum, is CORRUPTION: recovery throws
+      a payload crc32 failure with intact data AFTER it, or such a header
+      in front of anything but zeros, counts as CORRUPTION: recovery throws
       CORRUPT_WAL and leaves the file untouched -- it never truncates
       committed records to get past damage
 ```

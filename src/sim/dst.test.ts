@@ -92,10 +92,9 @@ test("a torn in-flight append is discarded; committed state survives the crash",
   const db = open({ path: WAL, fs });
   runWorkload(db, steps);
 
-  // Simulate power loss partway through appending the next commit: a record
-  // header promising 0xffff payload bytes, but only 3 reached the buffer, and
-  // NO fsync — so it lives in the un-fsync'd tail a crash can tear.
-  fs.open(WAL).append(Uint8Array.from([0, 0, 0xff, 0xff, 0, 0, 0, 0, 1, 2, 3]));
+  // Simulate power loss partway through appending the next commit: its bytes
+  // got NO fsync, so they live in the un-fsync'd tail a crash can tear.
+  injectTornTail(fs);
   fs.crash();
 
   const recovered = dump(open({ path: WAL, fs }));

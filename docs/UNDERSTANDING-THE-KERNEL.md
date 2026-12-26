@@ -223,7 +223,7 @@ end of the file." It says nothing about memory.
 Memory and disk are two separate worlds -- a JavaScript array on the heap, and a
 byte stream on disk -- and *the kernel's code explicitly bridges them*. Writing
 `employees.insert(...)` runs through `transact`
-([`core.ts`](../src/core.ts) L1001):
+([`core.ts`](../src/core.ts) L1006):
 
 ```ts
 transact(run) {
@@ -234,8 +234,8 @@ transact(run) {
   //     applySet(working, key, value)   // (A) update the in-memory COPY   L405
   //     journal.push({kind:"set",...})  // records the op in a list        L406
   if (log !== null && journal.length > 0)
-    log.append(journal);                      // (B) write to DISK (append + fsync)  L1021
-  committed = working;                        // (C) make it official (atomic swap)  L1022
+    log.append(journal);                      // (B) write to DISK (append + fsync)  L1026
+  committed = working;                        // (C) make it official (atomic swap)  L1027
 }
 ```
 
@@ -249,7 +249,7 @@ Two design choices fall out of this being explicit:
 
 - **Copy-on-write commit.** The transaction works on a *copy* (`working`), and a
   successful commit is a single atomic reference assignment `committed = working`
-  ([`core.ts`](../src/core.ts) L1022). If `run` throws, that line is never reached
+  ([`core.ts`](../src/core.ts) L1027). If `run` throws, that line is never reached
   and `committed` keeps its old value -- so an abort applies nothing, with no undo
   logic. Atomicity is "the reference either changed or it did not."
 - **The order matters: disk before memory.** (B) runs before (C). If the disk
@@ -261,7 +261,7 @@ Two design choices fall out of this being explicit:
 
 A subtle bonus: writes within one transaction accumulate in `journal` (a list in
 RAM) and are flushed as **one** appended record ([`core.ts`](../src/core.ts)
-L1021). Five `set`s in a transaction produce one disk append, not five -- atomicity
+L1026). Five `set`s in a transaction produce one disk append, not five -- atomicity
 and throughput at once.
 
 > Aside: memory-mapped files (mmap) *do* let the OS couple a memory region to a
@@ -282,7 +282,7 @@ the WAL, `fsync`, CRC, and recovery.
 Here is the danger. `append` hands bytes to the OS, but the OS may keep them in
 its **page cache** (RAM) and write to the physical device "later." If the power
 fails in that window, a commit you already reported as successful is lost.
-**`fsync`** ([`core.ts`](../src/core.ts) L231, called at L851; `fsyncSync` in the
+**`fsync`** ([`core.ts`](../src/core.ts) L231, called at L856; `fsyncSync` in the
 Node adapter) is the command that closes this window: "OS, flush this file to
 durable storage now, and do not return until it is there." It is the single line
 that gives the word "durability" its weight.
@@ -299,7 +299,7 @@ writeback) is unsafe. Delegating is not the same as forgetting.
 - An in-flight transaction not yet fsync'd is lost -- which is *correct*
   (atomicity: it never happened).
 - A torn last record is truncated away on recovery, fsync'd, and reported through
-  the `onRecovery` open option ([`core.ts`](../src/core.ts) L782-795).
+  the `onRecovery` open option ([`core.ts`](../src/core.ts) L787-800).
 
 **The trust boundary.** Good systems do not "trust the language" broadly; they
 shrink and make explicit exactly what they must trust. The kernel imports nothing
@@ -341,26 +341,28 @@ write format was designed for the reader.** Every record is length-framed, so th
 reader never guesses where a record ends -- it reads the header, jumps exactly
 that many bytes, and lands on the next record. The format is *self-describing*.
 
-**Cold read -- `recover`** ([`core.ts`](../src/core.ts) L706) reads the whole file
+**Cold read -- `recover`** ([`core.ts`](../src/core.ts) L711) reads the whole file
 and replays every record:
 
 ```
-identify the file first (`recover`, L706):
+identify the file first (`recover`, L711):
   empty file -> new database (header written with the first commit)
   starts with "LRDB" magic -> v1; a newer version -> throw UNSUPPORTED_VERSION
   no magic, but the first record replays cleanly -> legacy v0.1.x
   anything else -> throw NOT_A_DATABASE; the file is left untouched
-then replay records (`replayLog`, L658):
+then replay records (`replayLog`, L660):
   read the record header (12 bytes v1, 8 legacy) -> payloadLength, checksums
-  v1: header fails its own checksum -> throw CORRUPT_WAL             L669
+  v1: if the header fails its own checksum:
+    with more than zeros after it -> throw CORRUPT_WAL               L674
+    with only zeros after it      -> STOP: torn tail                 L676
   end = header end + payloadLength
-  if end > file length -> STOP: torn tail                            L674
+  if end > file length -> STOP: torn tail                            L679
   if crc32(payload) != stored crc:
-    with data after it -> throw CORRUPT_WAL, never truncate          L678
-    at the file's end  -> STOP: damaged tail                         L683
-  replayPayload(payload) -> apply set/delete                         L685
+    with data after it -> throw CORRUPT_WAL, never truncate          L683
+    at the file's end  -> STOP: damaged tail                         L688
+  replayPayload(payload) -> apply set/delete                         L690
   offset = end
-leftover tail bytes -> truncate + fsync, reported via onRecovery    L782-795
+leftover tail bytes -> truncate + fsync, reported via onRecovery    L787-800
 ```
 
 Three things happen as the flat log becomes the in-memory state -- this is the
@@ -476,13 +478,13 @@ db.close();                                // free memory, close the file descri
 
 - **`open`** ([`index.ts`](../src/index.ts) wires the `node:fs` adapter when a
   path is given without one) calls `openLog` -> `recover`
-  ([`core.ts`](../src/core.ts) L815, L706). It opens an append-mode descriptor,
+  ([`core.ts`](../src/core.ts) L820, L711). It opens an append-mode descriptor,
   reads the **whole file** into memory (a positional-read loop over the file
   descriptor in the Node adapter), and replays it into the sorted `committed`
   array. This is the cold boot.
 - **Use.** Reads come from memory; writes append + fsync through the descriptor
   that stays open for the session.
-- **`close`** ([`core.ts`](../src/core.ts) L1036) sets `closed`, closes the file
+- **`close`** ([`core.ts`](../src/core.ts) L1041) sets `closed`, closes the file
   descriptor (`log.close()`), releases the exclusive open lock, and drops the
   array (`committed = []`) for GC. It is idempotent. Importantly, **durability
   does not depend on `close`** -- every commit was already fsync'd, so
@@ -550,7 +552,7 @@ machinery (MVCC + conflict detection). In LibreDB it is *free*: the API is
 synchronous and single-threaded, so each transaction body runs to completion
 before the next begins -- the schedule is serial by construction, and the kernel
 forbids nested transactions to keep it that way
-([`core.ts`](../src/core.ts) L977-979). Cheap serializability is a gift of the
+([`core.ts`](../src/core.ts) L982-984). Cheap serializability is a gift of the
 constraint, not a feature that was built.
 
 ---
@@ -659,10 +661,10 @@ correct, not by absorbing every feature.
 - Record codec: format comment (L439-475), `writeU32` (L495), `readU32` (L504),
   `crc32` (L519), `encodeFileHeader` (L531), `encodeRecord` (L545),
   `replayPayload` (L591).
-- Durability + recovery: `replayLog` (L658), `recover` (L706), `isLegacyLog` (L764),
-  `finishReplay` (L782), `openLog` (L815, fsync at L851), `open` (L913),
-  `transact` (L1001, disk-then-memory at L1021-1022), `compact` (L1030; the new log is
-  written at L865 and put in place at L881), `close` (L1036).
+- Durability + recovery: `replayLog` (L660), `recover` (L711), `isLegacyLog` (L769),
+  `finishReplay` (L787), `openLog` (L820, fsync at L856), `open` (L918),
+  `transact` (L1006, disk-then-memory at L1026-1027), `compact` (L1035; the new log is
+  written at L870 and put in place at L886), `close` (L1041).
 - Adapters and lenses: [`src/adapter/node-fs.ts`](../src/adapter/node-fs.ts),
   [`src/adapter/opfs.ts`](../src/adapter/opfs.ts),
   [`src/adapter/store.ts`](../src/adapter/store.ts),

@@ -18,26 +18,32 @@ import { SimFS } from "./simfs.ts";
 const bytes = (...b: number[]): Uint8Array => new Uint8Array(b);
 const arr = (u: Uint8Array): number[] => Array.from(u);
 
-test("fsync'd bytes always survive a crash; the surviving file is a prefix of all appended bytes", () => {
+test("fsync'd bytes always survive a crash; what is behind them is a prefix of the tail, then zeros or nothing", () => {
   const durable = [1, 2, 3, 4];
   const tail = [5, 6, 7, 8, 9, 10];
 
-  const sim = new SimFS(98765);
-  const file = sim.open("db");
-  file.append(bytes(...durable));
-  file.fsync(); // these four bytes are now durable
-  file.append(bytes(...tail)); // appended but NOT fsync'd
-  sim.crash();
+  const shapes = new Set<string>();
+  for (let seed = 0; seed < 1024; seed++) {
+    const sim = new SimFS(seed);
+    const file = sim.open("db");
+    file.append(bytes(...durable));
+    file.fsync(); // these four bytes are now durable
+    file.append(bytes(...tail)); // appended but NOT fsync'd
+    sim.crash();
 
-  const survived = arr(sim.durableBytes("db"));
-  // The fsync'd prefix is always intact.
-  expect(survived.slice(0, durable.length)).toEqual(durable);
-  // Nothing beyond the appended bytes ever appears, and at most the torn tail
-  // is kept: the survivor is a prefix of durable ++ tail.
-  const all = [...durable, ...tail];
-  expect(survived).toEqual(all.slice(0, survived.length));
-  expect(survived.length).toBeGreaterThanOrEqual(durable.length);
-  expect(survived.length).toBeLessThanOrEqual(all.length);
+    const survived = arr(sim.durableBytes("db"));
+    // The fsync'd prefix is always intact.
+    expect(survived.slice(0, durable.length)).toEqual(durable);
+    // Nothing beyond the appended bytes ever appears: at most the torn tail is
+    // kept, up to a byte from which on it is all zeros.
+    const kept = survived.slice(durable.length);
+    const written = kept.includes(0) ? kept.indexOf(0) : kept.length;
+    expect(kept).toEqual([...tail.slice(0, written), ...Array<number>(kept.length - written).fill(0)]);
+    expect(kept.length).toBeLessThanOrEqual(tail.length);
+    shapes.add(`${kept.length} ${written}`);
+  }
+  // Every length, and in each every byte from which on it can be zeros.
+  expect(shapes.size).toBe((7 * 8) / 2);
 });
 
 test("an un-fsync'd tail is genuinely torn at a seeded point (not all-or-nothing)", () => {

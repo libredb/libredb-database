@@ -423,6 +423,40 @@ test("recovery reports a torn tail through onRecovery instead of dropping it sil
   reopened.close();
 });
 
+test("a last append whose bytes, or the later ones of them, read as zeros is a torn tail", () => {
+  // When the power goes, the disk can hold the file's new size and not yet the bytes. ext4 does so with a commit that
+  // fits into the file's last block, whenever anything else on the machine makes it write its journal just then.
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  const durable = [...file.data];
+  db.transact((tx) => tx.set(bytes(2), bytes(20)));
+  const whole = [...file.data];
+
+  for (let written = durable.length; written < whole.length; written++) {
+    for (let size = written; size <= whole.length; size++) {
+      file.data = [...whole.slice(0, written), ...Array<number>(size - written).fill(0)];
+      let truncated = 0;
+      const reopened = open({ path: "wal", fs, onRecovery: ({ truncatedBytes }) => (truncated = truncatedBytes) });
+      expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
+      expect({ left: file.data, truncated }).toEqual({ left: durable, truncated: size - durable.length });
+    }
+  }
+});
+
+test("zeros in front of an intact record are corruption, not a torn tail", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  const ends = [1, 2, 3].map((n) => {
+    db.transact((tx) => tx.set(bytes(n), bytes(n)));
+    return file.data.length;
+  });
+  const damaged = file.data.map((byte, at) => (at >= (ends[0] as number) && at < (ends[1] as number) ? 0 : byte));
+  file.data = [...damaged];
+  expect(errorFrom(() => open({ path: "wal", fs })).code).toBe("CORRUPT_WAL");
+  expect(file.data).toEqual(damaged); // untouched: the third commit is still in there
+});
+
 // --- issue #23/#10: a short read is an IO fault, never a truncation ---
 
 test("a read that returns fewer bytes than the file holds throws INCOMPLETE_READ", () => {

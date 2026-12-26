@@ -13,7 +13,8 @@
  *   - `durable`  bytes confirmed by an fsync. They ALWAYS survive a crash.
  *   - `pending`  bytes appended since the last fsync. A crash keeps only a
  *                seeded-length PREFIX of them — the "torn tail" — and discards
- *                the rest.
+ *                the rest, or leaves zeros in its place: the file's new size
+ *                can reach the disk before its bytes do.
  *
  * That is the exact POSIX append+fsync guarantee the WAL relies on: a crash can
  * only ever damage the last, un-fsync'd record, so recovery can trust every
@@ -163,15 +164,17 @@ export class SimFS implements FileSystem {
    * Simulate a process/power crash. For every open file the fsync'd bytes are
    * kept in full and the un-fsync'd tail is truncated to a seeded length in
    * [0, pending.length] — modelling the last append being torn anywhere from
-   * "nothing reached disk" to "all of it did". The kept prefix becomes durable
-   * (it is what survived); the rest is gone. Bytes a failed fsync gave up were
-   * never written, so where the file reaches past them they are zeros.
+   * "nothing reached disk" to "all of it did". Every other time, on average, only
+   * a prefix of that was written and the rest of it is zeros. What is kept becomes
+   * durable (it is what survived); the rest is gone. Bytes a failed fsync gave up
+   * were never written, so where the file reaches past them they are zeros.
    */
   crash(): void {
     this.writesLeft = Infinity;
     for (const f of this.files.values()) {
-      const kept = Math.floor(this.random() * (f.pending.length + 1));
-      f.durable = f.durable.concat(f.pending.slice(0, kept));
+      const kept = f.pending.slice(0, Math.floor(this.random() * (f.pending.length + 1)));
+      if (this.random() < 0.5) kept.fill(0, Math.floor(this.random() * (kept.length + 1)));
+      f.durable = f.durable.concat(kept);
       f.pending = [];
       for (const offset of f.lost) if (offset < f.durable.length) f.durable[offset] = 0;
       f.lost.clear();
