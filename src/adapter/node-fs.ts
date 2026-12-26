@@ -191,15 +191,17 @@ function tryCreateLock(lockPath: string, contents: string): boolean {
     if ((error as { code?: string }).code !== "EEXIST") throw error;
     return false;
   }
+  let written = 0;
+  const bytes = Buffer.from(contents, "utf8");
   try {
     // Loop: writeSync may legally write fewer bytes than asked, and a partial
     // sentinel would read as an anonymous stray instead of this holder's lock.
-    const bytes = Buffer.from(contents, "utf8");
-    for (let written = 0; written < bytes.length;) {
-      written += writeSync(fd, bytes, written);
-    }
+    while (written < bytes.length) written += writeSync(fd, bytes, written);
   } finally {
     closeSync(fd);
+    // So would what a write that fails (a full disk) leaves: nobody holds it, and
+    // it would refuse every later open, also once there is room again.
+    if (written < bytes.length) rmSync(lockPath, { force: true });
   }
   return true;
 }

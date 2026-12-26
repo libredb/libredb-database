@@ -411,6 +411,16 @@ test("a non-EEXIST failure creating the lock surfaces unchanged (not LOCKED)", (
   expect((caught as { code?: string }).code).toBe("ENOENT");
 });
 
+test("a lock that cannot be written, as on a full disk, leaves no file to refuse the next open", () => {
+  // A child that may not write to any file creates the lock and fails to fill it: what a full disk does, but on
+  // every disk and for every user.
+  const path = tempPath("db");
+  const attempt = `require(${JSON.stringify(join(import.meta.dir, "node-fs.ts"))}).nodeFileSystem().lock(process.argv[1])`;
+  const child = Bun.spawnSync(["sh", "-c", 'ulimit -f 0; exec "$@"', "sh", process.execPath, "-e", attempt, path]);
+  expect(child.stderr.toString()).toContain("EFBIG");
+  expect(existsSync(`${path}.lock`)).toBe(false);
+});
+
 test("a lock that turns out live at claim time (the reclaim race) is put back and refused", () => {
   // The race the double-check exists for: the holder looks dead at the
   // isStaleLock pre-check but is alive when the claimed bytes are re-judged
