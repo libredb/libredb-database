@@ -17,8 +17,8 @@
  * new directory entry durable until then), replacing it (compaction) renames a
  * finished file over it, the one way to do that a crash cannot split, and the
  * exclusive {@link FileSystem.lock} is a `<path>.lock` file so a second writer,
- * in this process or another one, fails loudly instead of silently corrupting
- * the log.
+ * in this process or another one and by whatever symbolic link, fails loudly
+ * instead of silently corrupting the log.
  */
 import { randomBytes } from "node:crypto";
 import {
@@ -29,8 +29,10 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  lstatSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -164,6 +166,21 @@ export function isStaleLock(lockPath: string): boolean {
   return livenessOf(owner) === "dead";
 }
 
+/**
+ * The lock file of the database at `path`: beside the file itself and named
+ * after it, also when `path` is a symbolic link, or a link to a file that does
+ * not exist yet. Named after the link, it would let a writer in by each path.
+ */
+function lockPathOf(path: string): string {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return `${path}.lock`;
+  try {
+    return `${realpathSync(path)}.lock`;
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error; // ELOOP: links in a circle
+    return lockPathOf(resolve(realpathSync(dirname(path)), readlinkSync(path)));
+  }
+}
+
 /** One attempt to create `lockPath` exclusively. Returns false when it already
  * exists; any other failure (missing directory, permissions) propagates. */
 function tryCreateLock(lockPath: string, contents: string): boolean {
@@ -231,7 +248,7 @@ function claimAndRemoveLock(lockPath: string, verdict: (contents: string) => voi
  * which offers this as its `--force` flag.
  */
 export function forceUnlock(path: string): void {
-  const lockPath = `${path}.lock`;
+  const lockPath = lockPathOf(path);
   if (!existsSync(lockPath)) return; // nothing to remove
   claimAndRemoveLock(lockPath, (contents) => {
     const owner = parseLock(contents);
@@ -373,7 +390,7 @@ export function nodeFileSystem(): FileSystem {
       return walFile(fd, resolve(path)); // resolved now: the working directory may change
     },
     lock(path) {
-      const lockPath = `${path}.lock`;
+      const lockPath = lockPathOf(path);
       const nonce = randomBytes(8).toString("hex");
       const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
       const contents = `${owner.join("\n")}\n`;

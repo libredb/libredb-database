@@ -268,6 +268,51 @@ test("a second lock() against a live holder throws LOCKED", () => {
   release();
 });
 
+test("a database and a symbolic link to it take one lock, beside the file", () => {
+  const path = tempPath("db");
+  const link = join(dirname(path), "link");
+  writeFileSync(path, "");
+  symlinkSync("db", link);
+  for (const [first, second] of [[path, link] as const, [link, path] as const]) {
+    const release = nodeFileSystem().lock?.(first) as () => void;
+    expect(readdirSync(dirname(path)).sort()).toEqual(["db", "db.lock", "link"]);
+    expect(() => nodeFileSystem().lock?.(second)).toThrow(/is locked/);
+    release();
+    expect(readdirSync(dirname(path)).sort()).toEqual(["db", "link"]);
+  }
+});
+
+test("links to a database that is not there yet take the lock it will have", () => {
+  // As an operator prepares a volume: the link first, and the database at its first open.
+  const path = tempPath("new.libredb");
+  const dir = dirname(path);
+  mkdirSync(join(dir, "volume"));
+  symlinkSync("volume", join(dir, "mount"));
+  symlinkSync("../new.libredb", join(dir, "volume", "inner"));
+  symlinkSync("mount/inner", join(dir, "outer"));
+  const release = nodeFileSystem().lock?.(join(dir, "outer")) as () => void;
+  expect(existsSync(`${path}.lock`)).toBe(true);
+  nodeFileSystem().open(join(dir, "outer")).close();
+  expect(existsSync(path)).toBe(true);
+  expect(() => nodeFileSystem().lock?.(path)).toThrow(/is locked/);
+  release();
+  expect(readdirSync(dir).sort()).toEqual(["mount", "new.libredb", "outer", "volume"]);
+});
+
+test("links that lead in a circle are refused with the platform's own error", () => {
+  const path = tempPath("a");
+  symlinkSync("b", path);
+  symlinkSync("a", join(dirname(path), "b"));
+  let caught: unknown;
+  try {
+    nodeFileSystem().lock?.(path);
+  } catch (error) {
+    caught = error;
+  }
+  expect((caught as { code?: string }).code).toBe("ELOOP");
+  expect(readdirSync(dirname(path)).sort()).toEqual(["a", "b"]);
+});
+
 test("a stale lock (dead pid) is reclaimed and locking proceeds", () => {
   const path = tempPath("db");
   writeFileSync(`${path}.lock`, deadLock());
@@ -575,6 +620,12 @@ test("forceUnlock removes dead-holder and unverifiable locks, refuses live and f
   const lockPath = `${path}.lock`;
 
   forceUnlock(path); // no lock at all: a quiet no-op
+
+  const link = join(dirname(path), "link");
+  symlinkSync("db", link);
+  writeFileSync(lockPath, deadLock());
+  forceUnlock(link); // the lock is the file's, whatever leads to it
+  expect(existsSync(lockPath)).toBe(false);
 
   writeFileSync(lockPath, deadLock());
   forceUnlock(path);
