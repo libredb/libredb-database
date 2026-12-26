@@ -432,5 +432,5 @@ Each phase ended green through the gate, committed individually.
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.
 8. **License (done):** runtime-only tripwire via `scripts/license-check.sh` (bunx, no devDependency).
 9. **Release (done):** changesets init + config + first changeset (Node 22 / ES2024 / sideEffects, patch).
-10. **Bun built-ins (done):** `bun fmt`, `bun lint` and `bun check` replace Biome, Oxlint and ESLint; Bun 1.5.0, TypeScript 7.
 10. **CI (done):** `ci.yml` + `sonarcloud.yml` + `publish.yml` committed, SHA-pinned, and now live on GitHub; Dependabot was added afterwards (`.github/dependabot.yml`), optional security workflows remain deferred (see "Deliberately NOT added now").
+11. **Bun built-ins (done):** `bun fmt`, `bun lint` and `bun check` replace Biome, Oxlint and ESLint; Bun 1.5.0, TypeScript 7.
