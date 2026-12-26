@@ -13,7 +13,7 @@
  * reads, appends, fsync and truncate all address the same inode, so a path
  * swapped out from under a live database cannot split reads from writes. Three
  * durability details live here because they are platform facts, not kernel
- * logic: creating the file fsyncs the PARENT DIRECTORY (POSIX does not make a
+ * logic: opening the file fsyncs the PARENT DIRECTORY (POSIX does not make a
  * new directory entry durable until then), replacing it (compaction) renames a
  * finished file over it, the one way to do that a crash cannot split, and the
  * exclusive {@link FileSystem.lock} is a `<path>.lock` file so a second writer,
@@ -40,7 +40,7 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LibreDbError, type FileSystem, type RewriteFile, type WalFile } from "../core.ts";
 
@@ -297,10 +297,10 @@ interface DirSyncIo {
 }
 
 /**
- * Fsync the directory containing `path`, making a just-created file's directory
- * entry durable. POSIX leaves a new entry volatile until the directory itself
- * is fsync'd — without this, a freshly created database (and every commit in
- * it) can vanish wholesale on power loss. Platforms that cannot fsync a
+ * Fsync the directory containing `path`, making the file's directory entry
+ * durable. POSIX leaves a new entry volatile until the directory itself is
+ * fsync'd: without this, a freshly created or compacted database (and every
+ * commit in it) can vanish wholesale on power loss. Platforms that cannot fsync a
  * directory are tolerated (see {@link DIR_FSYNC_UNSUPPORTED}); any other
  * failure — an EIO from the disk — propagates, because a database that cannot
  * make its own existence durable must say so rather than carry on. Exported
@@ -320,7 +320,7 @@ export function fsyncDirectoryOf(path: string, io: DirSyncIo = { openSync, fsync
   }
 }
 
-/** The {@link WalFile} open as `fd` at the absolute `path`. */
+/** The {@link WalFile} open as `fd` at `path`, its real one. */
 function walFile(fd: number, path: string): WalFile {
   return {
     size() {
@@ -366,17 +366,16 @@ function walFile(fd: number, path: string): WalFile {
  * under a name nothing else uses, so that what a crash left there can go.
  */
 function startRewrite(fd: number, path: string): RewriteFile {
-  const target = realpathSync(path); // through a symbolic link: the link itself stays
-  const beside = `${target}.libredb-compact`;
+  const beside = `${path}.libredb-compact`;
   rmSync(beside, { force: true });
   const freshFd = openSync(beside, "ax+", 0o600);
   let committed = false;
   const fresh: RewriteFile = {
-    ...walFile(freshFd, target),
+    ...walFile(freshFd, path),
     commit() {
-      renameSync(beside, target);
+      renameSync(beside, path);
       committed = true; // the path names it now: whatever follows, close() must not delete it
-      fsyncDirectoryOf(target);
+      fsyncDirectoryOf(path);
     },
     close() {
       closeSync(freshFd);
@@ -385,7 +384,7 @@ function startRewrite(fd: number, path: string): RewriteFile {
   };
   try {
     const opened = fstatSync(fd);
-    const found = statSync(target);
+    const found = statSync(path);
     if (found.ino !== opened.ino || found.dev !== opened.dev) {
       throw new Error(`${path} was replaced by another file since it was opened; refusing to overwrite that one`);
     }
@@ -402,10 +401,19 @@ function startRewrite(fd: number, path: string): RewriteFile {
 export function nodeFileSystem(): FileSystem {
   return {
     open(path) {
-      const creating = !existsSync(path);
       const fd = openSync(path, "a+"); // read + append-only writes; creates if missing
-      if (creating) fsyncDirectoryOf(path);
-      return walFile(fd, resolve(path)); // resolved now: the working directory may change
+      try {
+        // Its own path, which no link leads astray and no change of the working
+        // directory: a rewrite goes there.
+        const file = realpath(path);
+        // Not only when this call created it: a process killed before it could
+        // do this, at a creation or a rewrite, left it to whoever builds on it.
+        fsyncDirectoryOf(file);
+        return walFile(fd, file);
+      } catch (error) {
+        closeSync(fd);
+        throw error;
+      }
     },
     lock(path) {
       const lockPath = lockPathOf(path);

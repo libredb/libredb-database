@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -136,6 +137,49 @@ test("fsyncDirectoryOf fsyncs an existing parent directory without error", () =>
   const path = tempPath("synced");
   writeFileSync(path, "x");
   expect(() => fsyncDirectoryOf(path)).not.toThrow();
+});
+
+test("every open makes the file's directory entry durable, not only the one that creates the file", () => {
+  // Whoever created the file, or put a compacted one in its place, may have been killed before it could. A link's own
+  // directory is not the one that names the file.
+  const path = tempPath("db");
+  mkdirSync(join(dirname(path), "links"));
+  symlinkSync("../db", join(dirname(path), "links", "link"));
+  const directories = inChild(
+    `const fs = { ...await import("node:fs") };
+     const opened = new Map();
+     const synced = [];
+     const openSync = (path, ...how) => { const fd = fs.openSync(path, ...how); opened.set(fd, path); return fd; };
+     const fsyncSync = (fd) => { synced.push(opened.get(fd)); fs.fsyncSync(fd); };
+     (await import("bun:test")).mock.module("node:fs", () => ({ ...fs, default: fs, openSync, fsyncSync }));
+     LOAD;
+     for (const path of args) adapter.nodeFileSystem().open(path).close();
+     console.log(synced.join("\\n"));`,
+    path,
+    path,
+    join(dirname(path), "links", "link"),
+  );
+  expect(directories.split("\n")).toEqual(Array(3).fill(realpathSync(dirname(path))));
+});
+
+test.if(existsSync("/proc/self/fd"))("an open that fails after the file was opened closes it again", () => {
+  // The system follows the link, and the path the file then has is longer than any call takes.
+  const link = tempPath("link");
+  const half = Array(11).fill("d".repeat(200)).join("/");
+  const cwd = process.cwd();
+  try {
+    for (const step of [dirname(link), half]) {
+      process.chdir(step);
+      mkdirSync(half, { recursive: true });
+    }
+  } finally {
+    process.chdir(cwd);
+  }
+  symlinkSync(join(half, "link"), link);
+  symlinkSync(join(half, "db"), join(dirname(link), half, "link"));
+  const before = readdirSync("/proc/self/fd").length;
+  expect(() => nodeFileSystem().open(link)).toThrow(/ENAMETOOLONG/);
+  expect(readdirSync("/proc/self/fd").length).toBe(before);
 });
 
 // --- replacing the file (compaction) ---

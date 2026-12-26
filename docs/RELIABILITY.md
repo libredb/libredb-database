@@ -61,9 +61,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 - **A short read is an IO fault, not missing data.** If the filesystem returns fewer bytes than the
   file holds, recovery throws (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail
   and truncating committed transactions.
-- **Creating a database fsyncs the parent directory** (POSIX does not make a new directory entry
-  durable until then), and a recovery truncation is itself fsync'd. On platforms without directory
-  fsync (Windows), new-file entry durability is the OS's best effort.
+- **Opening a database fsyncs the parent directory** (POSIX does not make a new directory entry
+  durable until then, and whoever created the file or compacted it may have been killed before doing
+  so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),
+  new-file entry durability is the OS's best effort.
 - **In the browser (OPFS), the durability point is `flush()`**, which may be weaker than a POSIX
   `fsync` against power loss — see [`BROWSER.md`](./BROWSER.md).
 
