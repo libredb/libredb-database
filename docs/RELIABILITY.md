@@ -30,9 +30,11 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   alone does not verify that, because pids are reused (a container killed and restarted hands out the
   same ones), so on Linux the lock also records when the holder started, and in which container: the
   same pid with another start is a dead holder, and a holder in another container is never judged by
-  its pid. A container that crashed and was then *replaced* (not restarted) leaves a lock nobody can
-  verify: make sure nothing else has the file open, then remove the `.lock` file, or let the CLI's
-  `--force` do it.
+  its pid, also when the two share a pod, a network or a host name. A container is known by what it
+  keeps when it is started again: in Kubernetes the pod and its name there, in Docker the directory of
+  its overlay that takes its writes. One that crashed and was then *replaced* (not restarted), or that
+  has neither (another storage driver), leaves a lock nobody can verify: make sure nothing else has the
+  file open, then remove the `.lock` file, or let the CLI's `--force` do it.
 - **A file that is not a LibreDB database is refused, untouched.** New databases carry an `LRDB`
   magic/version header; a foreign file (a typo'd path) throws `code: "NOT_A_DATABASE"` and is left
   byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path.

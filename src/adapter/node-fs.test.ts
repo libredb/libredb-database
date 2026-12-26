@@ -49,6 +49,17 @@ afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
+/** Run `script`, an async function's body that has the adapter as `adapter`, in a process of its own, and return what it
+ * printed: for what no test may do to the process all of them share, and for what could go on for ever. */
+const inChild = (script: string, ...args: string[]): string => {
+  const load = `const adapter = await import(${JSON.stringify(join(import.meta.dir, "node-fs.ts"))});`;
+  const run = `(async (args) => { ${script.replace("LOAD;", load)} })(process.argv.slice(1))`;
+  const child = Bun.spawnSync([process.execPath, "-e", run, ...args], { timeout: 4_000, killSignal: "SIGKILL" });
+  expect(child.stderr.toString()).toBe("");
+  expect(child.exitedDueToTimeout).toBeFalsy();
+  return child.stdout.toString().trim();
+};
+
 /** A pid above every default Linux pid_max: guaranteed not alive. */
 const DEAD_PID = 4194304;
 const liveLock = (): string => `${LOCK_SENTINEL}\n${process.pid}\n${hostname()}\nnonce\n`;
@@ -579,10 +590,10 @@ onLinux("a lock whose pid now belongs to an unrelated process is reclaimed", () 
 });
 
 onLinux("a holder in another container is never judged by its pid", () => {
-  // Two containers on the host's network share its host name, and each has its own pid 1: neither "no such pid" nor
-  // "started at another time" says anything about a process this container cannot see.
+  // Two containers on the host's network, or in one pod, share a host name, and each has its own pid 1: neither "no such
+  // pid" nor "started at another time" says anything about a process this container cannot see.
   const path = tempPath("db");
-  const elsewhere = lockWith(CONTAINER, "/var/lib/docker/containers/another/hostname").split("\n");
+  const elsewhere = lockWith(CONTAINER, "/snapshots/80805/fs").split("\n");
   elsewhere[STARTED] = "an-earlier-boot 1";
   for (const pid of [String(process.pid), String(DEAD_PID)]) {
     elsewhere[PID] = pid;
@@ -599,15 +610,51 @@ onLinux("a holder in another container is never judged by its pid", () => {
   expect(existsSync(`${path}.lock`)).toBe(false);
 });
 
-test("containerOf() reads the container's id from its /etc/hostname mount, and nothing outside one", () => {
-  // Two lines as Docker mounts them, ids shortened: the same path after a restart, another one per container.
-  const inDocker = [
-    "843 790 0:71 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
-    "856 790 259:10 /var/lib/docker/containers/c014ee81/hostname /etc/hostname rw,relatime - ext4 /dev/nvme0n1p10 rw",
+/** /proc/self/mountinfo as a container has it, ids shortened: its root, with the overlay directory its writes go to, and
+ * what the runtime mounts into it. */
+const mountinfo = (layer: string, ...mounted: string[]): string =>
+  [
+    `6395 6331 0:113 / / rw,relatime - overlay overlay rw,lowerdir=/snapshots/7/fs:/snapshots/6/fs${layer},nouserxattr`,
+    "6396 6395 0:71 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+    ...mounted.map((mount) => `6404 6395 259:7 ${mount} rw,relatime - ext4 /dev/nvme0n1p7 rw`),
     "",
   ].join("\n");
-  expect(containerOf(inDocker)).toBe("/var/lib/docker/containers/c014ee81/hostname");
+
+test("containerOf() tells a container from the one that shares its network", () => {
+  // As Docker mounts them. Both have the first one's host name and its file.
+  const hostname = "/var/lib/docker/containers/614590b6/hostname /etc/hostname";
+  const first = containerOf(mountinfo(",upperdir=/snapshots/80803/fs,workdir=/snapshots/80803/work", hostname));
+  const beside = containerOf(mountinfo(",upperdir=/snapshots/80805/fs,workdir=/snapshots/80805/work", hostname));
+  expect(first).toBe("/snapshots/80803/fs");
+  expect(beside).toBe("/snapshots/80805/fs");
+});
+
+test("containerOf() knows a container in a Kubernetes pod by its place there, whatever is made anew with it", () => {
+  // A container that is started again has another layer, and after the node went down another sandbox as well.
+  const inPod = (name: string, run: number): string =>
+    containerOf(
+      mountinfo(
+        `,upperdir=/snapshots/${run}/fs,workdir=/snapshots/${run}/work`,
+        `/k3s/sandboxes/${run}/hostname /etc/hostname`,
+        `/kubelet/pods/359048b2-5366/containers/${name}/a0f2472${run} /dev/termination-log`,
+      ),
+    );
+  expect(inPod("studio", 1)).toBe("pods/359048b2-5366/containers/studio");
+  expect(inPod("studio", 2)).toBe(inPod("studio", 1));
+  expect(inPod("backup", 1)).not.toBe(inPod("studio", 1));
+});
+
+test("containerOf() gives a container it has no name for one that no other process gives it", () => {
+  const unnamed = mountinfo("", "/containers/614590b6/hostname /etc/hostname");
+  const name = containerOf(unnamed);
+  expect(name).not.toBe("");
+  expect(containerOf(unnamed)).toBe(name); // this process still knows its own lock
+  expect(inChild("LOAD; console.log(adapter.containerOf(args[0]));", unnamed)).not.toBe(name);
+});
+
+test("containerOf() is empty outside a container", () => {
   expect(containerOf("22 1 259:8 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p8 rw\n")).toBe("");
+  expect(containerOf(mountinfo(",upperdir=/writes,workdir=/work"))).toBe(""); // a live system's root is an overlay too
   expect(containerOf("")).toBe(""); // no /proc: macOS, Windows
 });
 

@@ -88,17 +88,32 @@ export function startOf(pid: number, stat: string = readProc(`${pid}/stat`)): st
   return `${readProc("sys/kernel/random/boot_id").trim()} ${tick}`;
 }
 
+/** Stands for a container {@link containerOf} has no name for. No other process
+ * has this one, so none takes itself to be in the same container. */
+const UNNAMED = randomBytes(8).toString("hex");
+
 /**
- * The container this process runs in: the file its runtime mounts as
- * /etc/hostname, whose path on the machine carries the container's id. It
- * survives a restart, and it tells apart two containers that share a host name
- * (`--network host` gives both the machine's). "" outside a container. Exported,
- * like its input, for the tests.
+ * The container this process runs in, by a name it keeps when it is restarted
+ * and that no container beside it has; "" outside a container. The id a runtime
+ * mounts as /etc/hostname is not such a name: the containers of a pod share that
+ * file, and so do two that share a network, each with its own pid 1.
+ *
+ *   - Kubernetes makes a new container at every restart, but puts it in the same
+ *     place in the same pod, one at a time. The kubelet keeps the termination
+ *     log under that place: the pod's uid and the container's name.
+ *   - Docker starts the same container again, and with it the directory of its
+ *     root's overlay that takes its writes.
+ *
+ * Exported, like its input, for the tests.
  */
 export function containerOf(mountinfo: string = readProc("self/mountinfo")): string {
-  // A line's 4th field is the mounted file's own path, its 5th where it appears.
-  const lines = mountinfo.split("\n").map((line) => line.split(" "));
-  return lines.find((fields) => fields[4] === "/etc/hostname")?.[3] ?? "";
+  // A line's 4th field is the mounted file's own path, its 5th where it appears,
+  // and the options of its file system come last.
+  if (!/ \/etc\/hostname /.test(mountinfo)) return "";
+  const name =
+    /\/(pods\/[^/ ]+\/containers\/[^/ ]+)\/[^/ ]+ \/dev\/termination-log /.exec(mountinfo) ??
+    /^(?:\S+ ){4}\/ .*[ ,]upperdir=([^, ]+)/m.exec(mountinfo);
+  return name?.[1] ?? UNNAMED;
 }
 
 /** Parse a lock file's contents. Returns undefined for an empty file or a
