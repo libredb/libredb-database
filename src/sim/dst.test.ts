@@ -218,7 +218,7 @@ test("a partial-append fault latches the database and never destroys acknowledge
   }
 });
 
-test("a failed fsync latches the database; recovery lands on acknowledged state, at most plus the unacknowledged tail", () => {
+test("a failed fsync latches the database, and the commit it failed is not there afterwards", () => {
   for (let seed = 0; seed < 10; seed++) {
     const fs = new SimFS(seed);
     const db = open({ path: WAL, fs });
@@ -230,16 +230,33 @@ test("a failed fsync latches the database; recovery lands on acknowledged state,
     expect(() => db.transact((tx) => tx.set(utf8.encode("doomed"), utf8.encode("x")))).toThrow(/EIO/);
     expect(() => db.transact((tx) => tx.set(utf8.encode("later"), utf8.encode("y")))).toThrow(/reopen/);
 
-    // The doomed commit's bytes were fully appended but never fsync'd: a crash
-    // may keep any prefix of them. The honest durability contract is a LOWER
-    // bound — every acknowledged commit survives; the unacknowledged commit MAY
-    // also survive if its whole record reached the disk (the same contract real
-    // databases have for an errored commit).
+    // Its whole record was in the file, and the caller was told that it failed:
+    // the database takes it back before it says so. The power may go or not.
+    if (seed % 2 === 0) fs.crash();
+    expect(mapEqual(dump(open({ path: WAL, fs })), expected)).toBe(true);
+  }
+});
+
+test("commits made after a failed fsync, by the reopened database, survive a crash", () => {
+  // Fsyncgate: the failed record still reads back whole, so a database that went by what it reads would go on behind
+  // it. No later fsync writes it, and after the crash there would be a hole in front of the acknowledged commits.
+  for (let seed = 0; seed < 25; seed++) {
+    const fs = new SimFS(seed);
+    const before = generateWorkload(seed, { steps: 10, abortRate: 0 });
+    const db = open({ path: WAL, fs });
+    runWorkload(db, before);
+    fs.armFsyncError();
+    expect(() => db.transact((tx) => tx.set(utf8.encode("doomed"), utf8.encode("x")))).toThrow(/EIO/);
+    db.close();
+
+    const after = generateWorkload(seed + 1000, { steps: 10, abortRate: 0 });
+    runWorkload(open({ path: WAL, fs }), after);
     fs.crash();
-    const recovered = dump(open({ path: WAL, fs }));
-    const withDoomed = new Map(expected);
-    withDoomed.set("doomed", "x");
-    expect(mapEqual(recovered, expected) || mapEqual(recovered, withDoomed)).toBe(true);
+
+    const expected = new Map<string, string>();
+    applySteps(expected, before);
+    applySteps(expected, after);
+    expect(mapEqual(dump(open({ path: WAL, fs })), expected)).toBe(true);
   }
 });
 

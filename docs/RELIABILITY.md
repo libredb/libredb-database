@@ -14,11 +14,14 @@ that one record.
 
 The failure modes *outside* the clean-crash model are handled explicitly rather than assumed away:
 
-- **A failed append or fsync (ENOSPC, EIO) latches the database.** The tail of the log may hold a torn
-  record, so every later `transact()` throws (`code: "FAILED"`) until the file is closed and reopened —
-  reopening repairs the tail. Without the latch, later "successful" commits would sit behind the torn
-  record and be silently destroyed by the next recovery. Never assume a write after a failed fsync is
-  safe (the "fsyncgate" lesson).
+- **A failed append or fsync (ENOSPC, EIO) takes the commit back and latches the database.** The log is
+  cut to where it was, so the next open neither finds a commit that was reported as failed nor builds on
+  it: after a failed fsync a record can read back whole and still never reach the disk (the "fsyncgate"
+  lesson), and every commit behind it would be lost with it. On a disk that has just failed the cut can
+  fail as well, and then the tail may hold a torn record or the failed commit. So every later
+  `transact()` throws (`code: "FAILED"`) until the file is closed and reopened, which repairs a torn
+  tail. Without the latch, later "successful" commits would sit behind the torn record and be
+  silently destroyed by the next recovery.
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic
@@ -75,9 +78,10 @@ independent committed-map model (sharing no code with the engine) is the oracle 
 compared against.
 
 Beyond clean crashes, the suite injects the IO faults the contract above names: an append that
-persists only a torn prefix then throws, an fsync that throws, short reads, mid-log corruption, and
-multi-cycle crash-recover-write schedules — asserting in each case that acknowledged commits survive
-and the database latches instead of appending past damage. A separate seeded fuzz drives binary keys
+persists only a torn prefix then throws, an fsync that throws and leaves bytes that can be read but
+never reach the disk, short reads, mid-log corruption, and multi-cycle crash-recover-write schedules.
+Each case asserts that acknowledged commits survive, that a failed commit is gone, and that the
+database latches instead of appending past damage. A separate seeded fuzz drives binary keys
 and values (the full byte alphabet, empty and multi-KB payloads) through commit/crash/recovery and
 asserts the recovered store is exactly the model and strictly sorted.
 
@@ -126,8 +130,9 @@ Each committed transaction is then a length-framed, CRC-32-checksummed redo reco
 single write-ahead log (there is no separate data file — the log *is* the database). The commit
 sequence is: encode the transaction's writes into one record, append it to the log, `fsync`, and only
 *then* swap the in-memory committed state to make the writes visible. The fsync happens before the
-swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the database
-latches failed and the swap never happens — memory and disk stay on the prior state. On reopen the log
+swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the log is cut back
+to where it was, the database latches failed and the swap never happens: memory and disk stay on the
+prior state. On reopen the log
 is replayed into an in-memory sorted array; a torn tail record (a crash mid-append) fails its
 length/CRC check and is truncated away (and reported via `onRecovery`), leaving exactly the committed
 prefix — while a bad record with intact records after it refuses the open as corruption.

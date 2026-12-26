@@ -392,9 +392,10 @@ The fsync happens *before* the in-memory commit becomes visible:
 ```
 
 So when `transact()` returns, the change is on disk. If the append or fsync
-fails, `transact()` throws a typed error (code FAILED) with memory keeping the
-prior state -- and the database latches: every later `transact()` throws FAILED
-until it is closed and reopened. Appending past a possibly-torn tail could let
+fails, the log is cut back to where it was and `transact()` throws a typed error
+(code FAILED) with memory keeping the prior state -- and the database latches:
+every later `transact()` throws FAILED until it is closed and reopened, because
+the cut can fail as well. Appending past a possibly-torn tail could let
 the next recovery silently discard later, acknowledged commits; refusing
 further writes is what keeps "a returned transact() is durable" true. A
 read-only transaction writes nothing to the log.

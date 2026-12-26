@@ -176,11 +176,11 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   latch, the exclusive-lock seam, typed errors) plus the prose that keeps each mechanism teachable.
   Comprehension time remains the governing metric; the ~1,000-physical-line starting target still
   holds, with the code half comfortably inside the original budget.
-  **Update (2026-12-26, compaction):** `core.ts` is 1,040 physical lines, 492 of them code. That is 40
-  past the ~1,000-line starting target, and the code half is still under ~500. Compaction itself is
-  about 40 lines of code; it is here and not beside the kernel because it replaces the log, the most
-  dangerous thing done to it. What it needs from the platform (a second file, an atomic rename) stays
-  in the adapter, behind one optional method of the seam.
+  **Update (2026-12-26, compaction and taking a failed commit back):** `core.ts` is 1,054 physical
+  lines, 500 of them code. That is 54 past the ~1,000-line starting target, and the code half is at its
+  original ~500. Compaction itself is about 40 lines of code; it is here and not beside the kernel
+  because it replaces the log, the most dangerous thing done to it. What it needs from the platform (a
+  second file, an atomic rename) stays in the adapter, behind one optional method of the seam.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded

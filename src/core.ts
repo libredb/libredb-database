@@ -198,7 +198,8 @@ export interface Database {
  */
 export interface FileSystem {
   /** Open the log file at `path` for reading and appending, creating it if it
-   * is absent, and return a handle to it. */
+   * is absent, and return a handle to it. Once this returns, the path durably
+   * names that file. */
   open(path: string): WalFile;
   /**
    * Optional: take an exclusive advisory lock on the database at `path`,
@@ -826,7 +827,7 @@ function openLog(
   } catch (error) {
     // A refused open (foreign file, corruption, unsupported version, short
     // read, a throwing onRecovery) must not leak the file handle.
-    closeAfterFailure(file);
+    cleanUp(() => file.close());
     throw error;
   }
   let { needsHeader, legacy } = recovery;
@@ -834,7 +835,7 @@ function openLog(
     entries: recovery.entries,
     log: {
       append(ops) {
-        const record = encodeRecord(ops, legacy);
+        let record = encodeRecord(ops, legacy);
         if (needsHeader) {
           // First commit of a new database: header and record go down in ONE
           // append, so a crash can only ever leave a recognizable prefix
@@ -842,12 +843,24 @@ function openLog(
           const first = new Uint8Array(FILE_HEADER + record.length);
           first.set(encodeFileHeader(), 0);
           first.set(record, FILE_HEADER);
-          file.append(first);
-          needsHeader = false;
-        } else {
-          file.append(record);
+          record = first;
         }
-        file.fsync(); // the durability point: bytes are on disk before we return
+        const end = file.size();
+        try {
+          file.append(record);
+          file.fsync(); // the durability point: bytes are on disk before we return
+        } catch (error) {
+          // The caller will hear that this commit failed, so the next open must
+          // not find it. Nor may it build on it: a record whose fsync failed can
+          // read back whole and never reach the disk, a hole in front of every
+          // later commit once the power goes.
+          cleanUp(() => {
+            file.truncate(end);
+            file.fsync();
+          });
+          throw error;
+        }
+        needsHeader = false;
       },
       rewrite(entries) {
         const fresh = file.rewrite?.();
@@ -861,7 +874,7 @@ function openLog(
           fresh.fsync();
           return fresh;
         } catch (error) {
-          closeAfterFailure(fresh); // not committed, so this discards it
+          cleanUp(() => fresh.close()); // not committed, so this discards it
           throw error;
         }
       },
@@ -880,11 +893,11 @@ function openLog(
   };
 }
 
-/** Close `file` because of an error already on its way to the caller, which a
- * close that fails as well must not hide. */
-function closeAfterFailure(file: WalFile): void {
+/** Take `step` because of an error already on its way to the caller, which a
+ * step that fails as well must not hide. */
+function cleanUp(step: () => void): void {
   try {
-    file.close();
+    step();
   } catch {
     // The first error is the one to surface.
   }
@@ -937,11 +950,12 @@ export const open: Open = (options) => {
   }
 
   let closed = false;
-  // Latched on the first commit that fails to reach the disk. A failed append
-  // can leave a torn record at the tail; appending MORE records after it would
-  // let the next recovery truncate them away even though their transact()
-  // returned success. Refusing all further writes until reopen (which repairs
-  // the tail) is what keeps an acknowledged commit durable. Compaction latches
+  // Latched on the first commit that fails to reach the disk. It is taken back
+  // off the log, but on a disk that has just failed that can fail as well and
+  // leave a torn record at the tail; appending MORE records after it would let
+  // the next recovery truncate them away even though their transact() returned
+  // success. Refusing all further writes until reopen (which repairs the tail)
+  // is what keeps an acknowledged commit durable. Compaction latches
   // for the same reason when the new log fails to take the old one's place: the
   // next commit could go to the one the path does not name.
   let failed = false;
@@ -1001,9 +1015,9 @@ export const open: Open = (options) => {
           );
         }
         // Reached only if run() did not throw. Make the commit DURABLE before
-        // exposing it in memory. If the append or fsync fails, the tail of the
-        // file may hold a torn record — so the database latches (see `failed`)
-        // and memory keeps the prior state; reopening repairs the tail.
+        // exposing it in memory. If the append or fsync fails, the log is cut
+        // back to where it was, memory keeps the prior state, and the database
+        // latches (see `failed`).
         if (log !== null && journal.length > 0) persist("commit", () => log.append(journal));
         committed = working;
         return result;

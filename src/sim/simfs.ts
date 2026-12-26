@@ -20,6 +20,11 @@
  * record up to the first torn/corrupt one. Everything is driven by a seeded
  * PRNG, so any failure is replayable byte-for-byte from its seed.
  *
+ * An fsync that FAILS is worse than one that never ran ("fsyncgate"): Linux gives
+ * the bytes up but keeps showing them, so they read back until the crash and no
+ * later fsync writes them. What was written behind them survives, and they are a
+ * hole of zeros in front of it.
+ *
  * A file that is to replace another (compaction) has the same two pools and no
  * path until its commit(), so one put in place without an fsync is torn too.
  */
@@ -31,6 +36,8 @@ import { mulberry32 } from "./prng.ts";
 interface SimFile {
   durable: number[];
   pending: number[];
+  /** Offsets of the bytes a failed fsync gave up: readable until the crash. */
+  readonly lost: Set<number>;
 }
 
 /**
@@ -50,8 +57,8 @@ export class SimFS implements FileSystem {
    * never the full record — then throws, modelling ENOSPC/EIO cutting a write
    * short at an arbitrary point including before it started. */
   private appendErrorArmed = false;
-  /** When set, the NEXT fsync throws — the bytes stay pending (not durable),
-   * modelling a durability point that failed after the write. */
+  /** When set, the NEXT fsync throws and gives the pending bytes up, modelling a
+   * durability point that failed after the write. */
   private fsyncErrorArmed = false;
   /** Writes (append, fsync, commit) left before the power goes; see
    * {@link SimFS.cutPowerAfter}. */
@@ -64,7 +71,7 @@ export class SimFS implements FileSystem {
   open(path: string): WalFile {
     let file = this.files.get(path);
     if (file === undefined) {
-      file = { durable: [], pending: [] };
+      file = { durable: [], pending: [], lost: new Set() };
       this.files.set(path, file);
     }
     return this.handle(path, file);
@@ -94,6 +101,7 @@ export class SimFS implements FileSystem {
         if (this.powerFails()) throw new Error("simfs: the power went");
         if (this.fsyncErrorArmed) {
           this.fsyncErrorArmed = false;
+          for (let i = 0; i < f.pending.length; i++) f.lost.add(f.durable.length + i);
           throw new Error("simfs: injected fsync fault (EIO)");
         }
         f.durable = f.durable.concat(f.pending);
@@ -108,7 +116,7 @@ export class SimFS implements FileSystem {
   }
 
   private rewrite(path: string): RewriteFile {
-    const fresh: SimFile = { durable: [], pending: [] };
+    const fresh: SimFile = { durable: [], pending: [], lost: new Set() };
     return {
       ...this.handle(path, fresh),
       commit: () => {
@@ -145,8 +153,8 @@ export class SimFS implements FileSystem {
     this.appendErrorArmed = true;
   }
 
-  /** Arm a one-shot fsync fault: the next {@link WalFile.fsync} throws and the
-   * appended bytes stay in the un-fsync'd (crash-tearable) pending pool. */
+  /** Arm a one-shot fsync fault: the next {@link WalFile.fsync} throws, and the
+   * appended bytes can be read until the crash but are never written. */
   armFsyncError(): void {
     this.fsyncErrorArmed = true;
   }
@@ -156,7 +164,8 @@ export class SimFS implements FileSystem {
    * kept in full and the un-fsync'd tail is truncated to a seeded length in
    * [0, pending.length] — modelling the last append being torn anywhere from
    * "nothing reached disk" to "all of it did". The kept prefix becomes durable
-   * (it is what survived); the rest is gone.
+   * (it is what survived); the rest is gone. Bytes a failed fsync gave up were
+   * never written, so where the file reaches past them they are zeros.
    */
   crash(): void {
     this.writesLeft = Infinity;
@@ -164,6 +173,8 @@ export class SimFS implements FileSystem {
       const kept = Math.floor(this.random() * (f.pending.length + 1));
       f.durable = f.durable.concat(f.pending.slice(0, kept));
       f.pending = [];
+      for (const offset of f.lost) if (offset < f.durable.length) f.durable[offset] = 0;
+      f.lost.clear();
     }
   }
 
@@ -207,6 +218,7 @@ export class SimFS implements FileSystem {
 
   private truncateTo(f: SimFile, length: number): void {
     if (length >= f.durable.length + f.pending.length) return; // nothing to drop
+    for (const offset of f.lost) if (offset >= length) f.lost.delete(offset);
     if (length <= f.durable.length) {
       f.durable.length = length;
       f.pending = [];

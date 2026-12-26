@@ -163,3 +163,31 @@ test("truncate shrinks across the durable/pending boundary and is a no-op past E
   file.truncate(99);
   expect(file.size()).toBe(2);
 });
+
+test("bytes a failed fsync gave up read back until the crash, and are zeros behind it", () => {
+  const fs = new SimFS(5);
+  const file = fs.open("wal");
+  file.append(bytes(1, 2));
+  file.fsync();
+  file.append(bytes(3, 4));
+  fs.armFsyncError();
+  expect(() => file.fsync()).toThrow(/EIO/);
+  file.append(bytes(5));
+  file.fsync(); // succeeds, and says nothing of 3 and 4
+  expect(file.read(0, 10)).toEqual(bytes(1, 2, 3, 4, 5));
+  fs.crash();
+  expect(file.read(0, 10)).toEqual(bytes(1, 2, 0, 0, 5));
+});
+
+test("cutting off what a failed fsync gave up leaves nothing of it behind", () => {
+  const fs = new SimFS(5);
+  const file = fs.open("wal");
+  file.append(bytes(1, 2));
+  fs.armFsyncError();
+  expect(() => file.fsync()).toThrow(/EIO/);
+  file.truncate(0);
+  file.append(bytes(6, 7));
+  file.fsync();
+  fs.crash();
+  expect(file.read(0, 10)).toEqual(bytes(6, 7));
+});
