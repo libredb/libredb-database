@@ -8,8 +8,8 @@
     "rootDir": "src",
     "declaration": true,
     // Emit .d.ts purely from explicit annotations (no whole-program type
-    // inference), making declaration emit fast, parallelizable, and TS7
-    // (tsgo) ready. Lives here, not in the base config: the base sets
+    // inference), making declaration emit fast and parallelizable.
+    // Lives here, not in the base config: the base sets
     // noEmit/no-declaration, where isolatedDeclarations errors with TS5069.
     "isolatedDeclarations": true
   },

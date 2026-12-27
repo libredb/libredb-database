@@ -123,7 +123,7 @@ function tryCreateLock(lockPath: string, contents: string): boolean {
     // Loop: writeSync may legally write fewer bytes than asked, and a partial
     // sentinel would read as an anonymous stray instead of this holder's lock.
     const bytes = Buffer.from(contents, "utf8");
-    for (let written = 0; written < bytes.length; ) {
+    for (let written = 0; written < bytes.length;) {
       written += writeSync(fd, bytes, written);
     }
   } finally {
@@ -254,7 +254,7 @@ export function nodeFileSystem(): FileSystem {
           return filled === length ? out : out.subarray(0, filled);
         },
         append(bytes) {
-          for (let written = 0; written < bytes.length; ) {
+          for (let written = 0; written < bytes.length;) {
             written += writeSync(fd, bytes, written);
           }
         },

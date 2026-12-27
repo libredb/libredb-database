@@ -1,5 +1,5 @@
-# EditorConfig (https://editorconfig.org) - matches the Biome formatter settings
-# so editors agree before Biome ever runs.
+# EditorConfig (https://editorconfig.org) - matches the bun fmt settings
+# so editors agree before it ever runs.
 root = true
 
 [*]

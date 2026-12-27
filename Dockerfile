@@ -13,10 +13,10 @@
 # Stage 1: compile the CLI for the build platform (buildx sets it per --platform,
 # so the same Dockerfile cross-builds amd64 and arm64).
 # Pinned by digest (the tag is mutable) for a reproducible, supply-chain-safe
-# build; the tag stays for readability and tracks .bun-version (1.3.14, the same
+# build; the tag stays for readability and tracks .bun-version (1.5.0, the same
 # Bun the binaries job pins via setup-bun). Bump both the tag and the digest
 # together when .bun-version changes.
-FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS build
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS build
 WORKDIR /src
 # bun build --compile bundles only the source it reaches; the CLI imports nothing
 # outside src/, so no package.json/tsconfig and no `bun install` are needed.

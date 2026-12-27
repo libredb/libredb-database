@@ -340,8 +340,7 @@ function applyDelete(entries: StoredEntry[], key: Key): void {
  * the changes that must outlive a crash.
  */
 type Op =
-  | { readonly kind: "set"; readonly key: Key; readonly value: Value }
-  | { readonly kind: "delete"; readonly key: Key };
+  { readonly kind: "set"; readonly key: Key; readonly value: Value } | { readonly kind: "delete"; readonly key: Key };
 
 /** Is `value` a thenable — the duck-typed shape `await` would latch onto?
  * Used to reject async transaction bodies (see {@link Database.transact}). */
