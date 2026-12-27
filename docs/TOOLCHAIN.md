@@ -44,7 +44,7 @@ errors in the first-pass research; the corrections are baked into the configs be
 | Security (CI) | PARTLY ADOPTED | npm trusted publishing + provenance (live in publish.yml); CodeQL, Scorecard, osv-scanner, dependency-review still deferred | Provenance ships with every release |
 | Dependency updates | ADOPT (CI) | Dependabot | `.github/dependabot.yml`: weekly actions/docker/npm update PRs, devDependencies grouped |
 | Code quality (CI) | ADOPT (live) | SonarCloud | Cloud SAST + coverage; analysis runs on every push/PR, quality-gate and coverage badges in the README |
-| CI gate | ADOPT (live) | GitHub Actions | Mirrors `bun run gate` on every push/PR, plus a Node 22 smoke job and the tests on Windows and macOS |
+| CI gate | ADOPT (live) | GitHub Actions | Mirrors `bun run gate` on every push/PR, plus a Node 22 smoke job and the tests on Windows |
 
 ## Cross-cutting integration realities (verifier-surfaced)
 
@@ -363,8 +363,9 @@ least-privilege `permissions: contents: read`. Bump the pins by resolving the ne
 - **CI gate** (`.github/workflows/ci.yml`): runs `bun run gate` (+ secrets, audit, license) on push/PR,
   plus a `node 22 smoke` job that builds `dist/`, smoke-tests the built package under Node 22
   (`scripts/node-smoke.mjs`), and compiles + round-trips the standalone CLI binary.
-  The gate runs on Linux only, so a third job runs the tests and the Node smoke test on Windows and macOS:
-  that is where a file opened in append mode turned out not to be truncatable (Windows), which no Linux run can show.
+  The gate runs on Linux only, so a third job runs the tests and the Node smoke test on Windows, where a file
+  opened in append mode cannot be truncated: a database left with half a record did not open there, and no Linux
+  run can show that.
   Needs no secrets, so it runs on FORK PRs too - this is the check that gates external contributions.
   For green to actually block a merge, enable branch protection on `main` (require the `gate` status
   check + a PR review); the workflow only reports, it does not block by itself.
