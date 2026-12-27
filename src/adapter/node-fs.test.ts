@@ -674,7 +674,7 @@ onPosix("a lock that cannot be claimed is left in place and the failure surfaces
   // creating it fails for every user; a permission error would not fail under root.
   const limit = process.platform === "darwin" ? 1024 : 4096; // PATH_MAX, its terminating zero included
   const room = limit - "/d.lock".length - 1;
-  let dir = dirname(tempPath("d"));
+  let dir = realpathSync(dirname(tempPath("d"))); // the limit counts the real path, and on macOS a link leads here
   while (dir.length + 1 < room) dir = join(dir, "d".repeat(Math.min(200, room - dir.length - 1)));
   mkdirSync(dir, { recursive: true });
   const path = join(dir, "d");
