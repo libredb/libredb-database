@@ -298,7 +298,7 @@ setup from §4.1.
   space you get, how to ask for it, and what happens when it runs out are in §7.
 - **An OPFS file cannot be compacted.** The log grows with every write, dead records count against
   the origin's quota, and `db.compact()` throws `INVALID_ARGUMENT` here: it replaces the file in one
-  step, which a sync access handle cannot do. (In memory it is a no-op.)
+  step, which a sync access handle cannot do. (In memory it is a no-op.) What to do instead is in §7.5.
 - **In-memory is ephemeral.** `open()` data vanishes on reload — by design.
 - **Release the handle.** Call `db.close()` (which closes the sync access handle)
   when you're done, e.g. on `worker` teardown, so the file's exclusive lock is
@@ -315,7 +315,8 @@ setup from §4.1.
 different ceilings answer that, and they are not the same number:
 
 1. **Memory** — the whole store lives in RAM. This is the real limit today.
-2. **WAL growth** — the file grows with write *history*, not just live data.
+2. **WAL growth** — the file grows with write *history*, not just live data, and
+   on OPFS nothing shrinks it yet.
 3. **The origin's storage quota** — usually the largest of the three, and the
    only one people expect.
 
@@ -340,9 +341,10 @@ runtime (§7.2) rather than budgeting against the table.
 | Safari / WebKit (macOS 14+, iOS 17+) | ~60% of disk in the browser; ~15% for a non-browser app embedding web content | the same |
 
 Two details that catch people out: Firefox's best-effort mode is capped at
-**10 GiB** however large the disk is, and in WebKit a cross-origin iframe gets
-roughly a tenth of its parent's quota. Eviction is also all-or-nothing — an
-origin's storage is dropped as a whole, never partially.
+**10 GiB** however large the disk is, and all origins of one site share that cap;
+and in WebKit a cross-origin iframe gets roughly a tenth of its parent's quota.
+Eviction is also all-or-nothing — an origin's storage is dropped as a whole, never
+partially.
 
 Reference: MDN,
 [Storage quotas and eviction criteria](https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria).
@@ -373,8 +375,8 @@ it is then cleared only by explicit user action.
 You ask for it with `navigator.storage.persist()`. Two facts to design around:
 
 - **It is a request, not a switch.** The browser decides by its own rules
-  (Firefox prompts; Chromium decides from engagement signals). Read the boolean
-  it resolves to and handle `false`.
+  (Firefox prompts; Chromium decides from engagement signals; WebKit refuses it to
+  most sites, see below). Read the boolean it resolves to and handle `false`.
 - **It is a `Window` method.** `persist()` is not exposed in workers, so it
   cannot be called from the database Worker. `persisted()` and `estimate()`
   *are* worker-exposed.
@@ -406,12 +408,14 @@ const { usage, quota } = await navigator.storage.estimate();
 
 **Safari/WebKit adds a rule of its own.** With cross-site tracking prevention
 enabled, an origin the user has not interacted with for seven days of browser use
-has its script-created storage deleted. A web app added to the Home Screen is not
-part of Safari and keeps its own counter of days of use, which using the app
-resets — that is a separate counter, not an exemption. For a database this is the
-eviction risk that matters more than quota, and persistent storage is what
-mitigates it. (References: MDN, above; WebKit,
-[Full Third-Party Cookie Blocking and More](https://webkit.org/blog/10218/full-third-party-cookie-blocking-and-more/).)
+has its script-created storage deleted. For a database this is the eviction risk
+that matters more than quota, and `persist()` does not take it away: WebKit
+currently grants it only to sites that are exempt from the deletion anyway, such
+as a web app opened from the Home Screen, and resolves to `false` in an ordinary
+tab. So on Safari, ask users to add the app to the Home Screen, and give everyone
+else an export or sync path. (References: MDN, above; WebKit,
+[Full Third-Party Cookie Blocking and More](https://webkit.org/blog/10218/full-third-party-cookie-blocking-and-more/)
+and [Updates to Storage Policy](https://webkit.org/blog/14403/updates-to-storage-policy/).)
 
 ### 7.4 What happens when the quota runs out
 
@@ -425,7 +429,7 @@ IO-failure path — there is no browser-specific error handling, by design:
   opfsFileSystem(handle).append()      adapter/opfs.ts - passes it through
         |
         v
-  kernel commit path: append -> fsync  core.ts - catches, latches
+  kernel commit path: append -> fsync  core.ts - takes the commit back, latches
         |
         v
   LibreDbError { code: "FAILED", cause: QuotaExceededError }
@@ -435,14 +439,15 @@ Concretely:
 
 - the `transact()` that hit the wall throws `code: "FAILED"`, carrying the
   browser's `QuotaExceededError` as `cause`;
-- its writes are **not** applied in memory — RAM and the file stay on the last
-  good state;
+- its writes are **not** applied: memory keeps the last good state, and the log is
+  cut back to where it was before the commit;
 - the database **latches**. Every later `transact()` throws `FAILED` too,
   **including read-only ones** (every read runs inside a transaction), until you
-  `close()` and open again;
-- reopening replays the log, truncates any partially-written tail record the
-  failure left — which also returns those bytes — and reports the truncation
-  through `onRecovery`.
+  `close()` and open again. `close()` also closes the sync access handle, so the
+  next `open()` needs a new one;
+- after the reopen, everything committed before the failure is there and can be
+  read. `onRecovery` reports something only if cutting the log back failed as
+  well and left a torn record at its end.
 
 ```ts
 import { LibreDbError, kv } from "@libredb/libredb/browser";
@@ -453,8 +458,9 @@ try {
   if (error instanceof LibreDbError && error.code === "FAILED") {
     const cause = error.cause as { name?: string } | undefined;
     if (cause?.name === "QuotaExceededError") {
-      // Out of quota. This instance is done: close(), release the sync access
-      // handle, free space, then open again.
+      // Out of quota. This instance is done: close() it, create a new sync
+      // access handle and open again. Reads work then; writes keep failing
+      // until the origin has room.
     }
   }
 }
@@ -466,8 +472,10 @@ contract in [`RELIABILITY.md`](./RELIABILITY.md); this section only connects the
 browser's failure to it.
 
 **One trap specific to append-only storage: deleting data does not free quota.**
-A delete appends a tombstone record, so the file gets *bigger*. Recovering space
-means compaction (§7.5), not deletion.
+A delete appends a tombstone record, so the file gets *bigger*, and once the quota
+is full the delete itself fails and latches the database again. Room has to come
+from somewhere else: the origin's other data (IndexedDB, the Cache API), or in
+Firefox the larger quota that comes with persistent storage.
 
 ### 7.5 WAL growth: quota is spent on history, not just data
 
@@ -478,11 +486,17 @@ times can easily sit behind a multi-gigabyte file — the quota is consumed by
 superseded versions and tombstones, not by your data.
 
 Compaction is what reclaims that history (one record per live key, superseded
-versions and tombstones dropped). **It is not built yet** — it is tracked as
-[#12](https://github.com/libredb/libredb-database/issues/12). Until it lands the
-only way to reclaim space is to do it by hand: read the live data out of the
-database, write it into a fresh file, and remove the old one. Treat that as a
-stopgap, not a feature.
+versions and tombstones dropped). On Node `db.compact()` does it. **On OPFS it does
+not work yet**: it replaces the file in one step, which a sync access handle cannot
+do, so it throws `INVALID_ARGUMENT` and leaves the database as it was.
+
+Until then, reclaim space by hand: open a second OPFS file as a new database, copy
+the live data over, and delete the old file once the new one is complete. Copy
+from one `transact()` to the other rather than through a lens, so that every
+namespace and the catalog come along, and split a large set over several
+transactions, because each one is built in memory before it is written. Both files
+count against the quota while you do it, so do it while there is still room, not
+after a write has failed.
 
 ### 7.6 The ceiling that actually stops you: memory
 
@@ -490,9 +504,12 @@ Quota is rarely the first wall. LibreDB keeps the **whole store in memory** as o
 sorted array (the file is only the log that rebuilds it), and `open()` currently
 reads the **entire log into a single `Uint8Array`** before replaying it. So:
 
-- **steady state** costs roughly your live data set, in RAM, in the Worker;
-- **peak at open** is the log's bytes *plus* the live set they replay into — up to
-  about twice the file size when most of the log is still live.
+- **steady state** costs your live data set plus an overhead for every record, in
+  RAM, in the Worker. Large values cost about their size, small ones a multiple:
+  200,000 records with values of 100 bytes, 23 MB of data, took 116 MB in V8;
+- **peak at open** is the log's bytes *plus* the live set they replay into: about
+  twice the file size when most of the log is still live and the values are large,
+  more when they are small.
 
 Above that sit two harder caps, neither of them LibreDB's:
 
@@ -503,7 +520,8 @@ Above that sit two harder caps, neither of them LibreDB's:
 - **The tab or Worker's memory budget**, which is much lower on mobile, in
   embedded WebViews, and in headless/CI browsers than the engine cap suggests.
 
-Rules of thumb for the engine as it stands — guidance, not guarantees:
+Rules of thumb for the engine as it stands — guidance, not guarantees. They assume
+values of a kilobyte or more; many small records reach each row sooner:
 
 | Live data set | What to expect |
 | --- | --- |
@@ -512,7 +530,7 @@ Rules of thumb for the engine as it stands — guidance, not guarantees:
 | ~1 GB | the practical edge — slow opens, and peak memory is the risk |
 | ~10 GB | out of reach today, whatever quota `estimate()` reports |
 
-These are the same limits LibreDB has on Node: they come from the in-memory store
+Memory limits LibreDB on Node in the same way: it comes from the in-memory store
 (see [`ARCHITECTURE.md`](../ARCHITECTURE.md) section 5), not from the browser.
 Bounding `open()`'s memory by streaming recovery record-by-record is tracked in
 [#64](https://github.com/libredb/libredb-database/issues/64).
@@ -522,32 +540,20 @@ against memory first, then check the quota can hold the log that memory implies.
 
 ### 7.7 A worked example
 
-An offline-first app keeps customer records, cached API responses, and a local
-event log in one `.libredb` file. At launch: 300 MB live, a 400 MB file. Six
-months of edits later: **450 MB live, a 2.2 GB file** — the extra 1.8 GB is
+An offline-first app launches with 300 MB live in a 400 MB file. Six months of
+edits later it holds **450 MB live in a 2.2 GB file**; the other 1.8 GB is
 superseded versions and tombstones, not data.
 
-What each piece of the picture tells the developer:
+- **Quota** is not the problem: `estimate()` reports 2.2 GB used out of tens of GB.
+- **Memory** is: opening allocates the 2.2 GB in one buffer before replaying it into
+  a 450 MB store. That fails on a phone long before the quota runs out.
+- **Eviction** is the risk nobody sees coming: the origin goes as a whole, and in a
+  Safari tab seven days of browser use without interaction are enough.
 
-- **`estimate()`** reports `usage` near 2.2 GB against a `quota` in the tens of
-  GB. Plenty of headroom, so quota is not the problem — and knowing that is the
-  point of asking at runtime instead of guessing (§7.2).
-- **`persist()`** matters more than the headroom does. At 2.2 GB this origin is a
-  large, attractive eviction target on a full disk, and in Safari seven days
-  without interaction is enough on its own (§7.3).
-- **Quota exhaustion**, if the disk did fill, would latch the database on the next
-  write — reads included — until close and reopen (§7.4). Deleting records to
-  recover would make the file *larger*.
-- **Compaction** is what turns 2.2 GB back into ~450 MB. Until #12 lands, that is
-  a manual copy into a fresh file (§7.5).
-- **Memory** is the ceiling that bites first anyway. 450 MB live is workable on a
-  desktop; the 2.2 GB log is the real cost, because opening it allocates the whole
-  file in one buffer before replaying it into a 450 MB store (§7.6). This app
-  would start failing to open on mobile long before it ran out of quota.
-
-The practical fix set, in order: compact (manually, today) to keep the log near
-the live set; request persistence; check `estimate()` before large imports; and
-keep the live set inside the memory budget of the weakest device you support.
+What to do, in order: copy the live data into a fresh file while the quota holds
+both (§7.5); request persistence and keep an export or sync path for when it is
+refused; check `estimate()` before large imports; and keep the live set inside the
+memory budget of the weakest device you support.
 
 ---
 
