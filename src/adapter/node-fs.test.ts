@@ -220,9 +220,14 @@ test.if(existsSync("/proc/self/fd"))("an open that fails after the file was open
   }
   symlinkSync(join(half, "link"), link);
   symlinkSync(join(half, "db"), join(dirname(link), half, "link"));
-  const before = readdirSync("/proc/self/fd").length;
   expect(() => nodeFileSystem().open(link)).toThrow(/ENAMETOOLONG/);
-  expect(readdirSync("/proc/self/fd").length).toBe(before);
+  // Only a descriptor of this file counts: the process may close others at any moment, such as the pipes of a child.
+  const { dev, ino } = statSync(link);
+  const left = readdirSync("/proc/self/fd").filter((fd) => {
+    const open = statSync(`/proc/self/fd/${fd}`, { throwIfNoEntry: false });
+    return open?.dev === dev && open.ino === ino;
+  });
+  expect(left).toEqual([]);
 });
 
 // --- replacing the file (compaction) ---
