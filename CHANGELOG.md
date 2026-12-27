@@ -1,5 +1,47 @@
 # @libredb/libredb
 
+## 0.3.0
+
+### Minor Changes
+
+- 1d8d665: Add a CLI `export` command: `libredb export <path> <file.json>` dumps a database's key-value layer as JSON in the exact shape `import` consumes, so `export` -> `import` round-trips.
+
+  The dump is one flat JSON object of string values. It covers the key-value layer, which is the raw layer — `document` and `relational` data therefore appears as the internal prefixed entries those lenses store (a document `l1` in collection `logs` is the key `logs:l1` holding its JSON); there is no per-lens export. LibreDB's reserved `\x00`-prefixed catalog namespace is deliberately left out, because `import` refuses to write reserved keys: a restored file holds every row but no catalog entry, so a byte-exact copy is still a file copy, not a dump. A database holding raw non-UTF-8 bytes (only reachable by writing through the kernel API directly) is refused rather than dumped with replacement characters that would import back as different data.
+
+  Like every other read command, `export` opens through the read-only filesystem adapter: it takes no lock, creates no `<path>.lock`, and leaves the database byte-identical, so it can dump a file a live writer holds open. The only thing it writes is the destination JSON file, which is overwritten if it already exists.
+
+- 8acbcf5: Add `db.compact()`, which rewrites the log to hold the committed state and nothing else. The log is append-only, so until now every overwritten value and deleted key stayed in the file for good, and every open replayed them all.
+
+  The live data is written to a second file beside the log, fsynced, and renamed over it, so a crash at any moment leaves the old log or the new one, each complete. The file keeps its owner and permissions, and a headerless v0.1.x file comes out in the current format. A full disk surfaces as an error and the database goes on with the log it had; only a failure to put the new log in place latches it (`FAILED`), as a failed commit does. Nothing compacts by itself: the call is synchronous, and when to make it is the application's decision.
+
+  In memory it is a no-op. A `FileSystem` of your own supports it through the new optional `WalFile.rewrite()`; without that (OPFS, the read-only filesystem) `compact()` throws `INVALID_ARGUMENT`. `RewriteFile` is a new exported type, and code that implements the whole `Database` interface needs the new method. A lens still needs nothing but `transact`.
+
+### Patch Changes
+
+- 8acbcf5: Leave no lock behind when it cannot be written. An open on a full disk created `<path>.lock`, failed to write its text and left the empty file there. It names no holder, so nothing could tell that it was stale, and every later open was refused with `LOCKED`, also once there was room again. The open now removes the file and fails with the error of the disk, such as `ENOSPC`.
+
+  A power loss within about half a minute of the open left the same empty file, because the text of the lock was still in memory. It is now on the disk before the open goes on, so the next one sees that its holder is gone.
+
+- 8acbcf5: Refuse a second writer that opens the file through a symbolic link. The lock file was named after the path that was given, so a file opened by its own name and by a link to it had two locks and two writers, and commits of one of them were lost. The lock now belongs to the file the path leads to, also when a link is there before the file is: `<file>.lock`, beside the file and not beside the link. `--force` in the CLI removes that lock too.
+- 8acbcf5: Let exactly one opener take the lock of a dead process. Several that found the same stale lock at once could each end up with the database open, and commits of one of them were lost: with three openers in about 1 of 75 meetings, with eight in every second one. To look at a lock without a race, each moved it aside, and while a live one was away its path was free for the next. A dead lock is now removed only under a lock of its own, and a live one is never moved: not at an open, not by `close()`, and not by the CLI's `--force`.
+- 8acbcf5: Open a database whose last commit a power loss left as zeros. A file system can record the new size of a file before it writes the bytes: ext4 does so with its default settings when a commit fits into the file's last block. When the power went in between, the file ended in zeros, recovery took them for damage, and the database refused to open with `CORRUPT_WAL` until somebody cut the file by hand, although nothing acknowledged was in that part.
+
+  Zeros up to the end of the file are now the torn tail they are: cut off, and reported through `onRecovery`. In front of anything else they are still refused as corruption. Files written by v0.1.x, which have no checksum of the record header, are read as before.
+
+- 8acbcf5: Open a database of 2 GiB or more under Node. Node refuses to read that much in one call, so a file that had grown past it took every commit and then never opened again: `open()` failed with `ERR_OUT_OF_RANGE`, and `readonlyFileSystem()` and the CLI's read commands with `ERR_FS_FILE_TOO_LARGE`. Nothing in such a file is damaged. It is now read in steps, and memory is the limit again.
+
+  `readonlyFileSystem()` also reads through the descriptor it opened. A compaction that puts another file at the path meanwhile no longer makes the open fail.
+
+- 8acbcf5: Reclaim the lock a killed container left when that container restarts. A container that is killed (SIGKILL, out of memory) and restarted gives its process the same pid under the same host name, so the leftover `<path>.lock` seemed to name a live holder and the database refused to open with `LOCKED` until someone deleted the file.
+
+  On Linux the lock now also records when its holder started and which container it runs in. A pid that belongs to a process with another start time is a dead holder, so its lock is reclaimed; the same holds for a pid the system reused for an unrelated process. A holder in another container is no longer judged by its pid at all, because containers number their processes separately: two containers that share a host name (a pod, a network, `--network host`) cannot take each other's lock. A container is known by what it keeps when it is started again: in Kubernetes the pod and its name there, in Docker its id and the directory of its overlay that takes its writes. One that has less to be known by is told apart by its pid namespace, and its lock is reclaimed once the machine was started again. Locks written by earlier versions are judged as before.
+
+- 8acbcf5: Release the lock of a database with a long file name. `close()` moved the lock aside before deleting it, and for a file name of about 235 characters or more the name it moved to was longer than file systems allow, so the lock stayed behind and the same process could not open the database again (`LOCKED`).
+- 8acbcf5: Make the file's directory entry durable at every open, not only at the one that creates the file. A process killed right after it created the database, before it could fsync the directory, left that undone for good: the next open saw the file, and commits it confirmed could vanish with the file on a power loss. A file reached by a symbolic link has the directory it lies in synced, not the link's.
+- 8acbcf5: Take a commit that failed back out of the log. When the fsync of a commit failed, `transact()` threw `FAILED` and the whole record stayed in the file, so the next open found the commit it had reported as failed. Worse, after a failed fsync such a record can be read back and never reach the disk: a database that was reopened and went on behind it lost every later commit when the power went, and refused to open with `CORRUPT_WAL`.
+
+  The log is now cut back to where it was, and fsynced, before the error reaches the caller. The database still latches until it is closed and reopened, because on a disk that has just failed the cut can fail as well.
+
 ## 0.2.2
 
 ### Patch Changes
