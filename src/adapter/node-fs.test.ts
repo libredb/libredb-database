@@ -547,9 +547,10 @@ test("a lock that cannot be written, as on a full disk, leaves no file to refuse
 });
 
 /** A child's script: `lock` with every file system call of the adapter going through `interrupt` first, and `reset`, which
- * leaves nothing in the directory but the database and the lock of a dead process. */
+ * leaves nothing in the directory but the database and the lock of a dead process. An fsync is a step like the others and
+ * does nothing: no opener sees one, and hundreds of them take a slow disk longer than a child may run. */
 const STEP_BY_STEP = `
-  const fs = { ...await import("node:fs") };
+  const fs = { ...await import("node:fs"), fsyncSync: () => {} };
   let interrupt = () => {};
   const steps = ["openSync", "writeFileSync", "fsyncSync", "closeSync", "readFileSync", "rmSync", "existsSync", "lstatSync"];
   const step = (name) => (...given) => {
