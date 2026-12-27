@@ -38,7 +38,10 @@ test("size and read reflect the file on disk", () => {
   file.close();
 });
 
-test("size and read stay with the file that was opened when another takes its place", () => {
+// Windows lets no file take the place of an open one.
+const onPosix = test.skipIf(process.platform === "win32");
+
+onPosix("size and read stay with the file that was opened when another takes its place", () => {
   // As a compaction does. A size from one of the two and bytes from the other would be neither.
   const path = tempFile(new Uint8Array([1, 2, 3, 4, 5]));
   const file = readonlyFileSystem().open(path);

@@ -9,7 +9,7 @@
  * `node:fs` into its import graph. The default Node entry (`index.ts`) wires this
  * adapter in as the default `fs`, so production behaviour is unchanged.
  *
- * Everything runs on one file descriptor opened in append mode: positional
+ * Everything runs on one file descriptor opened to read and write: positional
  * reads, appends, fsync and truncate all address the same inode, so a path
  * swapped out from under a live database cannot split reads from writes. Three
  * durability details live here because they are platform facts, not kernel
@@ -201,15 +201,20 @@ export function isStaleLock(owner: LockOwner | undefined | null, container?: str
   return owner ? livenessOf(owner, container) === "dead" : false;
 }
 
+/** Create the file at `path` when there is none. Empty, it is a new database. */
+function createFile(path: string): void {
+  if (!existsSync(path)) closeSync(openSync(path, "a"));
+}
+
 /**
  * The lock file of the database at `path`: beside the file itself and named
  * after it, also when `path` is a symbolic link. Named after the link, it would
  * let a writer in by each path. Where a link leads is for the system to say, so
- * a file that is not there yet is created first: empty, it is a new database,
- * also when the lock is then refused.
+ * a file that is not there yet is created first, also when the lock is then
+ * refused.
  */
 function lockPathOf(path: string): string {
-  if (!existsSync(path)) closeSync(openSync(path, "a+"));
+  createFile(path);
   return `${realpath(path)}.lock`;
 }
 
@@ -404,8 +409,11 @@ function walFile(fd: number, path: string): WalFile {
       return readAt(fd, offset, length);
     },
     append(bytes) {
+      // At the end by its offset, as in the OPFS adapter, and not by append mode: on
+      // Windows a file opened in that mode cannot be truncated, so a database whose
+      // last record a crash cut short would never open again.
       for (let written = 0; written < bytes.length;) {
-        written += writeSync(fd, bytes, written);
+        written += writeSync(fd, bytes, written, bytes.length - written, fstatSync(fd).size);
       }
     },
     fsync() {
@@ -431,7 +439,7 @@ function walFile(fd: number, path: string): WalFile {
 function startRewrite(fd: number, path: string): RewriteFile {
   const beside = `${path}.libredb-compact`;
   rmSync(beside, { force: true });
-  const freshFd = openSync(beside, "ax+", 0o600);
+  const freshFd = openSync(beside, "wx+", 0o600);
   let committed = false;
   const fresh: RewriteFile = {
     ...walFile(freshFd, path),
@@ -464,7 +472,8 @@ function startRewrite(fd: number, path: string): RewriteFile {
 export function nodeFileSystem(): FileSystem {
   return {
     open(path) {
-      const fd = openSync(path, "a+"); // read + append-only writes; creates if missing
+      createFile(path);
+      const fd = openSync(path, "r+"); // read + write; empties nothing
       try {
         // Its own path, which no link leads astray and no change of the working
         // directory: a rewrite goes there.
