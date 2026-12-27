@@ -63,6 +63,9 @@ const inChild = (script: string, ...args: string[]): string => {
   return child.stdout.toString().trim();
 };
 
+/** For what the test needs of the system and Windows has not: `ulimit`, PATH_MAX, another file at an open one's path. */
+const onPosix = test.skipIf(process.platform === "win32");
+
 /** A pid above every default Linux pid_max: guaranteed not alive. */
 const DEAD_PID = 4194304;
 const liveLock = (): string => `${LOCK_SENTINEL}\n${process.pid}\n${hostname()}\nnonce\n`;
@@ -110,7 +113,7 @@ test("a read never asks for more in one call than Node takes", () => {
   expect(expected).toBe(2 ** 31);
 });
 
-test("truncate() shrinks the file through the same descriptor", () => {
+test("truncate() shrinks the file through the same descriptor, and the next append goes on from there", () => {
   const path = tempPath("trunc");
   const file = nodeFileSystem().open(path);
   file.append(new Uint8Array([1, 2, 3, 4]));
@@ -118,8 +121,24 @@ test("truncate() shrinks the file through the same descriptor", () => {
   file.fsync();
   expect(file.size()).toBe(2);
   expect(file.read(0, 2)).toEqual(new Uint8Array([1, 2]));
+  file.append(new Uint8Array([5]));
   file.close();
-  expect(new Uint8Array(readFileSync(path))).toEqual(new Uint8Array([1, 2]));
+  expect(new Uint8Array(readFileSync(path))).toEqual(new Uint8Array([1, 2, 5]));
+});
+
+test("what the system takes in pieces is appended whole and in order", () => {
+  const contents = inChild(
+    `const fs = { ...await import("node:fs") };
+     const writeSync = (fd, bytes, from, length = bytes.length - from, at) =>
+       fs.writeSync(fd, bytes, from, Math.min(length, 3), at);
+     (await import("bun:test")).mock.module("node:fs", () => ({ ...fs, default: fs, writeSync }));
+     LOAD;
+     const file = adapter.nodeFileSystem().open(args[0]);
+     for (const text of ["0123456789", "abcde"]) file.append(new TextEncoder().encode(text));
+     console.log(fs.readFileSync(args[0], "utf8"));`,
+    tempPath("db"),
+  );
+  expect(contents).toBe("0123456789abcde");
 });
 
 test("fsyncDirectoryOf tolerates a directory that cannot be opened", () => {
@@ -222,10 +241,11 @@ const replaceWith = (file: WalFile, contents: string): RewriteFile => {
 };
 
 test("commit() puts the new file at the path with the old one's permissions, and leaves nothing beside it", () => {
-  for (const mode of [0o600, 0o666]) {
+  for (const permissions of [0o600, 0o666]) {
     const path = tempPath("db");
     const file = nodeFileSystem().open(path);
-    chmodSync(path, mode);
+    chmodSync(path, permissions);
+    const { mode } = statSync(path); // Windows knows no more than whether the file may be written
     file.append(bytes("old contents"));
     const fresh = rewrite(file);
     fresh.append(bytes("new"));
@@ -235,9 +255,11 @@ test("commit() puts the new file at the path with the old one's permissions, and
     fresh.commit();
     fresh.append(bytes(", and on")); // the handle is the file's from here on
     expect(fresh.read(0, 100)).toEqual(bytes("new, and on"));
+    fresh.truncate(3);
+    expect(readFileSync(path, "utf8")).toBe("new");
     replaceWith(fresh, "newer").close(); // and can be replaced in its turn
     expect(readFileSync(path, "utf8")).toBe("newer");
-    expect(statSync(path).mode & 0o777).toBe(mode);
+    expect(statSync(path).mode).toBe(mode);
     expect(readdirSync(dirname(path))).toEqual(["db"]);
   }
 });
@@ -292,7 +314,8 @@ test("a relative path means the file it named when it was opened, not where the 
   expect(readFileSync(there, "utf8")).toBe("another database");
 });
 
-test("a file put in the opened one's place meanwhile is not ours to replace", () => {
+// Windows lets no file take the place of an open one.
+onPosix("a file put in the opened one's place meanwhile is not ours to replace", () => {
   // What a restored backup or a sync tool does: rename another file over a live database.
   const path = tempPath("db");
   const file = nodeFileSystem().open(path);
@@ -393,16 +416,18 @@ test("links that lead in a circle are refused with the platform's own error", ()
 });
 
 test("a link that leads back to itself through a directory that is not there is refused as the system refuses it", () => {
-  // The system looks for `missing` and stops. Taken as text, `missing/..` is nothing at all and the link its own target.
+  // POSIX looks for `missing` and stops. Taken as text, as Windows does, `missing/..` is nothing at all and the link its
+  // own target.
   const path = tempPath("link");
   symlinkSync("missing/../link", path);
+  const refusal = process.platform === "win32" ? "ELOOP" : "ENOENT";
   const code = inChild(
     `LOAD;
      for (const step of ["lock", "open"])
        try { adapter.nodeFileSystem()[step](args[0]); } catch (error) { console.log(error.code); }`,
     path,
   );
-  expect(code.split("\n")).toEqual(["ENOENT", "ENOENT"]);
+  expect(code.split("\n")).toEqual([refusal, refusal]);
   expect(readdirSync(dirname(path))).toEqual(["link"]);
 });
 
@@ -536,7 +561,7 @@ test("a non-EEXIST failure creating the lock surfaces unchanged (not LOCKED)", (
   expect((caught as { code?: string }).code).toBe("ENOENT");
 });
 
-test("a lock that cannot be written, as on a full disk, leaves no file to refuse the next open", () => {
+onPosix("a lock that cannot be written, as on a full disk, leaves no file to refuse the next open", () => {
   // A child that may not write to any file creates the lock and fails to fill it: what a full disk does, but on
   // every disk and for every user.
   const path = tempPath("db");
@@ -644,12 +669,12 @@ test("a --force killed at any step can be done again, also on a lock that names 
   }
 });
 
-test("a lock that cannot be claimed is left in place and the failure surfaces unchanged", () => {
+onPosix("a lock that cannot be claimed is left in place and the failure surfaces unchanged", () => {
   // The file that claims the removal has a longer path than the lock. With a lock path this close to the system's limit
   // creating it fails for every user; a permission error would not fail under root.
   const limit = process.platform === "darwin" ? 1024 : 4096; // PATH_MAX, its terminating zero included
   const room = limit - "/d.lock".length - 1;
-  let dir = dirname(tempPath("d"));
+  let dir = realpathSync(dirname(tempPath("d"))); // the limit counts the real path, and on macOS a link leads here
   while (dir.length + 1 < room) dir = join(dir, "d".repeat(Math.min(200, room - dir.length - 1)));
   mkdirSync(dir, { recursive: true });
   const path = join(dir, "d");
@@ -911,7 +936,7 @@ onLinux("a live holder is not dead because one of the two cannot read when the m
   expect(judged.split("\n")).toEqual(Array(3).fill("false false"));
 });
 
-test("startOf() counts fields past a command name that holds spaces and parentheses", () => {
+onLinux("startOf() counts fields past a command name that holds spaces and parentheses", () => {
   const after = Array.from({ length: 49 }, (_, i) => String(i + 3)); // field n holds the number n
   expect(startOf(7, `7 (a b) (c) ${after.join(" ")}`)).toEndWith(" 22");
   expect(startOf(DEAD_PID)).toBe(""); // gone, so there is nothing to read

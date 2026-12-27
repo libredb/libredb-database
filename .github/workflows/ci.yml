@@ -60,6 +60,32 @@ jobs:
             echo "- Bundle: ${KB} kB (min+brotli) / ${BUDGET} budget"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  windows:
+    name: tests on windows
+    # The package and its standalone binary also run on Windows, which differs from
+    # Linux where the adapter meets the disk: what an open file allows, how a path is
+    # read, which lock can be judged. Not the whole gate: the static checks say the
+    # same everywhere, and coverage counts what only Linux reaches. macOS is left out
+    # because a hosted runner for it can take an hour to come.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile
+      # bunfig.toml turns coverage and its threshold on, and only another config file
+      # turns them off: bun test has no flag for it.
+      - run: |
+          echo "[test]" > without-coverage.toml
+          bun --config=without-coverage.toml test
+      - run: bun run build
+      - name: Smoke-test the built package under Node
+        run: node scripts/node-smoke.mjs
+
   node-smoke:
     name: node 22 smoke
     # package.json declares engines.node >= 22 and the docs advertise `npx

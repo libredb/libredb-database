@@ -213,12 +213,11 @@ half-flushed.
 
 ## 4. The write path: two operations, no magic
 
-A common early misconception: "we opened the file in append mode, so writing to
+A common early misconception: "every write is appended to the file, so writing to
 the file must keep memory in sync automatically." It does not. There is **no
 magic** and **no automatic bridge** between the file and the in-memory data.
-Opening in append mode (`openSync(path, "a+")` -- read plus append-only writes,
-[`adapter/node-fs.ts`](../src/adapter/node-fs.ts)) only means "writes go to the
-end of the file." It says nothing about memory.
+Appending (`append` in [`adapter/node-fs.ts`](../src/adapter/node-fs.ts)) only
+means "writes go to the end of the file." It says nothing about memory.
 
 Memory and disk are two separate worlds -- a JavaScript array on the heap, and a
 byte stream on disk -- and *the kernel's code explicitly bridges them*. Writing
@@ -241,7 +240,7 @@ transact(run) {
 
 So a write is **three explicit, hand-written steps**, two in memory and one on
 disk: (A) update the working copy, (B) append the record to disk and fsync, (C)
-swap the reference. Append mode governs only *where in the file* (B) writes; it
+swap the reference. Appending governs only *where in the file* (B) writes; it
 has zero connection to (A) or (C). The only thing linking file and memory is this
 function.
 
@@ -478,7 +477,7 @@ db.close();                                // free memory, close the file descri
 
 - **`open`** ([`index.ts`](../src/index.ts) wires the `node:fs` adapter when a
   path is given without one) calls `openLog` -> `recover`
-  ([`core.ts`](../src/core.ts) L820, L711). It opens an append-mode descriptor,
+  ([`core.ts`](../src/core.ts) L820, L711). It opens one descriptor for everything,
   reads the **whole file** into memory (a positional-read loop over the file
   descriptor in the Node adapter), and replays it into the sorted `committed`
   array. This is the cold boot.

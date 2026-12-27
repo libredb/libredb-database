@@ -36,13 +36,15 @@ try {
   db.close();
 
   // By a link through a linked directory the lock is still the one file's. Node's own realpathSync goes elsewhere for
-  // the `..`, and Bun's does not, so the gate cannot see it.
-  mkdirSync(join(dir, "volume", "data"), { recursive: true });
-  symlinkSync("volume/data", join(dir, "data"));
-  symlinkSync("data/../linked.libredb", join(dir, "link"));
-  const linked = open({ path: join(dir, "link") });
-  assert.throws(() => open({ path: join(dir, "volume", "linked.libredb") }), { code: "LOCKED" });
-  linked.close();
+  // the `..`, and Bun's does not, so the gate cannot see it. On Windows elsewhere is where the system itself goes.
+  if (process.platform !== "win32") {
+    mkdirSync(join(dir, "volume", "data"), { recursive: true });
+    symlinkSync("volume/data", join(dir, "data"));
+    symlinkSync("data/../linked.libredb", join(dir, "link"));
+    const linked = open({ path: join(dir, "link") });
+    assert.throws(() => open({ path: join(dir, "volume", "linked.libredb") }), { code: "LOCKED" });
+    linked.close();
+  }
 
   // Reopen: everything written above must have survived through the WAL.
   const reopened = open({ path });
