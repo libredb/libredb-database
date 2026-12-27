@@ -384,7 +384,8 @@ least-privilege `permissions: contents: read`. Bump the pins by resolving the ne
   Publishes with `--provenance` (`id-token: write`) so npm carries a signed attestation verifiable via
   `npm audit signatures`; a guard step verifies the release tag matches package.json, and follow-up jobs
   publish to JSR (pinned `jsr@0.14.3`), attach standalone binaries to the GitHub Release, and push
-  multi-arch images to GHCR and Docker Hub.
+  multi-arch images to GHCR and Docker Hub. No job holds a registry token: npm, JSR and Docker Hub each
+  trust this repository via OIDC, and GHCR takes the built-in `GITHUB_TOKEN`.
 
 Deliberately NOT added now (minimalism - the layers above already cover this ground; each can be
 enabled later if the project wants a stronger posture):
