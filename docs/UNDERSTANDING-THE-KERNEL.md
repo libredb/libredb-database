@@ -496,10 +496,12 @@ db.close();                                // free memory, close the file descri
 - *Transient peak* at open: recovery reads the entire file (say 500 MB) into
   a buffer while replaying.
 - *Retained*: after replay, that buffer is GC'd; what stays is the live data only
-  (say 50 MB), because recovery collapsed the dead records.
+  (say 50 MB), because recovery collapsed the dead records, plus what the runtime
+  keeps for each record: about 500 bytes, whatever its size.
 
-So a 500 MB file with 50 MB of live data settles to ~50 MB in memory. But note
-what this means: **the entire live dataset must fit in RAM.** LibreDB is an
+So a 500 MB file with 50 MB of live data settles to ~75 MB in memory with records
+of 1 KB, and to ~220 MB with records of 100 bytes. But note what this means:
+**the entire live dataset must fit in RAM.** LibreDB is an
 *in-memory database with a durable log*, not a disk-paged engine. This is a
 deliberate simplicity choice (see [`docs/DESIGN.md`](./DESIGN.md)), with a
 trade-off:

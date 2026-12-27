@@ -37,6 +37,7 @@ import {
   LOCK_SENTINEL,
   nodeFileSystem,
   parseLock,
+  readAt,
   startOf,
 } from "./node-fs.ts";
 
@@ -88,6 +89,25 @@ test("read() past the end returns only the bytes that exist", () => {
   file.append(new Uint8Array([1, 2, 3]));
   expect(file.read(1, 100)).toEqual(new Uint8Array([2, 3]));
   file.close();
+});
+
+test("a read never asks for more in one call than Node takes", () => {
+  // Bun takes more, so a real file would show nothing here: scripts/node-smoke.mjs opens one of 2 GiB under Node. The
+  // array costs no memory, since nothing is written to it.
+  const calls: number[][] = [];
+  const bytes = readAt(3, 5, 2 ** 31, (...[, , filled, length, offset]) => {
+    calls.push([filled, length, offset]);
+    return length;
+  });
+  expect(bytes.length).toBe(2 ** 31);
+  let expected = 0;
+  for (const [filled = -1, length = -1, offset = -1] of calls) {
+    expect(filled).toBe(expected);
+    expect(offset).toBe(5 + expected);
+    expect(length).toBeLessThan(2 ** 31);
+    expected += length;
+  }
+  expect(expected).toBe(2 ** 31);
 });
 
 test("truncate() shrinks the file through the same descriptor", () => {

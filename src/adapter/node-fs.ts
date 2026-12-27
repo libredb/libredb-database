@@ -369,6 +369,31 @@ export function fsyncDirectoryOf(path: string, io: DirSyncIo = { openSync, fsync
   }
 }
 
+/**
+ * The `length` bytes at `offset` of the file open as `fd`, or as many as there
+ * are. Looped, because a single readSync may legally return fewer bytes than
+ * asked. Fewer bytes than the file holds would otherwise read as a torn tail and
+ * truncate committed data; the kernel treats that as an IO fault. In steps,
+ * because Node refuses to read 2 GiB at once: a database that had grown past that
+ * took every commit and never opened again. Exported for the read-only adapter
+ * and, like its call, for the tests.
+ */
+export function readAt(
+  fd: number,
+  offset: number,
+  length: number,
+  read: (fd: number, out: Uint8Array, filled: number, length: number, offset: number) => number = readSync,
+): Uint8Array {
+  const out = new Uint8Array(length);
+  let filled = 0;
+  while (filled < length) {
+    const count = read(fd, out, filled, Math.min(length - filled, 2 ** 30), offset + filled);
+    if (count === 0) break; // end of file
+    filled += count;
+  }
+  return filled === length ? out : out.subarray(0, filled);
+}
+
 /** The {@link WalFile} open as `fd` at `path`, its real one. */
 function walFile(fd: number, path: string): WalFile {
   return {
@@ -376,18 +401,7 @@ function walFile(fd: number, path: string): WalFile {
       return fstatSync(fd).size;
     },
     read(offset, length) {
-      // Positional reads on the WAL's own descriptor, looped because a
-      // single readSync may legally return fewer bytes than asked. Fewer
-      // bytes than the file holds would otherwise read as a torn tail and
-      // truncate committed data; the kernel treats that as an IO fault.
-      const out = new Uint8Array(length);
-      let filled = 0;
-      while (filled < length) {
-        const count = readSync(fd, out, filled, length - filled, offset + filled);
-        if (count === 0) break; // end of file
-        filled += count;
-      }
-      return filled === length ? out : out.subarray(0, filled);
+      return readAt(fd, offset, length);
     },
     append(bytes) {
       for (let written = 0; written < bytes.length;) {
