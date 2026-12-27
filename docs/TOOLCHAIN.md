@@ -41,7 +41,7 @@ errors in the first-pass research; the corrections are baked into the configs be
 | Release | ADOPT | `@changesets/cli` | Human-curated changelog; local now, CI later |
 | License hygiene | ADOPT | `license-checker-rseidelsohn` | Dev-only allowlist; fails on non-permissive deps |
 | Security (local) | ADOPT | `bun audit` + `secretlint` | Dependency audit + secret scan at the edge (npm-native) |
-| Security (CI) | PARTLY ADOPTED | npm provenance (live in publish.yml); CodeQL, Scorecard, osv-scanner, dependency-review still deferred | Provenance ships with every release |
+| Security (CI) | PARTLY ADOPTED | npm trusted publishing + provenance (live in publish.yml); CodeQL, Scorecard, osv-scanner, dependency-review still deferred | Provenance ships with every release |
 | Dependency updates | ADOPT (CI) | Dependabot | `.github/dependabot.yml`: weekly actions/docker/npm update PRs, devDependencies grouped |
 | Code quality (CI) | ADOPT (live) | SonarCloud | Cloud SAST + coverage; analysis runs on every push/PR, quality-gate and coverage badges in the README |
 | CI gate | ADOPT (live) | GitHub Actions | Mirrors `bun run gate` on every push/PR, plus a Node 22 smoke job |
@@ -377,8 +377,10 @@ least-privilege `permissions: contents: read`. Bump the pins by resolving the ne
   fork-triggered runs, so the scan would fail through no fault of the contributor. Fork contributions are
   analyzed after they merge to main; the `gate` (ci.yml) still runs on their PR.
 - **Publish** (`.github/workflows/publish.yml`): triggers ONLY on `release: [published]` (never on push/PR),
-  runs the full gate, then `npm publish` authenticated via `setup-node` + the `NPMJS_TOKEN` secret. npm runs
-  `prepublishOnly` (build + attw + publint) automatically. Releasing = create a tag + GitHub Release.
+  runs the full gate, then `npm publish` authenticated via npm trusted publishing: npmjs.com trusts this
+  repository and this workflow file, so there is no npm token to store or renew. It needs npm 11.5.1 or
+  later, hence Node 24 in that job. npm runs `prepublishOnly` (build + attw + publint) automatically.
+  Releasing = create a tag + GitHub Release.
   Publishes with `--provenance` (`id-token: write`) so npm carries a signed attestation verifiable via
   `npm audit signatures`; a guard step verifies the release tag matches package.json, and follow-up jobs
   publish to JSR (pinned `jsr@0.14.3`), attach standalone binaries to the GitHub Release, and push
