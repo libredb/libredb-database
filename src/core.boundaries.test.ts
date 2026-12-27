@@ -73,6 +73,9 @@ function mockOpen(): Database {
         throw error;
       }
     },
+    compact(): void {
+      // The contract's no-op: a store without a log has nothing to shrink.
+    },
     close(): void {
       store.clear();
     },

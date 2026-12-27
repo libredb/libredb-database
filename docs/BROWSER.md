@@ -295,6 +295,9 @@ setup from §4.1.
   browser under storage pressure. Call `await navigator.storage.persist()` to
   request durable (eviction-resistant) storage, and `navigator.storage.estimate()`
   to check quota.
+- **An OPFS file cannot be compacted.** The log grows with every write, dead records count against
+  the origin's quota, and `db.compact()` throws `INVALID_ARGUMENT` here: it replaces the file in one
+  step, which a sync access handle cannot do. (In memory it is a no-op.)
 - **In-memory is ephemeral.** `open()` data vanishes on reload — by design.
 - **Release the handle.** Call `db.close()` (which closes the sync access handle)
   when you're done, e.g. on `worker` teardown, so the file's exclusive lock is

@@ -30,6 +30,7 @@ import type {
   Value as KernelValue,
   Database as KernelDatabase,
   FileSystem as KernelFileSystem,
+  RewriteFile as KernelRewriteFile,
   WalFile as KernelWalFile,
 } from "./core.ts";
 import type { Store as LensStore } from "./adapter/store.ts";
@@ -82,13 +83,16 @@ export type Entry = KernelEntry;
 /** The unit of atomic work against the kernel — see the Node entry for the
  * full contract (read-your-writes, snapshot scans, copied buffers). */
 export type Transaction = KernelTransaction;
-/** An open kernel instance: transact plus close. */
+/** An open kernel instance: transact, compact and close. */
 export type Database = KernelDatabase;
 /** The filesystem seam a path-backed browser open must be given — see
  * {@link opfsFileSystem} for the OPFS implementation. */
 export type FileSystem = KernelFileSystem;
 /** An open handle to a write-ahead log file: the operations the WAL performs. */
 export type WalFile = KernelWalFile;
+/** A file that is to replace another in one step: what a filesystem of your own
+ * returns from `rewrite` to make `compact()` possible (OPFS has no such step). */
+export type RewriteFile = KernelRewriteFile;
 /** The minimal transact-only seam the lenses build on; implement it to put a
  * lens over something that is not a kernel database. */
 export type Store = LensStore;

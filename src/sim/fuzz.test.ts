@@ -90,6 +90,8 @@ test("seeded binary workloads round-trip through commit, crash, and recovery, so
           }
         });
       }
+      // Every other seed takes the same bytes through a rewritten log as well.
+      if (seed % 2 === 0) db.compact();
       // Crash without a close (every commit above was fsync'd), then recover.
       fs.crash();
       db = open({ path: WAL, fs });

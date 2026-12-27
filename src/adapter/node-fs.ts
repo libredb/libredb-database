@@ -11,180 +11,321 @@
  *
  * Everything runs on one file descriptor opened in append mode: positional
  * reads, appends, fsync and truncate all address the same inode, so a path
- * swapped out from under a live database cannot split reads from writes. Two
+ * swapped out from under a live database cannot split reads from writes. Three
  * durability details live here because they are platform facts, not kernel
- * logic: creating the file fsyncs the PARENT DIRECTORY (POSIX does not make a
- * new directory entry durable until then), and the exclusive {@link
- * FileSystem.lock} is a `<path>.lock` file so a second writer — same process or
- * another one — fails loudly instead of silently corrupting the log.
+ * logic: opening the file fsyncs the PARENT DIRECTORY (POSIX does not make a
+ * new directory entry durable until then), replacing it (compaction) renames a
+ * finished file over it, the one way to do that a crash cannot split, and the
+ * exclusive {@link FileSystem.lock} is a `<path>.lock` file so a second writer,
+ * in this process or another one and by whatever symbolic link, fails loudly
+ * instead of silently corrupting the log.
  */
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fchmodSync,
+  fchownSync,
   fstatSync,
   fsyncSync,
   ftruncateSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
-import { LibreDbError, type FileSystem } from "../core.ts";
+import { LibreDbError, type FileSystem, type RewriteFile, type WalFile } from "../core.ts";
 
 /** The first line of every LibreDB lock file, so tooling (and `--force`) can
  * tell a real lock from an unrelated file that merely shares the name. */
 export const LOCK_SENTINEL = "libredb-lock";
 
-/** What a lock file records about its holder. `pid`/`host` let a later opener
- * detect a stale lock (the holder died); `nonce` proves ownership on release. */
+/** What a lock file records about its holder. The other fields let a later
+ * opener detect a stale lock (the holder died); `nonce` proves ownership on
+ * release. */
 interface LockOwner {
   readonly pid: number;
   readonly host: string;
   readonly nonce: string;
+  /** When that pid's process started (see {@link startOf}); "" when unknown. */
+  readonly started: string;
+  /** The container it runs in (see {@link containerOf}); undefined in a lock
+   * that 0.2.x or older wrote, which records neither. */
+  readonly container: string | undefined;
+}
+
+/** The path without any link in it, as the system itself goes there. Node's own
+ * realpathSync takes `..` as text: `link/../db` is then the db beside the link,
+ * while the system opens the one beside what the link leads to. Windows takes it
+ * as text too, and has drives on which its own call for this fails. */
+const realpath = process.platform === "win32" ? realpathSync : realpathSync.native;
+
+/** What a Linux /proc entry holds, or "" where there is none to read: another
+ * platform, or the entry of a process that is gone. */
+function readProc(entry: string, read: (path: string, encoding: "utf8") => string = readFileSync): string {
+  try {
+    return read(`/proc/${entry}`, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * When process `pid` started: the machine's boot and the clock tick since it, or
+ * "" where the platform does not say. A pid is reused, a (pid, start) pair is
+ * not. In a container reuse is the rule, not the exception: killed and
+ * restarted, it hands its first process pid 1 again, which then finds its
+ * predecessor's lock naming its own pid. Exported, like its input, for the tests.
+ */
+export function startOf(pid: number, stat: string = readProc(`${pid}/stat`)): string {
+  const boot = bootId();
+  // A tick alone never equals one with its boot, so it would make the live holder
+  // of a process that cannot see the boot a dead one.
+  if (stat === "" || boot === "") return "";
+  // Field 2 is the command name in parentheses and may itself hold spaces and
+  // parentheses, so count from the LAST one: the start is field 22, 20th after.
+  const tick = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  return `${boot} ${tick}`;
+}
+
+/** The machine's run since it was started; "" where the platform does not say. */
+function bootId(): string {
+  return readProc("sys/kernel/random/boot_id").trim();
+}
+
+/**
+ * The container this process runs in, by a name that it keeps when it is
+ * restarted and that no other one has, on this machine or another. Two that seem
+ * to be one would each take the other's pid 1 for a dead run of itself, and its
+ * lock.
+ *
+ *   - Kubernetes makes a new container at every restart, but puts it in the same
+ *     place in the same pod, one at a time. The kubelet keeps the termination
+ *     log under that place: the pod's uid and the container's name.
+ *   - Docker starts the same container again, whose id is in the path of the file
+ *     it mounts as /etc/hostname. One that shares its network has that file as
+ *     well, but not the overlay directory that takes its writes. That one alone
+ *     is a mere number, which another machine gives out too, so it takes both.
+ *   - The pid namespace stands in for what is missing: another storage driver has
+ *     no such directory, another runtime says nothing. It is new at every restart,
+ *     so then no lock names a container that has been restarted.
+ *
+ * A pid namespace made inside a container that has a name goes unseen.
+ * "" is the machine itself, outside any container. Exported, like its input, for
+ * the tests.
+ */
+export function containerOf(
+  mountinfo: string = readProc("self/mountinfo"),
+  pidNamespace: string = readProc("self/ns/pid", readlinkSync),
+): string {
+  // A line's 4th field is the mounted file's own path, its 5th where it appears,
+  // and the options of its file system come last.
+  const [, place] = /\/(pods\/[^/ ]+\/containers\/[^/ ]+)\/[^/ ]+ \/dev\/termination-log /.exec(mountinfo) ?? [];
+  if (place !== undefined) return place;
+  const [, id] = /\/([0-9a-f]{64})\/\S+ \/etc\/hostname /.exec(mountinfo) ?? [];
+  const [, writes = pidNamespace] = /^(?:\S+ ){4}\/ .*[ ,]upperdir=([^, ]+)/m.exec(mountinfo) ?? [];
+  if (id !== undefined) return `${id} ${writes}`;
+  // The machine's own has this number on every Linux.
+  return pidNamespace === "" || pidNamespace === "pid:[4026531836]" ? "" : ` ${pidNamespace}`;
 }
 
 /** Parse a lock file's contents. Returns undefined for an empty file or a
  * legacy sentinel-only lock (both are LibreDB artifacts with no liveness info)
  * and throws nothing — a FOREIGN file returns null. The sentinel test is an
  * EXACT first-line match: a file that merely begins with the sentinel text
- * ("libredb-locksmith...") is foreign, not ours. */
-function parseLock(contents: string): LockOwner | undefined | null {
+ * ("libredb-locksmith...") is foreign, not ours. Exported for the tests. */
+export function parseLock(contents: string): LockOwner | undefined | null {
   if (contents === "") return undefined; // a create interrupted before the write
-  const [first, pid, host, nonce] = contents.split("\n");
+  const [first, pid, host = "", nonce = "", started = "", container] = contents.split("\n");
   if (first !== LOCK_SENTINEL) return null; // not ours
-  if (pid === undefined || host === undefined || nonce === undefined || nonce === "") {
-    return undefined; // sentinel-only legacy lock: ours, but anonymous
-  }
+  // A sentinel-only legacy lock: ours, but anonymous. The nonce also has to do as
+  // part of a file's name (see takeLock).
+  if (!/^\w+$/.test(nonce)) return undefined;
   // The pid must be a real process id. A sentineled-but-mangled lock (partial
   // overwrite, corruption) would otherwise carry pid=NaN, which the liveness
   // probe reads as "dead" — and a LIVE holder's lock would be auto-reclaimed.
   // Unparseable owner info downgrades to anonymous: never auto-stale.
   const parsedPid = Number(pid);
   if (!Number.isInteger(parsedPid) || parsedPid <= 0) return undefined;
-  return { pid: parsedPid, host, nonce };
+  return { pid: parsedPid, host, nonce, started, container };
 }
 
-/** Can the process behind `owner` be probed on THIS host, and is it alive?
- * "verified dead" means same host and signal-0 says the pid is gone; a holder
- * on another host is never verifiable either way. */
-function livenessOf(owner: LockOwner): "alive" | "dead" | "unverifiable" {
+/** Can the process behind `owner` be probed from HERE, and is it alive?
+ * "verified dead" means same host, same container, and either signal-0 says the
+ * pid is gone or the pid now belongs to a process that started at another time;
+ * a holder on another host, or in another container, whose pids are numbered
+ * apart from ours, is never verifiable by its pid. Only a restart of the machine
+ * ends every container on it, and that ours is the same machine is certain where
+ * the id is the same, the first word of both names. Where neither has one, the
+ * host name says so, as it does outside of containers. An LXC container is such a
+ * machine: it has a host name and a boot of its own. */
+function livenessOf(owner: LockOwner, container: string = containerOf()): "alive" | "dead" | "unverifiable" {
   if (owner.host !== hostname()) return "unverifiable";
+  const theirs = owner.container ?? container; // 0.2.x recorded none: taken for ours
+  if (theirs !== container) {
+    const restarted = owner.started !== "" && !owner.started.startsWith(bootId());
+    return restarted && theirs.split(" ")[0] === container.split(" ")[0] ? "dead" : "unverifiable";
+  }
   try {
     process.kill(owner.pid, 0); // signal 0: existence probe, no signal sent
-    return "alive";
   } catch (error) {
-    // ESRCH: no such process (dead). EPERM: exists but not ours (alive).
-    return (error as { code?: string }).code === "EPERM" ? "alive" : "dead";
+    // ESRCH: no such process (dead). EPERM: exists but not ours.
+    if ((error as { code?: string }).code !== "EPERM") return "dead";
   }
+  const started = startOf(owner.pid);
+  if (owner.started !== "" && started !== "" && owner.started !== started) return "dead";
+  return "alive";
 }
 
 /**
- * Is the lock at `lockPath` stale — held by a LibreDB process that VERIFIABLY
- * no longer exists? Everything short of verified-dead is non-stale on purpose:
- * a foreign file is not a lock to steal; a holder on another host cannot be
- * probed and might be running; an anonymous lock (empty, or the sentinel-only
- * v0.1.x format) carries no liveness info — it may even be a concurrent
- * lock() between its exclusive create and its sentinel write, so auto-
- * reclaiming it could admit two live writers. A read failure other than
- * ENOENT (permissions, IO) is a real problem to surface, not staleness.
- * `--force` (see {@link forceUnlock}) is the explicit escape hatch for the
- * unverifiable cases, with the risk on the human who invoked it.
+ * Is this the lock of a LibreDB process that VERIFIABLY no longer exists?
+ * Everything short of verified-dead is non-stale on purpose: a foreign file is
+ * not a lock to steal; a holder on another host cannot be probed and might be
+ * running; an anonymous lock (empty, or the sentinel-only v0.1.x format) carries
+ * no liveness info - it may even be a concurrent lock() between its exclusive
+ * create and its sentinel write, so auto-reclaiming it could admit two live
+ * writers. `--force` (see {@link forceUnlock}) is the explicit escape hatch for
+ * the unverifiable cases, with the risk on the human who invoked it. The
+ * container is a parameter for the tests.
  */
-export function isStaleLock(lockPath: string): boolean {
-  let contents: string;
-  try {
-    contents = readFileSync(lockPath, "utf8");
-  } catch (error) {
-    // ENOENT: it vanished between the failed create and this read — retry.
-    return (error as { code?: string }).code === "ENOENT";
-  }
-  const owner = parseLock(contents);
-  if (owner === null || owner === undefined) return false;
-  return livenessOf(owner) === "dead";
+export function isStaleLock(owner: LockOwner | undefined | null, container?: string): boolean {
+  return owner ? livenessOf(owner, container) === "dead" : false;
 }
 
-/** One attempt to create `lockPath` exclusively. Returns false when it already
- * exists; any other failure (missing directory, permissions) propagates. */
-function tryCreateLock(lockPath: string, contents: string): boolean {
+/**
+ * The lock file of the database at `path`: beside the file itself and named
+ * after it, also when `path` is a symbolic link. Named after the link, it would
+ * let a writer in by each path. Where a link leads is for the system to say, so
+ * a file that is not there yet is created first: empty, it is a new database,
+ * also when the lock is then refused.
+ */
+function lockPathOf(path: string): string {
+  if (!existsSync(path)) closeSync(openSync(path, "a+"));
+  return `${realpath(path)}.lock`;
+}
+
+/** The contents of the lock at `lockPath`, or undefined when there is none. Any
+ * other failure (permissions, IO) is a real problem to surface. */
+function readLock(lockPath: string): string | undefined {
+  try {
+    return readFileSync(lockPath, "utf8");
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** Remove the lock at `lockPath` if it is the one that holds `contents`. */
+function removeLock(lockPath: string, contents: string): void {
+  if (readLock(lockPath) === contents) rmSync(lockPath);
+}
+
+/** One attempt to create `lockPath` exclusively. Returns what releases it again,
+ * or undefined when it already exists; any other failure (missing directory,
+ * permissions) propagates. */
+function tryCreateLock(lockPath: string): (() => void) | undefined {
   let fd: number;
   try {
     fd = openSync(lockPath, "wx"); // "wx": exclusive create, fails if it exists
   } catch (error) {
-    if ((error as { code?: string }).code !== "EEXIST") throw error;
-    return false;
+    if ((error as { code?: string }).code === "EEXIST") return undefined;
+    throw error;
   }
+  const nonce = randomBytes(8).toString("hex");
+  const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
+  const contents = `${owner.join("\n")}\n`;
+  let held = false;
   try {
-    // Loop: writeSync may legally write fewer bytes than asked, and a partial
-    // sentinel would read as an anonymous stray instead of this holder's lock.
-    const bytes = Buffer.from(contents, "utf8");
-    for (let written = 0; written < bytes.length;) {
-      written += writeSync(fd, bytes, written);
+    try {
+      writeFileSync(fd, contents);
+      // The open goes on to make the directory durable, and this lock's name with
+      // it. Text still in memory when the power goes would leave an empty lock.
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
+    held = true;
   } finally {
-    closeSync(fd);
+    // Nobody holds what a failure (a full disk) leaves. Empty or cut short it names
+    // nobody, and would refuse every later open, also once there is room again.
+    if (!held) rmSync(lockPath, { force: true });
   }
-  return true;
+  return () => {
+    // Release only OUR lock: if someone force-removed it and locked again, the
+    // file holds THEIR nonce.
+    try {
+      removeLock(lockPath, contents);
+    } catch {
+      // Out of reach by now: there is nothing we can release.
+    }
+  };
 }
 
 /**
- * Atomically claim `lockPath` for removal by renaming it aside, then judge the
- * CLAIMED file's contents with `verdict`. Rename is the atomicity primitive:
- * of N racers, exactly one wins the rename (the rest see ENOENT and report
- * "gone") — so check-then-delete can never remove a lock a NEW writer created
- * between the check and the delete. If `verdict` refuses, the file is renamed
- * back so the refused lock keeps protecting its holder.
+ * Take the lock at `lockPath`. If there is one already, it goes first when `mayGo`
+ * says so about what it holds. Returns what releases the lock, or undefined when
+ * somebody else has it or is about to.
  *
- * Returns "removed" | "gone" (nothing to claim) | never (verdict threw).
+ * No call deletes a file only if it still is the one that was read, and a lock
+ * put aside to be looked at leaves its path free meanwhile: the next opener takes
+ * it, and two write. So a lock goes only under another lock, which is named after
+ * the nonce of the one to go. Who holds that knows that what it reads is what it
+ * deletes: nobody else may remove it, and nobody can create one over it. The lock
+ * of a process killed at this goes the same way. Only one it had created and not
+ * yet written keeps the next opener out, as at any open.
  */
-function claimAndRemoveLock(lockPath: string, verdict: (contents: string) => void): "removed" | "gone" {
-  const claimed = `${lockPath}.claim-${process.pid}-${randomBytes(4).toString("hex")}`;
-  try {
-    renameSync(lockPath, claimed);
-  } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return "gone"; // another racer won
-    throw error;
+function takeLock(lockPath: string, mayGo: (owner: LockOwner | undefined | null) => boolean): (() => void) | undefined {
+  const release = tryCreateLock(lockPath);
+  if (release !== undefined) return release;
+  const found = readLock(lockPath);
+  if (found !== undefined) {
+    const owner = parseLock(found);
+    if (!mayGo(owner)) return undefined;
+    // Not named after the database as well: that would push the name of a
+    // long-named one past the file system's limit. An anonymous lock has nothing
+    // to name it after: only --force gets here with one, at its caller's risk.
+    const releaseClaim = owner ? takeLock(join(dirname(lockPath), `.libredb-claim-${owner.nonce}`), mayGo) : () => {};
+    if (releaseClaim === undefined) return undefined;
+    try {
+      removeLock(lockPath, found);
+    } finally {
+      releaseClaim();
+    }
   }
-  let contents: string;
-  try {
-    contents = readFileSync(claimed, "utf8");
-    verdict(contents);
-  } catch (error) {
-    // Refused (or unreadable): put the lock back where it was so its holder
-    // stays protected, then surface the refusal.
-    renameSync(claimed, lockPath);
-    throw error;
-  }
-  rmSync(claimed, { force: true });
-  return "removed";
+  return tryCreateLock(lockPath);
 }
 
 /**
  * Remove a lock file with `--force` semantics: a LibreDB lock is removed
  * unless its holder is VERIFIABLY alive (same host, pid exists); a foreign
- * file is always refused. An unverifiable holder (another host) is removed —
- * that is exactly the case force exists for — with the risk on the caller.
- * The claim is atomic (rename-aside), so force can never delete a lock a new
- * writer acquired after the stale one was observed. Exported for the CLI,
- * which offers this as its `--force` flag.
+ * file is always refused. An unverifiable holder (another host) is removed -
+ * that is exactly the case force exists for - with the risk on the caller.
+ * The lock is taken over and released, so force cannot delete one that a new
+ * writer took after the old one was read. An anonymous lock may be the exception:
+ * nothing tells whether its writer is only about to write it. Exported for the
+ * CLI, which offers this as its `--force` flag.
  */
 export function forceUnlock(path: string): void {
-  const lockPath = `${path}.lock`;
-  if (!existsSync(lockPath)) return; // nothing to remove
-  claimAndRemoveLock(lockPath, (contents) => {
-    const owner = parseLock(contents);
+  const lockPath = lockPathOf(path);
+  const release = takeLock(lockPath, (owner) => {
     if (owner === null) {
       throw new LibreDbError("LOCKED", `refusing to remove ${lockPath}: not a libredb lock file`);
     }
-    if (owner !== undefined && livenessOf(owner) === "alive") {
+    if (owner && livenessOf(owner) === "alive") {
       throw new LibreDbError("LOCKED", `refusing to remove ${lockPath}: holder (pid ${owner.pid}) is alive`);
     }
+    return true;
   });
+  release?.();
 }
 
 /** Error codes that mean "this platform cannot fsync a directory" (Windows
@@ -205,10 +346,10 @@ interface DirSyncIo {
 }
 
 /**
- * Fsync the directory containing `path`, making a just-created file's directory
- * entry durable. POSIX leaves a new entry volatile until the directory itself
- * is fsync'd — without this, a freshly created database (and every commit in
- * it) can vanish wholesale on power loss. Platforms that cannot fsync a
+ * Fsync the directory containing `path`, making the file's directory entry
+ * durable. POSIX leaves a new entry volatile until the directory itself is
+ * fsync'd: without this, a freshly created or compacted database (and every
+ * commit in it) can vanish wholesale on power loss. Platforms that cannot fsync a
  * directory are tolerated (see {@link DIR_FSYNC_UNSUPPORTED}); any other
  * failure — an EIO from the disk — propagates, because a database that cannot
  * make its own existence durable must say so rather than carry on. Exported
@@ -228,92 +369,121 @@ export function fsyncDirectoryOf(path: string, io: DirSyncIo = { openSync, fsync
   }
 }
 
+/**
+ * The `length` bytes at `offset` of the file open as `fd`, or as many as there
+ * are. Looped, because a single readSync may legally return fewer bytes than
+ * asked. Fewer bytes than the file holds would otherwise read as a torn tail and
+ * truncate committed data; the kernel treats that as an IO fault. In steps,
+ * because Node refuses to read 2 GiB at once: a database that had grown past that
+ * took every commit and never opened again. Exported for the read-only adapter
+ * and, like its call, for the tests.
+ */
+export function readAt(
+  fd: number,
+  offset: number,
+  length: number,
+  read: (fd: number, out: Uint8Array, filled: number, length: number, offset: number) => number = readSync,
+): Uint8Array {
+  const out = new Uint8Array(length);
+  let filled = 0;
+  while (filled < length) {
+    const count = read(fd, out, filled, Math.min(length - filled, 2 ** 30), offset + filled);
+    if (count === 0) break; // end of file
+    filled += count;
+  }
+  return filled === length ? out : out.subarray(0, filled);
+}
+
+/** The {@link WalFile} open as `fd` at `path`, its real one. */
+function walFile(fd: number, path: string): WalFile {
+  return {
+    size() {
+      return fstatSync(fd).size;
+    },
+    read(offset, length) {
+      return readAt(fd, offset, length);
+    },
+    append(bytes) {
+      for (let written = 0; written < bytes.length;) {
+        written += writeSync(fd, bytes, written);
+      }
+    },
+    fsync() {
+      fsyncSync(fd);
+    },
+    truncate(length) {
+      ftruncateSync(fd, length);
+    },
+    close() {
+      closeSync(fd);
+    },
+    rewrite() {
+      return startRewrite(fd, path);
+    },
+  };
+}
+
+/**
+ * Start the file that is to replace the one open as `fd`. It is written beside
+ * that one, because a rename is a single step only within one file system, and
+ * under a name nothing else uses, so that what a crash left there can go.
+ */
+function startRewrite(fd: number, path: string): RewriteFile {
+  const beside = `${path}.libredb-compact`;
+  rmSync(beside, { force: true });
+  const freshFd = openSync(beside, "ax+", 0o600);
+  let committed = false;
+  const fresh: RewriteFile = {
+    ...walFile(freshFd, path),
+    commit() {
+      renameSync(beside, path);
+      committed = true; // the path names it now: whatever follows, close() must not delete it
+      fsyncDirectoryOf(path);
+    },
+    close() {
+      closeSync(freshFd);
+      if (!committed) rmSync(beside);
+    },
+  };
+  try {
+    const opened = fstatSync(fd);
+    const found = statSync(path);
+    if (found.ino !== opened.ino || found.dev !== opened.dev) {
+      throw new Error(`${path} was replaced by another file since it was opened; refusing to overwrite that one`);
+    }
+    fchownSync(freshFd, opened.uid, opened.gid);
+    fchmodSync(freshFd, opened.mode);
+    return fresh;
+  } catch (error) {
+    fresh.close();
+    throw error;
+  }
+}
+
 /** Build the default node:fs-backed {@link FileSystem}. */
 export function nodeFileSystem(): FileSystem {
   return {
     open(path) {
-      const creating = !existsSync(path);
       const fd = openSync(path, "a+"); // read + append-only writes; creates if missing
-      if (creating) fsyncDirectoryOf(path);
-      return {
-        size() {
-          return fstatSync(fd).size;
-        },
-        read(offset, length) {
-          // Positional reads on the WAL's own descriptor, looped because a
-          // single readSync may legally return fewer bytes than asked. Fewer
-          // bytes than the file holds would otherwise read as a torn tail and
-          // truncate committed data — the kernel treats that as an IO fault.
-          const out = new Uint8Array(length);
-          let filled = 0;
-          while (filled < length) {
-            const count = readSync(fd, out, filled, length - filled, offset + filled);
-            if (count === 0) break; // end of file
-            filled += count;
-          }
-          return filled === length ? out : out.subarray(0, filled);
-        },
-        append(bytes) {
-          for (let written = 0; written < bytes.length;) {
-            written += writeSync(fd, bytes, written);
-          }
-        },
-        fsync() {
-          fsyncSync(fd);
-        },
-        truncate(length) {
-          ftruncateSync(fd, length);
-        },
-        close() {
-          closeSync(fd);
-        },
-      };
+      try {
+        // Its own path, which no link leads astray and no change of the working
+        // directory: a rewrite goes there.
+        const file = realpath(path);
+        // Not only when this call created it: a process killed before it could
+        // do this, at a creation or a rewrite, left it to whoever builds on it.
+        fsyncDirectoryOf(file);
+        return walFile(fd, file);
+      } catch (error) {
+        closeSync(fd);
+        throw error;
+      }
     },
     lock(path) {
-      const lockPath = `${path}.lock`;
-      const nonce = randomBytes(8).toString("hex");
-      const contents = `${LOCK_SENTINEL}\n${process.pid}\n${hostname()}\n${nonce}\n`;
-      // Two attempts: the second runs only after a stale lock (a crashed
-      // holder's leftover) was reclaimed. A live holder never yields.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (tryCreateLock(lockPath, contents)) {
-          return () => {
-            // Release only OUR lock — atomically. If someone force-removed it
-            // and locked again, the claimed contents carry THEIR nonce; the
-            // verdict throws, the rename puts their lock back, and we leave it
-            // alone (a plain check-then-delete would race a fresh acquire).
-            try {
-              claimAndRemoveLock(lockPath, (c) => {
-                if (parseLock(c)?.nonce !== nonce) throw new Error("not ours");
-              });
-            } catch {
-              // Not ours or already gone: either way there is nothing to release.
-            }
-          };
-        }
-        if (!isStaleLock(lockPath)) break;
-        // Reclaim the stale lock ATOMICALLY: rename-aside means that of N
-        // processes racing this reclaim, exactly one removes the stale file —
-        // the losers see it gone and retry the exclusive create, where again
-        // exactly one wins. Two concurrent writers can never both acquire.
-        // The verdict re-checks staleness on the claimed bytes: if a NEW
-        // writer's lock slid in between the check and the claim, it is put
-        // back untouched.
-        try {
-          // "removed" (we reclaimed it) and "gone" (another racer did) call
-          // for the same next step: retry the exclusive create, where exactly
-          // one contender wins. Only a refusal breaks out as locked.
-          claimAndRemoveLock(lockPath, (c) => {
-            const owner = parseLock(c);
-            // Only a VERIFIED-dead holder is auto-reclaimed; anything else —
-            // foreign bytes, an anonymous lock, an unverifiable host — stays.
-            if (owner === null || owner === undefined) throw new Error("not verifiably stale");
-            if (livenessOf(owner) !== "dead") throw new Error("holder not verifiably dead");
-          });
-        } catch {
-          break; // the lock is not verifiably stale after all: locked
-        }
-      }
+      const lockPath = lockPathOf(path);
+      // Only a VERIFIED-dead holder is auto-reclaimed; anything else - foreign
+      // bytes, an anonymous lock, an unverifiable host - stays.
+      const release = takeLock(lockPath, isStaleLock);
+      if (release !== undefined) return release;
       throw new LibreDbError(
         "LOCKED",
         `${path} is locked (${lockPath}); another writer holds it — close it first, or use --force in the CLI`,

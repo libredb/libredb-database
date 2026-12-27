@@ -2,13 +2,14 @@
 // job. The gate runs on Bun; this is the minimum proof that the BUILT package
 // actually works on the Node version package.json declares (engines >= 22):
 // open a file-backed database, write through each lens, hit the exclusive
-// lock, reopen, and read everything back. Run with `node scripts/node-smoke.mjs`
-// after `bun run build`.
+// lock, also by a link, reopen, read everything back, and do so again once the file has passed 2 GiB. Run with
+// `node scripts/node-smoke.mjs` after `bun run build`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32 } from "node:zlib";
 
 const { open, kv, doc, table, LibreDbError } = await import("../dist/index.js");
 
@@ -34,6 +35,15 @@ try {
   assert.ok(locked instanceof LibreDbError && locked.code === "LOCKED", "second open must throw LOCKED");
   db.close();
 
+  // By a link through a linked directory the lock is still the one file's. Node's own realpathSync goes elsewhere for
+  // the `..`, and Bun's does not, so the gate cannot see it.
+  mkdirSync(join(dir, "volume", "data"), { recursive: true });
+  symlinkSync("volume/data", join(dir, "data"));
+  symlinkSync("data/../linked.libredb", join(dir, "link"));
+  const linked = open({ path: join(dir, "link") });
+  assert.throws(() => open({ path: join(dir, "volume", "linked.libredb") }), { code: "LOCKED" });
+  linked.close();
+
   // Reopen: everything written above must have survived through the WAL.
   const reopened = open({ path });
   assert.equal(kv(reopened).get("greeting"), "hello from node");
@@ -45,12 +55,22 @@ try {
   reopened.close();
 
   // One pass of the CLI entry under Node, against the same database.
-  const out = execFileSync(process.execPath, ["dist/cli/main.js", "get", path, "greeting"], {
-    encoding: "utf8",
-  });
-  assert.equal(out.trim(), "hello from node");
+  const get = () =>
+    execFileSync(process.execPath, ["dist/cli/main.js", "get", path, "greeting"], { encoding: "utf8" }).trim();
+  assert.equal(get(), "hello from node");
 
-  console.log("node smoke: ok (open, lenses, lock, reopen, and the CLI all behaved under Node)");
+  // Node reads less than 2 GiB in one call and Bun more, so the gate cannot see this one either. The file grows by the
+  // start of a commit that a crash cut short: its length, the checksum of that, and a hole, which takes no disk space.
+  const cut = Buffer.alloc(8, 0xff);
+  cut.writeUInt32BE(crc32(cut.subarray(0, 4)), 4);
+  appendFileSync(path, cut);
+  truncateSync(path, 2 ** 31);
+  assert.equal(get(), "hello from node");
+  const grown = open({ path });
+  assert.equal(kv(grown).get("greeting"), "hello from node");
+  grown.close();
+
+  console.log("node smoke: ok (open, lenses, lock, reopen, the CLI, and a file of 2 GiB all behaved under Node)");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

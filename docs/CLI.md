@@ -8,7 +8,7 @@ Because LibreDB is an embedded database, the CLI is a *local* tool — like
 `sqlite3` or `cat`: it opens the file path you give it, on your machine. There is
 no server and no daemon.
 
-> Three ways to run the exact same CLI: via the package (`npx libredb`, below), a
+> Three ways to run the exact same CLI: via the package (`npx @libredb/libredb`, below), a
 > [standalone binary](./BINARY.md) (no Node/Bun needed), or a
 > [Docker image](./DOCKER.md). The command set in this document applies to all three.
 
@@ -18,8 +18,8 @@ no server and no daemon.
 
 ```sh
 # one-off, via the published package (no install)
-npx libredb <command> <path> [args]    # npm
-bunx libredb <command> <path> [args]    # bun
+npx @libredb/libredb <command> <path> [args]    # npm
+bunx @libredb/libredb <command> <path> [args]    # bun
 
 # or install it
 npm install -g @libredb/libredb        # then: libredb <command> ...
@@ -193,12 +193,13 @@ The CLI touches real database files, so it is deliberately careful:
   byte-for-byte untouched — the on-disk `LRDB` header is checked before anything
   is written.
 - **Writes hold the exclusive open lock.** The library itself locks the database
-  on open (`<path>.lock`, recording the holder's pid and host), so a second
-  writer — this CLI against a live app, or two CLI invocations — fails loudly
-  instead of silently corrupting the file. A lock whose holder is verifiably dead
-  is reclaimed automatically; `--force` additionally removes a lock that cannot
-  be verified (for example one from another machine), but refuses a verifiably
-  live holder and refuses to delete a file that is not a libredb lock.
+  on open (`<path>.lock`, recording the holder's pid and host and, on Linux, when
+  it started and in which container), so a second writer (this CLI against a
+  live app, or two CLI invocations) fails loudly instead of silently corrupting
+  the file. A lock whose holder is verifiably dead is reclaimed automatically;
+  `--force` additionally removes a lock that cannot be verified (for example one
+  from another machine, or from a container that was replaced), but refuses a
+  verifiably live holder and refuses to delete a file that is not a libredb lock.
 - **Output is escaped by default.** `get`/`scan` print stored values with control
   characters escaped (`\x1b`, `\x07`, ...), so a value containing terminal escape
   sequences cannot clear your screen, retitle your terminal, or write your

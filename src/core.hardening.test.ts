@@ -58,12 +58,20 @@ interface FaultFile {
   failAppendAfter: number | undefined;
   /** When true, the next fsync throws (the bytes stay in `data`). */
   failNextFsync: boolean | undefined;
+  /** When true, every truncate throws. */
+  failTruncate: boolean | undefined;
   /** When set, the next read returns this many bytes fewer than asked. */
   shortReadBy: number | undefined;
 }
 
 function faultFs(): { fs: FileSystem; file: FaultFile } {
-  const file: FaultFile = { data: [], failAppendAfter: undefined, failNextFsync: undefined, shortReadBy: undefined };
+  const file: FaultFile = {
+    data: [],
+    failAppendAfter: undefined,
+    failNextFsync: undefined,
+    failTruncate: undefined,
+    shortReadBy: undefined,
+  };
   const fs: FileSystem = {
     open(): WalFile {
       return {
@@ -92,6 +100,7 @@ function faultFs(): { fs: FileSystem; file: FaultFile } {
           }
         },
         truncate(length) {
+          if (file.failTruncate === true) throw new Error("injected: EIO on truncate");
           file.data.length = length;
         },
         close() {},
@@ -414,6 +423,40 @@ test("recovery reports a torn tail through onRecovery instead of dropping it sil
   reopened.close();
 });
 
+test("a last append whose bytes, or the later ones of them, read as zeros is a torn tail", () => {
+  // When the power goes, the disk can hold the file's new size and not yet the bytes. ext4 does so with a commit that
+  // fits into the file's last block, whenever anything else on the machine makes it write its journal just then.
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  const durable = [...file.data];
+  db.transact((tx) => tx.set(bytes(2), bytes(20)));
+  const whole = [...file.data];
+
+  for (let written = durable.length; written < whole.length; written++) {
+    for (let size = written; size <= whole.length; size++) {
+      file.data = [...whole.slice(0, written), ...Array<number>(size - written).fill(0)];
+      let truncated = 0;
+      const reopened = open({ path: "wal", fs, onRecovery: ({ truncatedBytes }) => (truncated = truncatedBytes) });
+      expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
+      expect({ left: file.data, truncated }).toEqual({ left: durable, truncated: size - durable.length });
+    }
+  }
+});
+
+test("zeros in front of an intact record are corruption, not a torn tail", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  const ends = [1, 2, 3].map((n) => {
+    db.transact((tx) => tx.set(bytes(n), bytes(n)));
+    return file.data.length;
+  });
+  const damaged = file.data.map((byte, at) => (at >= (ends[0] as number) && at < (ends[1] as number) ? 0 : byte));
+  file.data = [...damaged];
+  expect(errorFrom(() => open({ path: "wal", fs })).code).toBe("CORRUPT_WAL");
+  expect(file.data).toEqual(damaged); // untouched: the third commit is still in there
+});
+
 // --- issue #23/#10: a short read is an IO fault, never a truncation ---
 
 test("a read that returns fewer bytes than the file holds throws INCOMPLETE_READ", () => {
@@ -467,12 +510,39 @@ test("after a failed fsync the database refuses further work until reopened", ()
   expect(errorFrom(() => db.transact((tx) => tx.set(bytes(3), bytes(30)))).code).toBe("FAILED");
   db.close();
 
-  // After fsyncgate, the un-acknowledged bytes of commit B may or may not have
-  // reached the disk — both are legal outcomes. What is NOT legal is losing
-  // commit A, whose transact() returned success.
+  // Commit A returned success and is there. Commit B was reported as failed and
+  // is not, although every byte of it was in the file when the fsync failed.
   const reopened = open({ path: "wal", fs });
   expect(reopened.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  expect(reopened.transact((tx) => tx.get(bytes(2)))).toBeUndefined();
   reopened.close();
+});
+
+test("a first commit that fails leaves an empty file, which is a new database", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  file.failNextFsync = true;
+  expect(() => db.transact((tx) => tx.set(bytes(1), bytes(10)))).toThrow(/EIO/);
+  db.close();
+  expect(file.data).toEqual([]);
+
+  const reopened = open({ path: "wal", fs });
+  reopened.transact((tx) => tx.set(bytes(2), bytes(20)));
+  reopened.close();
+  expect(open({ path: "wal", fs }).transact((tx) => tx.get(bytes(2)))).toEqual(bytes(20));
+});
+
+test("a failed commit that cannot be taken back either is reported with the error that came first", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+
+  file.failNextFsync = true;
+  file.failTruncate = true;
+  const commitError = errorFrom(() => db.transact((tx) => tx.set(bytes(2), bytes(20))));
+  expect(commitError.code).toBe("FAILED");
+  expect((commitError.cause as Error).message).toMatch(/EIO on fsync/);
+  expect(errorFrom(() => db.transact((tx) => tx.get(bytes(1)))).code).toBe("FAILED");
 });
 
 // --- issue #14: keys and values are copied at the API boundary ---

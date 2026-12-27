@@ -166,6 +166,7 @@ interface Transaction {
 
 interface Database {
   transact<T>(run: (tx: Transaction) => T): T;
+  compact(): void;   // rewrite the log without its dead records (section 5)
   close(): void;
 }
 
@@ -319,8 +320,8 @@ opposite -- it is a design decision, and a well-established one:
 
 - **Redis (AOF mode)** is exactly this shape: the entire dataset in memory, an
   append-only file for durability, replayed on restart, with a periodic rewrite to
-  bound its size. LibreDB is essentially "Redis AOF" in lineage; the rewrite step
-  (compaction) is the piece not yet built (section 10.3).
+  bound its size. LibreDB is essentially "Redis AOF" in lineage; its rewrite step,
+  `compact()`, runs when you call it instead of in the background (see below).
 - **H2's in-memory mode**, and most embedded/test databases, sit in the same
   family.
 
@@ -391,9 +392,10 @@ The fsync happens *before* the in-memory commit becomes visible:
 ```
 
 So when `transact()` returns, the change is on disk. If the append or fsync
-fails, `transact()` throws a typed error (code FAILED) with memory keeping the
-prior state -- and the database latches: every later `transact()` throws FAILED
-until it is closed and reopened. Appending past a possibly-torn tail could let
+fails, the log is cut back to where it was and `transact()` throws a typed error
+(code FAILED) with memory keeping the prior state -- and the database latches:
+every later `transact()` throws FAILED until it is closed and reopened, because
+the cut can fail as well. Appending past a possibly-torn tail could let
 the next recovery silently discard later, acknowledged commits; refusing
 further writes is what keeps "a returned transact() is durable" true. A
 read-only transaction writes nothing to the log.
@@ -406,11 +408,13 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 ```
   recover(file):
       replay each intact record in order, rebuilding the sorted array
-      a TORN TAIL -- a header promising more bytes than exist, or the FINAL
-      record's payload failing its crc32 -- is truncated away and fsynced,
+      a TORN TAIL -- a header promising more bytes than exist, the FINAL
+      record's payload failing its crc32, or a v1 header failing its own
+      checksum with nothing but zeros after it (the file's new size reached
+      the disk, the bytes did not) -- is truncated away and fsynced,
       and reported through the open option onRecovery({ truncatedBytes })
-      a payload crc32 failure with intact data AFTER it, or a v1 record
-      header failing its own checksum, is CORRUPTION: recovery throws
+      a payload crc32 failure with intact data AFTER it, or such a header
+      in front of anything but zeros, counts as CORRUPTION: recovery throws
       CORRUPT_WAL and leaves the file untouched -- it never truncates
       committed records to get past damage
 ```
@@ -425,14 +429,31 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 The CRC-32 is computed without a lookup table, on purpose: the mechanism stays in
 plain sight in the source rather than hiding behind a precomputed table.
 
-### A consequence: the log only grows
+### A consequence: the log grows, until you compact it
 
 The log is append-only, so an update or delete does **not** erase old bytes -- it
 appends a new record that supersedes the old one during replay. Reads stay correct
 (the later record wins), but the file grows with history. Real databases solve this
 with **checkpointing / compaction** (fold the log into the main store, then trim
-it). LibreDB v1 has none -- a deliberate omission. For its test/dev beachhead this
-is acceptable; it is one of the decisions that production scale would reopen.
+it). LibreDB has no main store to fold it into, and needs none: memory already holds
+the folded state, so `compact()` writes that out as a second, shorter log -- one
+record per live key -- and puts it in the first one's place:
+
+```
+  write <path>.libredb-compact  ->  fsync  ->  rename over <path>  ->  fsync directory
+  \____________________________________/       \__________________________________/
+   the old log is untouched, so a crash        one step: after a crash the path names
+   or a full disk here costs nothing           the old log or the new one, both whole
+```
+
+A rename that fails leaves unknown which of the two the path names, so it latches
+the database exactly like a failed append. The compacted log ends in an empty
+record: recovery drops a damaged *last* record as a torn append, which is right for
+a commit a crash cut short, but this log was whole before anything could read it, so
+no data may sit where damage would be taken for a tear.
+
+It is a call you make, not something the kernel does by itself. The rewrite holds
+everything up while it runs, and only the application knows when that is welcome.
 
 ---
 
@@ -644,14 +665,20 @@ interface WalFile {
   fsync(): void;
   truncate(length: number): void;
   close(): void;
+  rewrite?(): RewriteFile;  // optional: start the file that is to replace this one
+}
+
+interface RewriteFile extends WalFile {
+  commit(): void;  // take over the path in one step; closed before that, it is discarded
 }
 ```
 
 The default is a thin real-`node:fs` adapter, so production behavior is unchanged.
 But because the seam exists, a test can inject a **simulated filesystem**
 (`src/sim/`) and torture crash recovery without a real disk: cut the file at an
-arbitrary offset, flip bytes, simulate a crash between append and fsync, and assert
-that recovery always reopens with consistent committed state. This is the
+arbitrary offset, flip bytes, simulate a crash between append and fsync, lose power
+in the middle of every write a compaction does, and assert that recovery always
+reopens with consistent committed state. This is the
 FoundationDB-style deterministic simulation testing (DST) approach, and it is how
 the durability claims are kept honest.
 
@@ -685,7 +712,7 @@ what reopening each decision would entail, not a committed roadmap.
 | Query ordering      | primary-key (byte) order only        | no `ORDER BY` on arbitrary columns       |
 | Concurrency         | single process, synchronous, serial   | one writer; no concurrent transactions   |
 | Working set         | the whole store lives in memory      | bounded by RAM, not disk                 |
-| Log growth          | append-only, no compaction           | the file grows with write *history*      |
+| Log growth          | append-only, compacted on request    | the file grows with write *history* until `compact()` |
 | Multi-key atomicity | lenses auto-commit per operation     | for atomic multi-writes use `transact`   |
 | Durability edge     | browser OPFS `flush()` is weaker than POSIX fsync | power-loss durability in the browser is engine-dependent |
 
@@ -745,10 +772,9 @@ known limitations, not new directions:
 - **Directory fsync on first file creation** -- done. The `node:fs` adapter
   fsyncs the parent directory when it creates the database file, so a power
   loss can no longer lose the directory entry of a freshly created database.
-- **WAL compaction / checkpointing.** Today the log only grows (section 5). A
-  checkpoint -- fold the committed state into a compact snapshot, then trim the
-  log -- bounds file size and speeds recovery. This is the single most important
-  hardening item for any long-lived database.
+- **WAL compaction** -- done. `compact()` rewrites the log to hold the committed
+  state and nothing else (section 5), which bounds the file's size and the time a
+  reopen takes. Calling it is the application's job.
 - **Short-read recovery robustness** -- done, and stricter than first sketched:
   a read that returns fewer bytes than the file holds throws a typed
   INCOMPLETE_READ error instead of being treated as data or as a torn tail, so

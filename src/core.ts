@@ -30,16 +30,16 @@ export const version = "0.2.2";
  * instead of matching message strings (which the package is free to reword).
  *
  *   - CLOSED               the database was closed; open a new one
- *   - NESTED_TRANSACTION   transact() called inside a transaction body
+ *   - NESTED_TRANSACTION   transact() or compact() called inside a transaction body
  *   - ASYNC_TRANSACTION    the transaction body returned a Promise/thenable
  *   - CLOSE_IN_TRANSACTION close() called inside a transaction body
- *   - FAILED               a commit hit an IO error; reopen to recover
+ *   - FAILED               a commit or compaction hit an IO error; reopen to recover
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
  *   - INCOMPLETE_READ      the filesystem returned fewer bytes than it holds
  *   - LOCKED               another writer holds the database open
- *   - INVALID_ARGUMENT     a malformed argument (empty path, missing fs)
+ *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
  */
 export type ErrorCode =
   | "CLOSED"
@@ -165,6 +165,20 @@ export interface Database {
    * transact() is durable" true.
    */
   transact<T>(run: (tx: Transaction) => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
+  /**
+   * Rewrite the log so that it holds the committed state and nothing else. Until
+   * then every overwritten value and deleted key stays in the file. When to do it
+   * is the caller's to decide (a file that has doubled since the last time is a
+   * fair sign): nothing else runs while the live data is written out, and the
+   * disk needs room for a second copy of it.
+   *
+   * A crash leaves the old log or the new one, each complete. Failing to write
+   * the new log (a full disk) surfaces the filesystem's own error, and the
+   * database goes on with the old one; failing to put it in the old one's place
+   * latches with code FAILED, as a failed commit does. A no-op for an in-memory
+   * database, which has no log. Throws if called from inside a transaction body.
+   */
+  compact(): void;
   /** Flush pending state and release resources. Safe to call once. Throws if
    * called from inside a transaction body. */
   close(): void;
@@ -184,7 +198,8 @@ export interface Database {
  */
 export interface FileSystem {
   /** Open the log file at `path` for reading and appending, creating it if it
-   * is absent, and return a handle to it. */
+   * is absent, and return a handle to it. Once this returns, the path durably
+   * names that file. */
   open(path: string): WalFile;
   /**
    * Optional: take an exclusive advisory lock on the database at `path`,
@@ -218,6 +233,19 @@ export interface WalFile {
   truncate(length: number): void;
   /** Release the handle. */
   close(): void;
+  /** Optional: start an empty file that is to replace this one, which stays as
+   * it is until {@link RewriteFile.commit}. Without it {@link Database.compact}
+   * is refused. */
+  rewrite?(): RewriteFile;
+}
+
+/** A file that is to replace another (see {@link WalFile.rewrite}). Closing it
+ * before {@link commit} discards it. */
+export interface RewriteFile extends WalFile {
+  /** Take the other file's path over in one step: after a crash the path names
+   * the one or the other, and once this returns, durably this one. The handle
+   * stays open. */
+  commit(): void;
 }
 
 /** What recovery had to do to the log, reported through
@@ -424,10 +452,10 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
 // The magic is what lets open() refuse a file that is NOT a LibreDB database
 // instead of misparsing arbitrary bytes (and destroying them); the version is
 // what lets the format evolve without ambushing older readers. The record
-// header carries a checksum OF ITSELF (the length field): a torn append can
-// only ever cut bytes off the end — it cannot rewrite the header it already
-// wrote — so a header that is present but fails its own checksum is damage,
-// not a crash, and recovery can refuse it instead of trusting a corrupted
+// header carries a checksum OF ITSELF (the length field): a torn append loses
+// bytes at the end, where the file then stops or reads as zeros, so a header
+// that fails its own checksum in front of anything else is taken for damage,
+// not for a crash, and recovery can refuse it instead of trusting a corrupted
 // length that would misclassify the damage as a torn tail. Files written by
 // v0.1.x predate the file header and use 8-byte record headers with no header
 // checksum; recovery still reads them (see recover()).
@@ -440,6 +468,10 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
 // the end of the file, truncates a torn tail away — and treats a bad record
 // with intact records AFTER it as what it really is: corruption, which refuses
 // the open rather than silently truncating committed data.
+//
+// The log grows with every commit, so compact() replaces it with one that sets
+// each live key once. That one ends in an empty record: damage to the last
+// record reads as a torn append and is dropped, so it must not hold data.
 // ---------------------------------------------------------------------------
 
 const OP_SET = 1;
@@ -607,13 +639,15 @@ interface Recovery {
  *     shorter than a record header, is a TORN TAIL: the append a crash
  *     interrupted. Only the tail can tear (the log is append-only and every
  *     earlier record was fsync'd), so it is truncated away.
- *   - A v1 header that fails its OWN checksum is damage, never a tear: a torn
- *     append cuts bytes off the end, it does not rewrite bytes it already
- *     wrote. Trusting the corrupted length would misclassify the damage as a
- *     torn tail and silently truncate every committed record after it, so
- *     recovery THROWS. (The legacy format has no header checksum; a damaged
- *     legacy length field still reads as a torn tail — a documented v0.1.x
- *     limitation the v1 format exists to close.)
+ *   - A v1 header that fails its OWN checksum with nothing but zeros after it
+ *     is a TORN TAIL too. The disk may hold the file's new size before it holds
+ *     the bytes, and what is missing when the power goes reads as zeros.
+ *   - With anything else after it that header is taken for damage: a tear does
+ *     not rewrite bytes it already wrote. Trusting the corrupted length would
+ *     misclassify the damage as a torn tail and silently truncate every
+ *     committed record after it, so recovery THROWS. (The legacy format has no
+ *     header checksum; a damaged legacy length field still reads as a torn tail,
+ *     a documented v0.1.x limitation the v1 format exists to close.)
  *   - A record whose payload fails its checksum but ends exactly at the file's
  *     end is a DAMAGED TAIL — a half-flushed final block — and truncates.
  *   - A payload-checksum failure with more data AFTER it cannot be a crash
@@ -634,10 +668,13 @@ function replayLog(
   let replayed = 0;
   while (offset + header <= log.length) {
     const size = readU32(log, offset);
-    if (!legacy && crc32(log.subarray(offset, offset + 4)) !== readU32(log, offset + 4)) {
-      throw new LibreDbError("CORRUPT_WAL", `corrupt WAL record header at offset ${offset}; refusing to open`);
-    }
     const start = offset + header;
+    if (!legacy && crc32(log.subarray(offset, offset + 4)) !== readU32(log, offset + 4)) {
+      if (log.subarray(start).some((byte) => byte !== 0)) {
+        throw new LibreDbError("CORRUPT_WAL", `corrupt WAL record header at offset ${offset}; refusing to open`);
+      }
+      break; // torn tail: the size got there, the bytes did not
+    }
     const end = start + size;
     if (end > log.length) break; // torn tail: fewer bytes than the header promised
     const payload = log.subarray(start, end);
@@ -687,8 +724,8 @@ function recover(file: WalFile): Recovery {
   // foreign file that happens to share those bytes. When identity is
   // ambiguous, destroying is never the answer — refuse, untouched. (The cost
   // is that a crash inside the first 8 bytes of a database's first-ever
-  // commit needs the user to delete the file by hand; nothing in it was ever
-  // acknowledged.)
+  // commit, or one that left zeros in their place (see isLegacyLog), needs the
+  // user to delete the file by hand; nothing in it was ever acknowledged.)
   if (log.length < FILE_HEADER) {
     throw new LibreDbError("NOT_A_DATABASE", "file is too short to be a libredb database; refusing to touch it");
   }
@@ -732,7 +769,7 @@ function recover(file: WalFile): Recovery {
 function isLegacyLog(log: Uint8Array): boolean {
   if (log.length < LEGACY_RECORD_HEADER) return false;
   const size = readU32(log, 0);
-  if (size === 0) return false; // this kernel never writes an empty record
+  if (size === 0) return false; // v0.1.x never wrote an empty record
   const end = LEGACY_RECORD_HEADER + size;
   if (end > log.length) return false;
   const payload = log.subarray(LEGACY_RECORD_HEADER, end);
@@ -767,6 +804,12 @@ interface Log {
   /** Append one transaction's ops and fsync before returning, so a successful
    * call means the commit is on disk. */
   append(ops: readonly Op[]): void;
+  /** Write a second log that sets just `entries`, whole and on disk. This one is
+   * untouched, so failing here costs nothing. */
+  rewrite(entries: readonly StoredEntry[]): RewriteFile;
+  /** Put `fresh` in this log's place and go on with it. Failing here leaves
+   * unknown which of the two the path names. */
+  replaceWith(fresh: RewriteFile): void;
   /** Close the underlying file. */
   close(): void;
 }
@@ -779,7 +822,7 @@ function openLog(
   fs: FileSystem,
   onRecovery: ((info: RecoveryInfo) => void) | undefined,
 ): { entries: StoredEntry[]; log: Log } {
-  const file = fs.open(path);
+  let file = fs.open(path);
   let recovery: Recovery;
   try {
     recovery = recover(file);
@@ -788,21 +831,16 @@ function openLog(
     if (recovery.truncatedBytes > 0) onRecovery?.({ truncatedBytes: recovery.truncatedBytes });
   } catch (error) {
     // A refused open (foreign file, corruption, unsupported version, short
-    // read, a throwing onRecovery) must not leak the file handle; the
-    // original error stays primary.
-    try {
-      file.close();
-    } catch {
-      // The close failed after the open already failed; surface the original.
-    }
+    // read, a throwing onRecovery) must not leak the file handle.
+    cleanUp(() => file.close());
     throw error;
   }
-  let needsHeader = recovery.needsHeader;
+  let { needsHeader, legacy } = recovery;
   return {
     entries: recovery.entries,
     log: {
       append(ops) {
-        const record = encodeRecord(ops, recovery.legacy);
+        let record = encodeRecord(ops, legacy);
         if (needsHeader) {
           // First commit of a new database: header and record go down in ONE
           // append, so a crash can only ever leave a recognizable prefix
@@ -810,18 +848,64 @@ function openLog(
           const first = new Uint8Array(FILE_HEADER + record.length);
           first.set(encodeFileHeader(), 0);
           first.set(record, FILE_HEADER);
-          file.append(first);
-          needsHeader = false;
-        } else {
-          file.append(record);
+          record = first;
         }
-        file.fsync(); // the durability point: bytes are on disk before we return
+        const end = file.size();
+        try {
+          file.append(record);
+          file.fsync(); // the durability point: bytes are on disk before we return
+        } catch (error) {
+          // The caller will hear that this commit failed, so the next open must
+          // not find it. Nor may it build on it: a record whose fsync failed can
+          // read back whole and never reach the disk, a hole in front of every
+          // later commit once the power goes.
+          cleanUp(() => {
+            file.truncate(end);
+            file.fsync();
+          });
+          throw error;
+        }
+        needsHeader = false;
+      },
+      rewrite(entries) {
+        const fresh = file.rewrite?.();
+        if (fresh === undefined) {
+          throw new LibreDbError("INVALID_ARGUMENT", "compact() requires a filesystem that can replace a file");
+        }
+        try {
+          fresh.append(encodeFileHeader());
+          for (const { key, value } of entries) fresh.append(encodeRecord([{ kind: "set", key, value }], false));
+          fresh.append(encodeRecord([], false)); // so that no data is in the last record
+          fresh.fsync();
+          return fresh;
+        } catch (error) {
+          cleanUp(() => fresh.close()); // not committed, so this discards it
+          throw error;
+        }
+      },
+      replaceWith(fresh) {
+        const old = file;
+        file = fresh;
+        needsHeader = false;
+        legacy = false;
+        old.close(); // first, because some platforms cannot replace an open file
+        fresh.commit();
       },
       close() {
         file.close();
       },
     },
   };
+}
+
+/** Take `step` because of an error already on its way to the caller, which a
+ * step that fails as well must not hide. */
+function cleanUp(step: () => void): void {
+  try {
+    step();
+  } catch {
+    // The first error is the one to surface.
+  }
 }
 
 /**
@@ -871,11 +955,14 @@ export const open: Open = (options) => {
   }
 
   let closed = false;
-  // Latched on the first commit that fails to reach the disk. A failed append
-  // can leave a torn record at the tail; appending MORE records after it would
-  // let the next recovery truncate them away even though their transact()
-  // returned success. Refusing all further writes until reopen (which repairs
-  // the tail) is what keeps an acknowledged commit durable.
+  // Latched on the first commit that fails to reach the disk. It is taken back
+  // off the log, but on a disk that has just failed that can fail as well and
+  // leave a torn record at the tail; appending MORE records after it would let
+  // the next recovery truncate them away even though their transact() returned
+  // success. Refusing all further writes until reopen (which cuts that one off)
+  // is what keeps an acknowledged commit durable. Compaction latches for the
+  // same reason when the new log fails to take the old one's place: the next
+  // commit could go to the one the path does not name.
   let failed = false;
   // Guards against re-entrancy. The API is synchronous and single-threaded, so
   // a transaction body runs to completion before the next one begins — making
@@ -886,15 +973,38 @@ export const open: Open = (options) => {
   // this guard the serializable guarantee is a fact, not an assumption.
   let inTransaction = false;
 
+  /** Refuse to start on a database that is closed, latched or in a transaction. */
+  const assertReady = (): void => {
+    if (closed) throw new LibreDbError("CLOSED", "database is closed");
+    if (failed) {
+      throw new LibreDbError("FAILED", "a previous write failed to reach the disk; close and reopen to recover");
+    }
+    if (inTransaction) {
+      throw new LibreDbError("NESTED_TRANSACTION", "nested transactions are not supported");
+    }
+  };
+
+  /** Take the step that makes `what` durable, and latch if it fails. The error
+   * is typed like every other kernel failure, so callers branch on the stable
+   * FAILED code; the adapter's own rides along as `cause` (and in the message,
+   * for logs that only capture text). */
+  const persist = (what: string, step: () => void): void => {
+    try {
+      step();
+    } catch (error) {
+      failed = true;
+      throw new LibreDbError(
+        "FAILED",
+        `${what} failed to reach the disk (${error instanceof Error ? error.message : String(error)}); ` +
+          `close and reopen to recover`,
+        { cause: error },
+      );
+    }
+  };
+
   return {
     transact(run) {
-      if (closed) throw new LibreDbError("CLOSED", "database is closed");
-      if (failed) {
-        throw new LibreDbError("FAILED", "a previous commit failed to reach the disk; close and reopen to recover");
-      }
-      if (inTransaction) {
-        throw new LibreDbError("NESTED_TRANSACTION", "nested transactions are not supported");
-      }
+      assertReady();
       inTransaction = true;
       try {
         const working = committed.slice();
@@ -910,25 +1020,10 @@ export const open: Open = (options) => {
           );
         }
         // Reached only if run() did not throw. Make the commit DURABLE before
-        // exposing it in memory. If the append or fsync fails, the tail of the
-        // file may hold a torn record — so the database latches (see `failed`)
-        // and memory keeps the prior state; reopening repairs the tail.
-        if (log !== null && journal.length > 0) {
-          try {
-            log.append(journal);
-          } catch (error) {
-            failed = true;
-            // Typed like every other kernel failure — callers branch on the
-            // stable FAILED code; the adapter's error rides along as `cause`
-            // (and in the message, for logs that only capture text).
-            throw new LibreDbError(
-              "FAILED",
-              `commit failed to reach the disk (${error instanceof Error ? error.message : String(error)}); ` +
-                `close and reopen to recover`,
-              { cause: error },
-            );
-          }
-        }
+        // exposing it in memory. If the append or fsync fails, the log is cut
+        // back to where it was, memory keeps the prior state, and the database
+        // latches (see `failed`).
+        if (log !== null && journal.length > 0) persist("commit", () => log.append(journal));
         committed = working;
         return result;
       } finally {
@@ -936,6 +1031,12 @@ export const open: Open = (options) => {
         // the database against all future transactions.
         inTransaction = false;
       }
+    },
+    compact() {
+      assertReady();
+      if (log === null) return; // in memory: there is no log to shrink
+      const fresh = log.rewrite(committed);
+      persist("compaction", () => log.replaceWith(fresh));
     },
     close() {
       if (closed) return; // idempotent: never double-close the underlying file

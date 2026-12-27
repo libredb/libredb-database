@@ -8,12 +8,13 @@
  * truncate is a deliberate no-op so recovery can drop a torn tail in memory
  * while the file on disk is left exactly as it was found.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 
+import { open } from "../index.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 const dirs: string[] = [];
@@ -34,6 +35,16 @@ test("size and read reflect the file on disk", () => {
   const file = readonlyFileSystem().open(path);
   expect(file.size()).toBe(5);
   expect(file.read(1, 3)).toEqual(new Uint8Array([2, 3, 4]));
+  file.close();
+});
+
+test("size and read stay with the file that was opened when another takes its place", () => {
+  // As a compaction does. A size from one of the two and bytes from the other would be neither.
+  const path = tempFile(new Uint8Array([1, 2, 3, 4, 5]));
+  const file = readonlyFileSystem().open(path);
+  renameSync(tempFile(new Uint8Array([6])), path);
+  expect(file.size()).toBe(5);
+  expect(file.read(0, 5)).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
   file.close();
 });
 
@@ -67,4 +78,16 @@ test("truncate is a no-op: the file on disk is left untouched", () => {
 
 test("opening an absent file throws", () => {
   expect(() => readonlyFileSystem().open(join(tmpdir(), "libredb-does-not-exist-xyz"))).toThrow();
+});
+
+test("compact() is refused: a database opened for inspection is never replaced", () => {
+  const path = tempFile(new Uint8Array());
+  const writer = open({ path });
+  for (const value of [1, 2]) writer.transact((tx) => tx.set(new Uint8Array([1]), new Uint8Array([value])));
+  writer.close();
+  const original = readFileSync(path);
+  const reader = open({ path, fs: readonlyFileSystem() });
+  expect(() => reader.compact()).toThrow(/replace a file/);
+  reader.close();
+  expect(readFileSync(path)).toEqual(original);
 });

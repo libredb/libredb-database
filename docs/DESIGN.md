@@ -149,7 +149,7 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
 
 - **Scope = crash/recovery torture only** (ratified). Property-based lens testing and a full FoundationDB-style scheduler sim are out of scope (the latter is N/A for a single-threaded sync engine).
 - **Injectable FS seam in the kernel (the one guarded-core change).** `open()` gains an optional filesystem dependency — `open({ path, fs? })` — where `fs` is a small interface covering exactly what the WAL uses (append, read, fsync, truncate, size, open/close). The default is a thin real-`node:fs` adapter, so production behaviour is unchanged. Honesty discipline: keep the seam small and readable; it makes the IO boundary explicit (a readability gain) and also opens the door to alternative backends later. `core.ts` may grow modestly (~481 -> ~520) — legitimate functionality, not hidden complexity.
-- **SimFS** (in the test/sim harness, not shipped): a seeded, in-memory filesystem that records writes and can simulate a crash by keeping only the bytes durably present — fsync'd data always survives; the tail of the last un-fsync'd append is truncated at a seeded point (a torn record). Also injects CRC corruption / short reads on demand.
+- **SimFS** (in the test/sim harness, not shipped): a seeded, in-memory filesystem that records writes and can simulate a crash by keeping only the bytes durably present — fsync'd data always survives; the tail of the last un-fsync'd append is truncated at a seeded point, or reads as zeros from one on (a torn record). Also injects CRC corruption / short reads on demand.
 - **Workload + oracle:** a seeded PRNG drives a random sequence of `put`/`set`/`delete`/`transact` across keys; a model (committed map, updated only on a successful commit) is the oracle.
 - **The invariant (what every seed asserts):** after crash + reopen, the recovered committed state EQUALS the model's committed state — it includes every transaction that returned successfully (was fsync'd) and NEVER a torn or un-committed one. A corrupt/torn tail is dropped, never surfaced as committed.
 - **Determinism + replay:** everything is seed-driven; on failure the seed is logged and a replay entry point reruns that seed byte-for-byte. The suite runs a bounded number of seeds in `bun run test` (CI), with a longer soak mode available.
@@ -176,6 +176,11 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   latch, the exclusive-lock seam, typed errors) plus the prose that keeps each mechanism teachable.
   Comprehension time remains the governing metric; the ~1,000-physical-line starting target still
   holds, with the code half comfortably inside the original budget.
+  **Update (2026-12-26, compaction and taking a failed commit back):** `core.ts` is 1,059 physical
+  lines, 503 of them code. That is 59 past the ~1,000-line starting target, and the code half is at its
+  original ~500. Compaction itself is about 40 lines of code; it is here and not beside the kernel
+  because it replaces the log, the most dangerous thing done to it. What it needs from the platform (a
+  second file, an atomic rename) stays in the adapter, behind one optional method of the seam.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded
@@ -189,8 +194,13 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   production." The deterministic-simulation-testing dependency is now DISCHARGED (resolved above); what
   remains is a hardening checklist. Directory fsync on first file creation shipped in the 2026-07 hardening
   wave (`src/adapter/node-fs.ts` fsyncs the parent directory when the file is created), and a short
-  read during recovery now fails loudly with INCOMPLETE_READ instead of being a deferred note; WAL
-  compaction/checkpointing remains a known limitation and a tracked-later task.
+  read during recovery now fails loudly with INCOMPLETE_READ instead of being a deferred note.
+  **WAL compaction (RESOLVED 2026-12-26):** `Database.compact()` rewrites the log to hold the committed
+  state and nothing else, as a second file renamed over the first, and the DST loses power in the
+  middle of every write it does. "The WAL is the database" stands: there is still no separate data
+  file and no checkpoint. Decided along with it: the trigger is manual, because the rewrite is
+  synchronous and only the application knows when a pause is welcome; and OPFS does not have it,
+  because a sync access handle cannot take another file's place.
 
 ## 8. Lineage of the idea
 

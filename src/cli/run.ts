@@ -90,8 +90,8 @@ const withReadDb = <T>(path: string, fn: (db: Database) => T): T => {
 
 /** Open `path` for writing (the kernel takes the exclusive lock), run `fn`,
  * then always close — which releases the lock. With `force`, a LOCKED open
- * removes the lock first when its holder is not verifiably alive; a live
- * holder still refuses, so --force cannot create two live writers. */
+ * removes the lock first unless its holder is verifiably alive (see
+ * {@link forceUnlock} for what that leaves to the caller). */
 const withWriteDb = <T>(path: string, force: boolean, fn: (db: Database) => T): T => {
   let db: Database;
   try {

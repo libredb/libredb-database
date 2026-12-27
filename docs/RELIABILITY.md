@@ -8,50 +8,87 @@ simulated filesystem — plus IO-fault injection and a binary fuzz suite.
 ## The contract
 
 **On a healthy disk, a `transact()` that returns has been fsync'd and survives a crash.** A crash can
-only ever damage the last, un-fsync'd record; recovery detects it (length framing + CRC-32), truncates
-it away, and reports the truncation through the `onRecovery` open option — never silently more than
-that one record.
+only ever damage the last, un-fsync'd record. The file then ends in the middle of it, or in zeros,
+because a file system can record the new size of a file before it writes the bytes (ext4 does so with
+its default settings). Recovery detects both (length framing + CRC-32), truncates the record away, and
+reports the truncation through the `onRecovery` open option: never silently, and never more than that
+one record. One tear it refuses instead (`CORRUPT_WAL`, below): of a commit that spans several pages,
+the first was lost and a later one was written, which cannot be told from damage in front of commits
+that were acknowledged.
 
 The failure modes *outside* the clean-crash model are handled explicitly rather than assumed away:
 
-- **A failed append or fsync (ENOSPC, EIO) latches the database.** The tail of the log may hold a torn
-  record, so every later `transact()` throws (`code: "FAILED"`) until the file is closed and reopened —
-  reopening repairs the tail. Without the latch, later "successful" commits would sit behind the torn
-  record and be silently destroyed by the next recovery. Never assume a write after a failed fsync is
-  safe (the "fsyncgate" lesson).
+- **A failed append or fsync (ENOSPC, EIO) takes the commit back and latches the database.** The log is
+  cut to where it was, so the next open neither finds a commit that was reported as failed nor builds on
+  it: after a failed fsync a record can read back whole and still never reach the disk (the "fsyncgate"
+  lesson), and every commit behind it would be lost with it. On a disk that has just failed the cut can
+  fail as well, and then the tail may hold a torn record or the failed commit. So every later
+  `transact()` throws (`code: "FAILED"`) until the file is closed and reopened, which repairs a torn
+  tail. Without the latch, later "successful" commits would sit behind the torn record and be
+  silently destroyed by the next recovery. What no reopen can see is a failed commit that reads back
+  whole. After an error of the disk itself, call `compact()` once the database is open again: it
+  writes everything anew, to another file.
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
-  silently diverging two in-memory stores over one log. A lock whose holder is verifiably dead is
-  reclaimed automatically.
+  silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic
+  link is followed first: a second open through a link is refused too, and the lock lies beside the
+  file, not beside the link. A lock whose holder is verifiably dead is reclaimed automatically, also
+  after a power loss, and of several openers that find one exactly one gets the file: a dead lock is
+  only ever removed under a lock of its own, and a live one is never touched. A pid alone does not
+  verify a death, because pids are reused (a container killed and restarted hands out the same ones),
+  so on Linux the lock also records when the holder started, and in which container: the same pid with
+  another start is a dead holder, and a holder in another container is never judged by its pid, also
+  when the two share a pod, a network or a host name. A container is known by what it keeps when it is
+  started again: in Kubernetes the pod and its name there, in Docker its id and the directory of its
+  overlay that takes its writes. One that crashed and was then *replaced* (not restarted) leaves a lock
+  nobody can verify. So does one that keeps less than that (another storage driver, another runtime, a
+  sandbox with pids of its own), until the machine is started again. Then make sure nothing else has
+  the file open and remove the `.lock` file, or let the CLI's `--force` do it. What has no such name is
+  known by its host name alone, so machines that share a file need host names of their own, and so do
+  system containers such as LXC.
 - **A file that is not a LibreDB database is refused, untouched.** New databases carry an `LRDB`
   magic/version header; a foreign file (a typo'd path) throws `code: "NOT_A_DATABASE"` and is left
-  byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path.
+  byte-for-byte intact. Headerless files written by v0.1.x still open through a legacy read path. What
+  a crash can leave of a database's very first commit, less than the header or zeros in its place, is
+  refused too: nothing in it was acknowledged, so delete the file.
 - **Mid-log corruption refuses to open.** A record that fails its checksum with intact records *after*
   it cannot be a crash artifact (only the final append can tear) — it is damage to once-durable bytes
   (bit rot, a partial copy). Recovery throws `code: "CORRUPT_WAL"` and truncates nothing, preserving
   the evidence and the committed records behind it. The v1 record header additionally checksums its
   own *length field*, so a damaged length is also refused as corruption instead of being mistaken for
-  a torn tail (a tear cuts bytes off the end; it never rewrites bytes already written). Headerless
-  v0.1.x files have no header checksum, so a damaged legacy length field still reads as a torn tail —
-  a documented legacy limitation the v1 format closes.
+  a torn tail (a tear loses bytes at the end; it never rewrites bytes already written). Only with
+  nothing but zeros after it is it taken for one. Zeros that damage left at the end of the file look
+  the same and are cut off as well, however many commits they replaced: `truncatedBytes` says how much.
+  Headerless v0.1.x files have no header checksum, so a damaged legacy length field still reads as a
+  torn tail, and zeros read as empty records that nothing reports: documented legacy limitations the
+  v1 format closes.
 - **Downgrade warning.** A v1 file opened by LibreDB 0.1.3 or older is silently truncated to zero (the
   old recovery cannot recognize the header). Never downgrade past this version with live data; back up
   first. Also: a headerless legacy file whose only record is torn now refuses to open (it is
   indistinguishable from a foreign file); 0.1.3 opened it as empty.
+- **Compaction never puts the log at risk.** `compact()` writes the live data to a second file,
+  `<path>.libredb-compact`, fsyncs it, and only then renames it over the log, so a crash at any moment
+  leaves the old log or the new one, each complete. If writing fails (a full disk), the error
+  surfaces, the second file is removed and the database goes on with the log it had; if the rename
+  fails, the database latches like after a failed commit. A crash can leave the second file behind:
+  the next compaction replaces it, and deleting it is always safe. A log that something else replaced
+  while the database was open (a restored backup, a sync tool) is not overwritten: `compact()`
+  refuses.
 - **A short read is an IO fault, not missing data.** If the filesystem returns fewer bytes than the
   file holds, recovery throws (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail
   and truncating committed transactions.
-- **Creating a database fsyncs the parent directory** (POSIX does not make a new directory entry
-  durable until then), and a recovery truncation is itself fsync'd. On platforms without directory
-  fsync (Windows), new-file entry durability is the OS's best effort.
+- **Opening a database fsyncs the parent directory** (POSIX does not make a new directory entry
+  durable until then, and whoever created the file or compacted it may have been killed before doing
+  so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),
+  new-file entry durability is the OS's best effort.
 - **In the browser (OPFS), the durability point is `flush()`**, which may be weaker than a POSIX
   `fsync` against power loss — see [`BROWSER.md`](./BROWSER.md).
 
 ## How it works
 
 The kernel reaches the disk only through an injectable FS seam (`open({ path, fs })`), so a test can
-run the real engine on a `SimFS` that crashes on command, tears the un-fsync'd tail at a seeded point,
-and injects CRC corruption or short reads.
+run the real engine on a `SimFS` that crashes on command, tears the un-fsync'd tail at a seeded point
+or fills it with zeros from there on, and injects CRC corruption or short reads.
 
 Every run is driven by one integer seed and a seeded workload of `set` / `delete` / `transact`
 operations. After the crash and reopen, recovery must reproduce **a valid committed prefix** of the
@@ -60,11 +97,16 @@ independent committed-map model (sharing no code with the engine) is the oracle 
 compared against.
 
 Beyond clean crashes, the suite injects the IO faults the contract above names: an append that
-persists only a torn prefix then throws, an fsync that throws, short reads, mid-log corruption, and
-multi-cycle crash-recover-write schedules — asserting in each case that acknowledged commits survive
-and the database latches instead of appending past damage. A separate seeded fuzz drives binary keys
+persists only a torn prefix then throws, an fsync that throws and leaves bytes that can be read but
+never reach the disk, short reads, mid-log corruption, and multi-cycle crash-recover-write schedules.
+Each case asserts that acknowledged commits survive, that a failed commit is gone, and that the
+database latches instead of appending past damage. A separate seeded fuzz drives binary keys
 and values (the full byte alphabet, empty and multi-KB payloads) through commit/crash/recovery and
 asserts the recovered store is exactly the model and strictly sorted.
+
+Compaction is the one operation that replaces the log instead of appending to it, so it is tortured
+exhaustively rather than at one seeded point: for every seed, power is lost in the middle of each
+write the rewrite does, one run per write, and what reopens must be exactly the committed state.
 
 ## Running it
 
@@ -79,6 +121,7 @@ Run a longer soak by raising the seed count (and optionally the base seed):
 ```sh
 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
+LIBREDB_DST_SEEDS=5000 bun test src/sim/compact.test.ts   # the same for compaction
 ```
 
 ## Replaying a failure
@@ -106,8 +149,9 @@ Each committed transaction is then a length-framed, CRC-32-checksummed redo reco
 single write-ahead log (there is no separate data file — the log *is* the database). The commit
 sequence is: encode the transaction's writes into one record, append it to the log, `fsync`, and only
 *then* swap the in-memory committed state to make the writes visible. The fsync happens before the
-swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the database
-latches failed and the swap never happens — memory and disk stay on the prior state. On reopen the log
+swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the log is cut back
+to where it was, the database latches failed and the swap never happens: memory and disk stay on the
+prior state. On reopen the log
 is replayed into an in-memory sorted array; a torn tail record (a crash mid-append) fails its
 length/CRC check and is truncated away (and reported via `onRecovery`), leaving exactly the committed
 prefix — while a bad record with intact records after it refuses the open as corruption.
