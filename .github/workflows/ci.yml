@@ -80,7 +80,11 @@ jobs:
         with:
           node-version: "22"
       - run: bun install --frozen-lockfile
-      - run: bun test
+      # bunfig.toml turns coverage and its threshold on, and only another config file
+      # turns them off: bun test has no flag for it.
+      - run: |
+          echo "[test]" > without-coverage.toml
+          bun --config=without-coverage.toml test
       - run: bun run build
       - name: Smoke-test the built package under Node
         run: node scripts/node-smoke.mjs
