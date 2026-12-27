@@ -16,10 +16,13 @@ name: Publish
 # repository to it. That linkage is what lets the `jsr` job below authenticate via
 # OIDC (`id-token: write`) with no token or secret.
 #
-# Docker Hub (one-time setup): set the repository VARIABLE `DOCKER_HUB_USERNAME`
-# (the Docker Hub namespace, e.g. `libredb`) and the repository SECRET
-# `DOCKER_HUB_TOKEN`. Both are required by the `docker` job; if the username
-# variable is unset the Docker Hub login step fails fast (a clear guard) rather
+# Docker Hub (one-time setup): the Docker Hub organization has an OIDC connection
+# whose ruleset lets `repo:libredb/libredb-database:ref:refs/tags/v*` push the
+# `libredb/libredb` image and read public repositories (the build pulls its base
+# image with the same login). Set the repository VARIABLES `DOCKER_HUB_USERNAME`
+# (the organization, e.g. `libredb`) and `DOCKER_HUB_OIDC_CONNECTION_ID` (the ID
+# of that connection, which is no secret). Both are required by the `docker` job;
+# if either is unset the Docker Hub login step fails fast (a clear guard) rather
 # than pushing to a malformed `docker.io//libredb` path. GHCR needs no setup (it
 # uses the built-in `GITHUB_TOKEN`).
 on:
@@ -177,6 +180,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # OIDC: token-less Docker Hub login via the organization's connection
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Resolve version
@@ -185,16 +189,17 @@ jobs:
       - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - name: Log in to GHCR
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Log in to Docker Hub
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKER_HUB_OIDC_CONNECTION_ID }}
         with:
           username: ${{ vars.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
       # One buildx build, pushed to both registries via the tag list.
       - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
