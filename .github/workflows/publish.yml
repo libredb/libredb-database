@@ -4,6 +4,13 @@ name: Publish
 # Release is published. It never runs on push or pull_request, so creating the
 # tag + release is the single trigger.
 #
+# npm (one-time setup by the maintainer): on npmjs.com the settings of
+# `@libredb/libredb` name this repository and this file, `publish.yml`, as its
+# trusted publisher, with `npm publish` among the allowed actions. That lets the
+# `publish` job below authenticate via OIDC (`id-token: write`) with no token or
+# secret. Renaming the repository or this file breaks that link, and npm then
+# answers the publish with a 404 or ENEEDAUTH.
+#
 # JSR (one-time setup by the maintainer before the first JSR release): create the
 # `@libredb` scope on jsr.io, create the `libredb` package, and link this GitHub
 # repository to it. That linkage is what lets the `jsr` job below authenticate via
@@ -31,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # OIDC: signs the npm provenance attestation
+      id-token: write # OIDC: npm trusted publishing and its provenance attestation
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       # The release tag must name the version the tree actually carries: a tag
@@ -49,22 +56,22 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: .bun-version
-      - run: bun install --frozen-lockfile
+      # `id-token: write` offers the OIDC identity to every step, and npm takes it
+      # as the right to publish. The install and the gate run the dev tools' code,
+      # so they run without it.
+      - run: env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bun install --frozen-lockfile
       # Full verification before anything is published.
-      - run: bun run gate
-      # setup-node writes ~/.npmrc with the registry + a NODE_AUTH_TOKEN
-      # placeholder - the canonical, injection-safe way to authenticate npm
-      # publish in CI (the token is never interpolated into a shell command).
+      - run: env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bun run gate
+      # Trusted publishing needs npm 11.5.1 or later: Node 24 ships one, Node 22
+      # still ships npm 10.
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
       # npm publish runs prepublishOnly (build + attw + publint) automatically.
       # --provenance attaches a signed attestation binding the tarball to this
       # repo, commit, and workflow (verifiable via `npm audit signatures`).
       - run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPMJS_TOKEN }}
       # Run summary on the run page (no emoji, per repo convention).
       - name: Job summary
         if: success()
