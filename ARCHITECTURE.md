@@ -335,10 +335,10 @@ understand in one sitting.
 
 The honest trade is named plainly elsewhere in this document: the in-memory store
 is **bounded by RAM** (section 10.1), and the append-only log **grows with write
-history** until compaction is added (sections 5 and 10.3). Those are the costs of
+history** until you call `compact()` (sections 5 and 10.3). Those are the costs of
 the two-box model. They are scope limits of the v1 beachhead, not flaws in the
-design -- and both are addressed *above or within* the existing structure when the
-time comes, without the three-box machinery becoming mandatory.
+design -- and `compact()` is the proof: it bounds the log *within* the existing
+structure, without the three-box machinery becoming mandatory.
 
 ### On-disk record format
 
