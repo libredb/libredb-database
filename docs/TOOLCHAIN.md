@@ -149,15 +149,15 @@ knip resolves the binaries to their packages and counts them as used. (The earli
 flag them as unlisted binaries did not materialize once they had scripts.) `.attw/` and `*.tgz` are
 git-ignored (packaging scratch). Also set `"sideEffects": false` (a publint suggestion): LibreDB has no
 import-time side effects, so this lets consumer bundlers tree-shake unused exports. Packages:
-`@arethetypeswrong/cli@^0.18.4`, `publint@^0.3.21`.
+`@arethetypeswrong/cli@^0.18.6`, `publint@^0.3.25`.
 
 ### Bundle size budget: size-limit
 
 The runtime analog of the line-count discipline: a checked-in byte ceiling on the shipped public entry.
 size-limit bundles + treeshakes + minifies + brotli-compresses exactly as a consumer's bundler would and
-exits non-zero on regression. As implemented, the public entry measures **5.08 kB** (min+brotli, all
-deps) against a **6 kB** budget, and the browser entry measures **4.24 kB** against a **5 kB** budget -
-meaningful headroom for active development while still catching a real regression (an accidental heavy
+exits non-zero on regression. As implemented, the public entry measures **5.75 kB** (min+brotli, all
+deps) against a **6 kB** budget, and the browser entry measures **4.38 kB** against a **5 kB** budget -
+little headroom on the public entry, so it catches a real regression early (an accidental heavy
 dep or a non-treeshakeable import). Raising the limit must be a conscious edit, the same discipline as
 the core LOC budget.
 
@@ -167,7 +167,7 @@ the core LOC budget.
   {
     "name": "public entry (min+brotli)",
     "path": "dist/index.js",
-    // node builtins are runtime-provided, not shipped; esbuild must not try to
+    // node builtins are runtime-provided, not shipped; the bundler must not try to
     // bundle them. The shipped graph now reaches node:crypto, node:fs, node:os,
     // and node:path (fd-based I/O plus the lock file's pid/host/nonce).
     "ignore": ["node:crypto", "node:fs", "node:os", "node:path"],
@@ -183,7 +183,8 @@ the core LOC budget.
 Scripts: `"size": "size-limit"`. Gate reordered to `typecheck -> format -> lint -> knip -> build -> size
 -> test` (build before size - mandatory, since size reads `dist/`). knip 6's built-in size-limit plugin
 auto-discovers `.size-limit.json`, so size-limit is counted as used with no `knip.json` change.
-Packages: `size-limit@^12.1`, `@size-limit/preset-small-lib@^12.1`.
+Packages: `size-limit@^14.3`, `@size-limit/preset-small-lib@^14.3`. Since 14 the preset bundles with
+rolldown instead of esbuild; the same `dist/` measured 5.98 kB and 4.49 kB before the switch.
 
 ### Build: keep tsc, add isolatedDeclarations
 
@@ -262,14 +263,14 @@ exec bunx license-checker-rseidelsohn@5.0.1 --production \
   But gitleaks is a system binary (not on npm): every contributor would have to install it separately,
   and a missing binary makes the pre-commit hook silently no-op - the exact silent-failure footgun the
   manifesto's reliability stance rejects (and it was not installed on the maintainer's machine, proving
-  the point). secretlint (`secretlint` + `@secretlint/secretlint-rule-preset-recommend`) is an npm
-  devDep: `bun install` sets it up for everyone, cross-platform, zero friction. Detection parity plus
-  "fewer dependencies is better" settles it. Config: `.secretlintrc.json` (the recommend preset) +
-  `.secretlintignore`. Script: `"secrets": "secretlint '**/*'"` (respects `.gitignore`, so the
-  git-ignored `.npmrc` token is not scanned). It runs in the `pre-commit` hook and in CI. knip cannot
-  trace a rule plugin loaded only via `.secretlintrc.json`, so `@secretlint/secretlint-rule-preset-recommend`
-  is the one justified `knip.json` `ignoreDependencies` entry. (git history is clean - verified once with
-  a throwaway gitleaks run, 76 commits, no leaks - so history scanning is not an ongoing need here.)
+  the point). secretlint is an npm devDep: `bun install` sets it up for everyone, cross-platform, zero
+  friction. Detection parity plus "fewer dependencies is better" settles it. Config: `.secretlintrc.json`
+  (the recommend preset) + `.secretlintignore`. Script: `"secrets": "secretlint '**/*'"` (respects
+  `.gitignore`, so the git-ignored `.npmrc` token is not scanned). It runs in the `pre-commit` hook and in CI.
+  Since secretlint 14 the official rules are built in: `.secretlintrc.json` still names the preset by its
+  old package id, but no rule package is installed and `knip.json` needs no `ignoreDependencies` entry.
+  (git history is clean - verified once with a throwaway gitleaks run, 76 commits, no leaks - so history
+  scanning is not an ongoing need here.)
 
 ### Commit quality
 
@@ -277,11 +278,11 @@ exec bunx license-checker-rseidelsohn@5.0.1 --production \
 implemented: config is `.commitlintrc.json` (`{ "extends": ["@commitlint/config-conventional"] }`); the
 hook is `bun run commitlint --edit "$1"` in `.githooks/commit-msg`. A `"commitlint": "commitlint"` script
 lets knip see the CLI as used; knip's built-in commitlint plugin reads `.commitlintrc.json` and resolves
-`@commitlint/config-conventional` on its own, so no `ignoreDependencies` entry is needed (unlike the
-secretlint preset). cz-git is rejected: an interactive prompt is ceremony at odds with "fast at the
-edges"; contributors can write conventional commits by hand. Note: config-conventional does not block
-emoji - it simply does not add gitmoji. The no-emoji rule stays a maintainer convention (enforcing it
-would need a custom plugin, i.e. another dependency, which the minimalism rule rejects).
+`@commitlint/config-conventional` on its own, so no `ignoreDependencies` entry is needed.
+cz-git is rejected: an interactive prompt is ceremony at odds with "fast at the edges"; contributors can
+write conventional commits by hand. Note: config-conventional does not block emoji - it simply does not
+add gitmoji. The no-emoji rule stays a maintainer convention (enforcing it would need a custom plugin,
+i.e. another dependency, which the minimalism rule rejects).
 
 **Deliberately NOT in CI.** commitlint runs only in the local `commit-msg` hook. Linting a PR's commits
 in CI is poor ergonomics: the commits already exist, so a failure forces the contributor to rewrite
@@ -300,11 +301,11 @@ lefthook is the documented upgrade path if parallelism / staged-file scoping is 
 
 ### Release: Changesets
 
-`@changesets/cli@^2.31`, run locally. `changeset init` config (`.changeset/config.json`), adjusted to
+`@changesets/cli@^3.2`, run locally. `changeset init` config (`.changeset/config.json`), adjusted to
 `access: public` (the package is public; init defaults to `restricted`) and the built-in
 `@changesets/cli/changelog` (no GitHub-changelog dependency; chosen while the repo was still private and
 kept now that it is public, for the minimal dependency surface). `$schema` pins
-`@changesets/config@3.1.4`. Scripts: `"changeset"` (write an intent file) and `"changeset:version"`
+`@changesets/config@4.1.0`. Scripts: `"changeset"` (write an intent file) and `"changeset:version"`
 (`changeset version` + `bun run sync-version` - bump package.json + write CHANGELOG.md, then sync the
 exported `version`). There is deliberately NO `changeset publish` script: publishing is done by
 `publish.yml` on a GitHub Release, not by changesets.
@@ -432,7 +433,7 @@ Each phase ended green through the gate, committed individually.
 1. **Lint + format (done):** Oxlint + Biome (formatter only), ESLint reduced to type-aware, `@eslint/js` removed.
 2. **Build (done):** `isolatedDeclarations` in `tsconfig.build.json`, `catalog.ts` annotation added.
 3. **Packaging (done):** attw + publint + `prepublishOnly` + `sideEffects: false` (no knip entries needed - scripts suffice).
-4. **Size budget (done):** size-limit, measured budget 6 kB public entry (5.08 kB actual) and 5 kB browser entry (4.24 kB actual), gate reordered (build before size).
+4. **Size budget (done):** size-limit, measured budget 6 kB public entry (5.75 kB actual) and 5 kB browser entry (4.38 kB actual), gate reordered (build before size).
 5. **Environment (done):** `.editorconfig`, `.bun-version`, `bunfig.toml [install] exact`, CI reads `.bun-version` (preinstall guard dropped; `.npmrc` token remediation advised).
 6. **Security + hooks (done):** `bun audit` + secretlint + `.githooks` + `core.hooksPath` (secrets + audit also in CI).
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.
