@@ -37,7 +37,7 @@ export const version = "0.3.1";
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
- *   - INCOMPLETE_READ      the filesystem returned fewer bytes than it holds
+ *   - INCOMPLETE_READ      a read came back short, or the file's length changed while it was read
  *   - LOCKED               another writer holds the database open
  *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
  */
