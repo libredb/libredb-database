@@ -98,12 +98,15 @@ export function generateWorkload(seed: number, options: WorkloadOptions = {}): W
 }
 
 /**
- * The oracle: the committed state the workload should leave behind. Applies
- * each non-aborted transaction's ops in order (last write wins, a delete
- * removes); aborted transactions contribute nothing.
+ * The oracle: the committed state the workload should leave behind, on a store
+ * that held `before`. Applies each non-aborted transaction's ops in order (last
+ * write wins, a delete removes); aborted transactions contribute nothing.
  */
-export function modelAfter(steps: readonly WorkloadStep[]): Map<string, string> {
-  const model = new Map<string, string>();
+export function modelAfter(
+  steps: readonly WorkloadStep[],
+  before: ReadonlyMap<string, string> = new Map(),
+): Map<string, string> {
+  const model = new Map(before);
   for (const step of steps) {
     if (step.abort) continue; // aborted: rolled back, nothing commits
     for (const op of step.ops) {
