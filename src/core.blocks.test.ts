@@ -16,15 +16,15 @@ const WAL = "wal";
 /** As in the kernel, written down again so that a change of it is noticed here. */
 const BLOCK_SIZE = 128;
 
-/** A number as a key. The order of the numbers is the order of the keys. */
+/** A number as a key, and back. The order of the numbers is the order of the keys. */
 const key = (n: number): Uint8Array => Uint8Array.of(n >>> 8, n & 0xff);
+const number = (bytes: Uint8Array): number => bytes.reduce((sum, byte) => sum * 256 + byte, 0);
 const LOWEST = new Uint8Array();
 const HIGHEST = new Uint8Array(3).fill(0xff);
 
 /** The entries of a range as `key=value`, both as numbers, one after another. */
 const rows = (tx: Transaction, start: Uint8Array = LOWEST, end: Uint8Array = HIGHEST): string =>
   Array.from(tx.getRange(start, end), (entry) => `${number(entry.key)}=${number(entry.value)}`).join(" ");
-const number = (bytes: Uint8Array): number => bytes.reduce((sum, byte) => sum * 256 + byte, 0);
 
 /** The numbers from `from` up to but not including `to`. */
 const span = (from: number, to: number): number[] => Array.from({ length: to - from }, (_, i) => from + i);

@@ -301,7 +301,7 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
   6 and 1 GB in 12 when the keys were written in ascending order, and in 1, 7 and 18 when they were
   written in random order. Nothing else runs in the process meanwhile.
 - **Each `transact()` on a file waits for the disk** (one fsync), so a loop with one commit for each
-  row will look hung on large seeds: 10,000 rows took 27 seconds here under Node 24, nearly all of it
+  row will look hung on large seeds: 10,000 rows took 28 seconds here under Node 24, nearly all of it
   fsync, and 0.04 in a single transaction. **Wrap bulk loads in one `transact()`** (or use
   `libredb import`, which already does): one fsync, one record for the whole batch.
 - **No secondary indexes**: a `find`/`where` is an O(n) scan by design in v1.

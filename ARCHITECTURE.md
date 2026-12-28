@@ -164,7 +164,8 @@ insert moves everything behind it, in its transaction and again in every replay 
 the log: 300,000 records whose keys were written in random order (UUIDs) took 52
 seconds to open on Node, and take 1.2 in blocks. And every transaction, a mere read
 included, copied the whole array. Now an insert moves the entries of one block, and
-a transaction copies a list with about a hundredth of the length.
+a transaction copies a list that is, in a large store, at least 64 times shorter, as
+long as nothing was deleted.
 
 Why not a tree? A balanced tree avoids the copy of the list as well, but its reader
 has to follow nodes, levels and rebalancing. The list is short enough to copy: a
