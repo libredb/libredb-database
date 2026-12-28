@@ -113,8 +113,8 @@ reported as that, not as damage. Run it where the application runs: from another
 host or container it cannot tell whether the holder of a lock is alive, and
 returns `1`.
 
-It needs the time and the memory of an open, and up to twice of both when little
-in the file is dead.
+It needs the time and the memory of an open, and up to two and a half times as
+much of both when little in the file is dead.
 
 #### `get <path> <key>` — print one value
 
