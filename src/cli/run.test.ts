@@ -4,10 +4,19 @@
  * run(argv, io) is the whole CLI as a pure function: it takes an argument vector
  * and an IO sink and returns an exit code, so every command and error path is
  * testable without spawning a process. These cover the read commands (inspect,
- * stats, get, scan, export) against real .libredb files, plus usage and error
+ * stats, doctor, get, scan, export) against real .libredb files, plus usage and error
  * handling.
  */
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -490,4 +499,50 @@ test("a read recovers a crash-torn file in memory without changing the bytes on 
   expect(r.out).toEqual(["Ada"]);
   // Read-only: recovery dropped the torn tail in memory only; disk is untouched.
   expect(Bun.file(path).size).toBe(sizeBefore);
+});
+
+test("the usage names doctor", () => {
+  expect(cli("--help").out.join("\n")).toMatch(/^  libredb doctor <path> {14}\S/m);
+});
+
+test("doctor prints its diagnosis to stdout and returns its code", () => {
+  const path = fixture();
+  const says = (code: number, line: RegExp): void => {
+    const r = cli("doctor", path);
+    expect(r.code).toBe(code);
+    expect(r.out[0]).toStartWith(`${path}  ${statSync(path).size} bytes`);
+    expect(r.out.join("\n")).toMatch(line);
+    expect(r.err).toEqual([]);
+  };
+  says(0, /^ {2}integrity: {2}ok, 3 keys$/m);
+  appendFileSync(path, "torn");
+  says(1, /^ {2}torn tail: {2}4 bytes /m);
+  writeFileSync(path, "a letter to a friend");
+  says(2, /NOT_A_DATABASE/);
+});
+
+test("doctor on a path without a file, or with something else there, has no diagnosis (exit 2)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "libredb-cli-"));
+  dirs.push(dir);
+  const absent = cli("doctor", join(dir, "typo.libredb"));
+  expect(absent).toEqual({ code: 2, out: [], err: [expect.stringContaining("ENOENT")] });
+  expect(readdirSync(dir)).toEqual([]); // a write command would have created it
+  expect(cli("doctor", dir)).toEqual({ code: 2, out: [], err: [`libredb: ${dir} is not a file`] });
+});
+
+// Windows allows no control character in a file name.
+test.skipIf(process.platform === "win32")("doctor escapes a path and a lock's host name, and --raw does not", () => {
+  const red = "\u001b[31m";
+  const path = `${fixture()}${red}`;
+  open({ path }).close();
+  writeFileSync(`${path}.lock`, `${LOCK_SENTINEL}\n99999\n${red}host\nnonce\n`);
+  const escaped = cli("doctor", path).out.join("\n");
+  expect(escaped).not.toContain("\u001b");
+  expect(escaped).toContain("app.libredb\\x1b[31m  0 bytes");
+  expect(escaped).toContain("(\\x1b[31mhost)");
+  const raw = cli("doctor", path, "--raw").out.join("\n");
+  expect(raw).toContain(`app.libredb${red}  0 bytes`);
+  expect(raw).toContain(`(${red}host)`);
+  expect(cli("doctor", `${path}/x`).err.join()).not.toContain("\u001b");
+  expect(cli("doctor", `${path}/x`, "--raw").err.join()).toContain(red);
 });

@@ -7,7 +7,7 @@
  * bin shim (main.ts) is the only place that touches the real process.
  *
  * This is open-edge tooling over the public API, not kernel code: it adds no
- * durability logic. Read commands (inspect/stats/get/scan/export) open through
+ * durability logic. Read commands (inspect/stats/doctor/get/scan/export) open through
  * the read-only filesystem adapter so inspecting a file never mutates it. Write
  * commands (set/delete/import) rely on the kernel's exclusive open lock (a
  * second writer fails loudly; --force clears a lock whose holder is gone), and
@@ -22,6 +22,7 @@ import { LibreDbError, type Database } from "../core.ts";
 import { open } from "../index.ts";
 import { assertWellFormedText, catalog, isReservedKey } from "../lens/catalog.ts";
 import { kv } from "../lens/kv.ts";
+import { diagnose } from "./doctor.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 /** Where the CLI writes its output. One call is one line; the sink adds newlines. */
@@ -65,6 +66,7 @@ const USAGE = [
   "Usage:",
   "  libredb inspect <path>             List each namespace, its kind, and table schemas",
   "  libredb stats <path>               Summarize the file: size and namespace counts",
+  "  libredb doctor <path>              Say what is wrong with a file and its lock, and change neither",
   "  libredb get <path> <key>           Print the value stored at a key",
   "  libredb scan <path> <prefix>       Print key=value for every key under a prefix",
   "  libredb export <path> <file.json>  Dump every key to a JSON object (the shape import reads)",
@@ -137,6 +139,19 @@ function stats({ path, io }: Ctx): number {
     io.out(`  kv: ${counts.kv}  document: ${counts.document}  relational: ${counts.relational}`);
     return 0;
   });
+}
+
+function doctor({ path, io, raw }: Ctx): number {
+  try {
+    const { lines, code } = diagnose(path);
+    for (const line of lines) io.out(sanitize(line, raw));
+    return code;
+  } catch (error) {
+    // Not a diagnosis: the file is not there or cannot be read. 2 and not the 1 of the other commands, which here says
+    // that the file does open.
+    io.err(sanitize(error instanceof Error ? error.message : String(error), raw));
+    return 2;
+  }
 }
 
 function get({ path, args, io, raw }: Ctx): number {
@@ -340,6 +355,7 @@ function importKeys({ path, args, io, force }: Ctx): number {
 const commands = new Map<string, (ctx: Ctx) => number>([
   ["inspect", inspect],
   ["stats", stats],
+  ["doctor", doctor],
   ["get", get],
   ["scan", scan],
   ["export", exportKeys],

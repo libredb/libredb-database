@@ -550,7 +550,7 @@ const RECORD_HEADER = 12;
 const LEGACY_RECORD_HEADER = 8;
 /** The file magic: "LRDB" in ASCII. A file that does not start with it (and
  * does not parse as a headerless v0.1.x log) is refused, untouched. */
-const MAGIC = Uint8Array.of(0x4c, 0x52, 0x44, 0x42);
+export const MAGIC: Uint8Array = Uint8Array.of(0x4c, 0x52, 0x44, 0x42);
 /** The on-disk format version this kernel writes and the newest it reads. */
 const FORMAT_VERSION = 1;
 /** Bytes in the file header: magic, u16 version, u16 reserved. */
