@@ -379,9 +379,8 @@ export function fsyncDirectoryOf(path: string, io: DirSyncIo = { openSync, fsync
  * are. Looped, because a single readSync may legally return fewer bytes than
  * asked. Fewer bytes than the file holds would otherwise read as a torn tail and
  * truncate committed data; the kernel treats that as an IO fault. In steps,
- * because Node refuses to read 2 GiB at once: a database that had grown past that
- * took every commit and never opened again. Exported for the read-only adapter
- * and, like its call, for the tests.
+ * because Node refuses to read 2 GiB at once, and a single record may be longer.
+ * Exported for the read-only adapter and, like its call, for the tests.
  */
 export function readAt(
   fd: number,
