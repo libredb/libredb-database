@@ -194,6 +194,13 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   **Update (2026-12-28, a write after the transaction is over):** `core.ts` is 1,169 physical lines, 553
   of them code. The new ones refuse `set()` and `delete()` on a `tx` that has committed, whose copy is
   the store by then: such a write showed in memory and never reached the log.
+  **Update (2026-12-28, the store in sorted blocks):** `core.ts` is 1,194 physical lines, 569 of them
+  code. The store was one sorted array and is now a list of sorted blocks of at most 128 entries. A key
+  that did not come last moved everything behind it, again in every open: 300,000 records of 100 B with
+  random keys took 52 s to open on Node 24 and take 1.2 now. Every transaction copied the array: one
+  `get` among 1,000,000 records took 3.4 ms and takes under 0.1. The price is an open that takes 10
+  to 17% longer when the keys were written in ascending order, and memory on Bun: 387 MB instead of 273
+  for those 1,000,000.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded

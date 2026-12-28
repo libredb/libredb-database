@@ -1,9 +1,8 @@
 // scripts/node-smoke.mjs — the Node-runtime smoke test behind CI's node-smoke
 // job. The gate runs on Bun; this is the minimum proof that the BUILT package
 // actually works on the Node version package.json declares (engines >= 22):
-// open a file-backed database, write through each lens, hit the exclusive
-// lock, also by a link, reopen, read everything back, and do so again once the file has passed 2 GiB. Then let the
-// stack run out in the middle of a write. Run with
+// let the stack run out in the middle of a write, open a file-backed database, write through each lens, hit the
+// exclusive lock, also by a link, reopen, read everything back, and do so again once the file has passed 2 GiB. Run with
 // `node scripts/node-smoke.mjs` after `bun run build`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -18,6 +17,44 @@ const dir = mkdtempSync(join(tmpdir(), "libredb-node-smoke-"));
 const path = join(dir, "smoke.libredb");
 
 try {
+  // The stack can run out in the middle of a write, and a body may catch that and go on. Memory and file must agree
+  // then. The first few times, Node needs more stack for the entry of the journal than for the change, and Bun does not,
+  // so the gate cannot see which of them comes first. Each try has a kernel of its own and 8 bytes more on the stack.
+  // Of Node 22, 24 and 26 only 24 fails with the wrong order, and no longer once the script has run for a while: so this
+  // part comes first and has so many rows.
+  const bytes = (text) => new TextEncoder().encode(text);
+  const rows = (name, count) => Array.from({ length: count }, (_, i) => bytes(`${name}:${i}`));
+  const names = (store) => store.transact((tx) => [...tx.getRange(bytes(""), bytes("~"))].map((row) => String(row.key)));
+  const filled = join(dir, "filled.libredb");
+  const first = open({ path: filled });
+  first.transact((tx) => rows("old", 3000).forEach((key) => tx.set(key, key)));
+  first.close();
+  const kernels = await Promise.all(Array.from({ length: 32 }, (_, i) => import(`../dist/core.js?${i}`)));
+  for (const [i, kernel] of kernels.entries()) {
+    const options = { path: join(dir, `full-stack-${i}.libredb`), fs: nodeFileSystem() };
+    copyFileSync(filled, options.path);
+    const store = kernel.open(options);
+    const write = i % 2 === 0 ? (tx, key) => tx.set(key, key) : (tx, key) => tx.delete(key);
+    const keys = rows(i % 2 === 0 ? "new" : "old", 32);
+    for (const key of keys.splice(0, 3)) store.transact((tx) => write(tx, key));
+    store.transact((tx) => {
+      const down = () => {
+        try {
+          down();
+        } catch {}
+        try {
+          if (keys.length > 0) write(tx, keys.pop());
+        } catch {}
+      };
+      down(...Array(i).fill(0));
+    });
+    const memory = names(store);
+    store.close();
+    const again = kernel.open(options);
+    assert.deepEqual(names(again), memory, `a write at the end of the stack, try ${i}`);
+    again.close();
+  }
+
   // Open, write through every lens, and exercise the double-open lock.
   const db = open({ path });
   kv(db).set("greeting", "hello from node");
@@ -72,42 +109,6 @@ try {
   const grown = open({ path });
   assert.equal(kv(grown).get("greeting"), "hello from node");
   grown.close();
-
-  // The stack can run out in the middle of a write, and a body may catch that and go on. Memory and file must agree
-  // then. The first few times, Node needs more stack for the entry of the journal than for the change, and Bun does not,
-  // so the gate cannot see which of them comes first. Each try has a kernel of its own and 8 bytes more on the stack.
-  const bytes = (text) => new TextEncoder().encode(text);
-  const rows = (name, count) => Array.from({ length: count }, (_, i) => bytes(`${name}:${i}`));
-  const names = (store) => store.transact((tx) => [...tx.getRange(bytes(""), bytes("~"))].map((row) => String(row.key)));
-  const filled = join(dir, "filled.libredb");
-  const first = open({ path: filled });
-  first.transact((tx) => rows("old", 1000).forEach((key) => tx.set(key, key)));
-  first.close();
-  const kernels = await Promise.all(Array.from({ length: 32 }, (_, i) => import(`../dist/core.js?${i}`)));
-  for (const [i, kernel] of kernels.entries()) {
-    const options = { path: join(dir, `full-stack-${i}.libredb`), fs: nodeFileSystem() };
-    copyFileSync(filled, options.path);
-    const store = kernel.open(options);
-    const write = i % 2 === 0 ? (tx, key) => tx.set(key, key) : (tx, key) => tx.delete(key);
-    const keys = rows(i % 2 === 0 ? "new" : "old", 32);
-    for (const key of keys.splice(0, 3)) store.transact((tx) => write(tx, key));
-    store.transact((tx) => {
-      const down = () => {
-        try {
-          down();
-        } catch {}
-        try {
-          if (keys.length > 0) write(tx, keys.pop());
-        } catch {}
-      };
-      down(...Array(i).fill(0));
-    });
-    const memory = names(store);
-    store.close();
-    const again = kernel.open(options);
-    assert.deepEqual(names(again), memory, `a write at the end of the stack, try ${i}`);
-    again.close();
-  }
 
   console.log(
     "node smoke: ok (open, lenses, lock, reopen, the CLI, a file of 2 GiB, and a stack that runs out in a write " +

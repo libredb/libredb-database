@@ -186,7 +186,7 @@ sequence is: encode the transaction's writes into one record, append it to the l
 swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the log is cut back
 to where it was, the database latches failed and the swap never happens: memory and disk stay on the
 prior state. On reopen the log
-is replayed into an in-memory sorted array; a torn tail record (a crash mid-append) fails its
+is replayed into sorted blocks in memory; a torn tail record (a crash mid-append) fails its
 length/CRC check and is truncated away (and reported via `onRecovery`), leaving exactly the committed
 prefix — while a bad record with intact records after it refuses the open as corruption.
 
