@@ -155,8 +155,8 @@ import-time side effects, so this lets consumer bundlers tree-shake unused expor
 
 The runtime analog of the line-count discipline: a checked-in byte ceiling on the shipped public entry.
 size-limit bundles + treeshakes + minifies + brotli-compresses exactly as a consumer's bundler would and
-exits non-zero on regression. As implemented, the public entry measures **5.75 kB** (min+brotli, all
-deps) against a **6 kB** budget, and the browser entry measures **4.38 kB** against a **5 kB** budget -
+exits non-zero on regression. As implemented, the public entry measures **5.94 kB** (min+brotli, all
+deps) against a **6 kB** budget, and the browser entry measures **5.12 kB** against a **5 kB** budget -
 little headroom on the public entry, so it catches a real regression early (an accidental heavy
 dep or a non-treeshakeable import). Raising the limit must be a conscious edit, the same discipline as
 the core LOC budget.
@@ -433,7 +433,7 @@ Each phase ended green through the gate, committed individually.
 1. **Lint + format (done):** Oxlint + Biome (formatter only), ESLint reduced to type-aware, `@eslint/js` removed.
 2. **Build (done):** `isolatedDeclarations` in `tsconfig.build.json`, `catalog.ts` annotation added.
 3. **Packaging (done):** attw + publint + `prepublishOnly` + `sideEffects: false` (no knip entries needed - scripts suffice).
-4. **Size budget (done):** size-limit, measured budget 6 kB public entry (5.75 kB actual) and 5 kB browser entry (4.38 kB actual), gate reordered (build before size).
+4. **Size budget (done):** size-limit, measured budget 6 kB public entry (5.94 kB actual) and 5 kB browser entry (5.12 kB actual), gate reordered (build before size).
 5. **Environment (done):** `.editorconfig`, `.bun-version`, `bunfig.toml [install] exact`, CI reads `.bun-version` (preinstall guard dropped; `.npmrc` token remediation advised).
 6. **Security + hooks (done):** `bun audit` + secretlint + `.githooks` + `core.hooksPath` (secrets + audit also in CI).
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.
