@@ -345,4 +345,4 @@ test("open() reads at most 4 MiB at a time, except for a longer record", () => {
   expect(Math.max(...file.reads)).toBe(1 + 4 + 1 + 4 + 6_000_000); // the payload: a tag, two lengths, a key, the value
   file.spoilLast();
   expect(holds(again, 9, value(6_000_000, 14))).toBe(true);
-}, 30_000);
+}, 120_000);

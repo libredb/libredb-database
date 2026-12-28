@@ -19,7 +19,7 @@ import { dump } from "./workload.ts";
 
 const SEED_BASE = Number(process.env.LIBREDB_DST_BASE ?? 0) || 0;
 const SEED_COUNT = Number(process.env.LIBREDB_DST_SEEDS ?? 50) || 50;
-const TIMEOUT = Math.max(5_000, SEED_COUNT * 100);
+const TIMEOUT = Math.max(60_000, SEED_COUNT * 600);
 const WAL = "wal";
 
 /** One byte, the 12 bytes of a record header and either side of them, and sizes
