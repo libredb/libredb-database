@@ -23,7 +23,7 @@
  */
 import { result, type Result, type WriteResult } from "./types.ts";
 import { prefixRange } from "../query/range.ts";
-import { assertWellFormedText } from "./catalog.ts";
+import { assertWellFormedText, textFrom } from "./catalog.ts";
 import type { Store } from "../adapter/store.ts";
 
 /** One key/value pair from a range scan, decoded to strings. The kv-lens
@@ -61,8 +61,6 @@ export interface Kv {
 }
 
 const utf8 = new TextEncoder();
-const fromUtf8 = new TextDecoder();
-const decode = (b: Uint8Array): string => fromUtf8.decode(b);
 
 /** Encode a string for storage, refusing one that UTF-8 cannot round-trip
  * (a lone surrogate): distinct malformed strings would otherwise silently
@@ -80,7 +78,7 @@ export function kv(store: Store): Kv {
     get(key) {
       return store.transact((tx) => {
         const value = tx.get(encode(key, "key"));
-        return value === undefined ? undefined : decode(value);
+        return value === undefined ? undefined : textFrom(value);
       });
     },
     set(key, value) {
@@ -127,7 +125,7 @@ function scan(store: Store, start: Uint8Array, end: Uint8Array): Result<KvEntry>
     store.transact((tx) => {
       const rows: KvEntry[] = [];
       for (const entry of tx.getRange(start, end)) {
-        rows.push({ key: decode(entry.key), value: decode(entry.value) });
+        rows.push({ key: textFrom(entry.key), value: textFrom(entry.value) });
       }
       return rows;
     }),

@@ -335,6 +335,25 @@ test("export dumps the kv layer in the shape import consumes, and the round trip
   expect(cli("get", restored, "people:p1").out).toEqual(['{"id":"p1","name":"Ada"}']);
 });
 
+test("a leading U+FEFF is a part of a key and of a value: get, export and import keep it", () => {
+  const source = join(mkdtempSync(join(tmpdir(), "libredb-cli-mark-")), "app.libredb");
+  dirs.push(join(source, ".."));
+  const pairs = { key: "\ufeffvalue", "\ufeffkey": "value" };
+  const db = open({ path: source });
+  for (const [key, value] of Object.entries(pairs)) kv(db).set(key, value);
+  db.close();
+  expect(cli("get", source, "key", "--raw").out).toEqual(["\ufeffvalue"]);
+
+  const dump = `${source}.export.json`;
+  expect(cli("export", source, dump).out).toEqual(["export 2 keys"]);
+  expect(readDump(dump)).toEqual(pairs);
+  const restored = `${source}.restored`;
+  expect(cli("import", restored, dump).code).toBe(0);
+  const back = open({ path: restored });
+  for (const [key, value] of Object.entries(pairs)) expect(kv(back).get(key)).toBe(value);
+  back.close();
+});
+
 test("export leaves the database byte-identical and creates no lock file", () => {
   const path = fixture();
   const before = new Uint8Array(readFileSync(path));

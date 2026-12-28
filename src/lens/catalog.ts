@@ -44,6 +44,12 @@ export const RESERVED_MARKER = "\x00";
  */
 export const CATALOG_PREFIX: string = `${RESERVED_MARKER}libredb:catalog:`;
 
+const exactUtf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** The text that was encoded as `bytes`, all of it: a TextDecoder takes a U+FEFF at
+ * the beginning for a byte order mark and drops it, unless it is told not to. */
+export const textFrom = (bytes: Uint8Array): string => exactUtf8.decode(bytes);
+
 /**
  * Reject a string that is not well-formed UTF-16 (it contains a lone
  * surrogate). Such a string cannot round-trip through the UTF-8 encoding the

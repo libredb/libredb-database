@@ -14,7 +14,7 @@
 import { result, type Result, type WriteResult } from "./types.ts";
 import { matcher, type Predicate } from "../query/match.ts";
 import { prefixRange } from "../query/range.ts";
-import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument } from "./catalog.ts";
+import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument, textFrom } from "./catalog.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
 
@@ -59,6 +59,9 @@ export function encodeDoc(doc: Doc): Uint8Array {
  * bytes produced by it round-trip with full fidelity (numbers stay numbers,
  * nested objects and unicode survive), which the document lens relies on for
  * type-sensitive field matching.
+ *
+ * Unlike a key ({@link textFrom}), a document may begin with a byte order mark, which
+ * is no part of its JSON: the text of a file, written through kv, can have one.
  */
 export function decodeDoc(bytes: Uint8Array): Doc {
   return JSON.parse(fromUtf8.decode(bytes)) as Doc;
@@ -187,7 +190,7 @@ export function collectionHandle(
           const document = decodeDoc(entry.value);
           if (keep(document)) {
             rows.push({
-              id: fromUtf8.decode(entry.key).slice(prefix.length),
+              id: textFrom(entry.key).slice(prefix.length),
               doc: document,
             });
           }

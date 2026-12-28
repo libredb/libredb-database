@@ -7,6 +7,7 @@ import { join } from "node:path";
 // defaults the node:fs adapter); the kernel carries no default filesystem.
 import { LibreDbError, open, type Predicate } from "../index.ts";
 import { doc, encodeDoc, decodeDoc, type Doc, type DocEntry } from "./document.ts";
+import { kv } from "./kv.ts";
 
 describe("document codec", () => {
   test("round-trips a flat object", () => {
@@ -247,6 +248,37 @@ describe("doc collection — all() scan", () => {
     // The same Result, iterated again after a write, re-runs the scan.
     users.put("u2", { name: "Grace" });
     expect(all.toArray()).toHaveLength(2);
+    db.close();
+  });
+});
+
+describe("doc collection: a leading U+FEFF", () => {
+  test("is a part of the collection's name and of an id, and a scan gives the whole id", () => {
+    const db = open();
+    const marked = doc(db, "\ufeffc");
+    marked.put("one", { n: 1 });
+    marked.put("\ufefftwo", { n: 2 });
+    const rows = [
+      { id: "one", doc: { n: 1 } },
+      { id: "\ufefftwo", doc: { n: 2 } },
+    ];
+    expect(marked.all().toArray()).toEqual(rows);
+    expect(marked.find({ n: 1 }).toArray()).toEqual(rows.slice(0, 1));
+    expect(marked.get(rows[1]?.id as string)).toEqual({ n: 2 });
+    // The id alone, in a collection with a plain name.
+    doc(db, "plain").put("\ufeffid", {});
+    expect(doc(db, "plain").all().toArray()).toEqual([{ id: "\ufeffid", doc: {} }]);
+    db.close();
+  });
+
+  test("in front of a document's JSON is no part of it: the text of a file, written through kv, is still read", () => {
+    const db = open();
+    const people = doc(db, "people");
+    people.put("1", { name: "Ada" });
+    kv(db).set("people:2", '\ufeff{"name":"Grace"}');
+    expect(people.get("2")).toEqual({ name: "Grace" });
+    expect(people.find({ name: "Grace" }).toArray()).toEqual([{ id: "2", doc: { name: "Grace" } }]);
+    expect(people.all().toArray()).toHaveLength(2);
     db.close();
   });
 });

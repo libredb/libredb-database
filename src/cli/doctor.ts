@@ -14,7 +14,7 @@ import { statSync } from "node:fs";
 import { type Liveness, type LockState, probeLock, probeRewrite } from "../adapter/node-fs.ts";
 import { type ErrorCode, type FileSystem, LibreDbError, MAGIC } from "../core.ts";
 import { open } from "../index.ts";
-import { isReservedKey } from "../lens/catalog.ts";
+import { isReservedKey, textFrom } from "../lens/catalog.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 /** What there is to say, and the exit code: 0 when nothing is wrong, 1 when the file
@@ -60,9 +60,6 @@ const REFUSALS: Partial<Record<ErrorCode, string>> = {
 /** Above every key but one that begins with 64 KiB of 0xff, which no text does. */
 const LAST_KEY = new Uint8Array(2 ** 16).fill(0xff);
 
-/** The plain one drops a leading U+FEFF, which is a part of a key like any other. */
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
 /** Let the kernel open the file. What compact() would leave of it, the kernel says as
  * well, by writing that into nothing. */
 function examine(path: string, fs: FileSystem): Finding {
@@ -87,7 +84,7 @@ function examine(path: string, fs: FileSystem): Finding {
     const db = open({ path, fs: watched, onRecovery: ({ truncatedBytes }) => (found.torn = truncatedBytes) });
     db.transact((tx) => {
       for (const { key } of tx.getRange(new Uint8Array(), LAST_KEY)) {
-        if (!isReservedKey(decoder.decode(key))) found.keys++;
+        if (!isReservedKey(textFrom(key))) found.keys++;
       }
     });
     db.compact();

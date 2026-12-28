@@ -200,7 +200,7 @@ function scan({ path, args, io, raw }: Ctx): number {
 const EXPORT_START = new Uint8Array();
 const EXPORT_END = new Uint8Array([0xf5]);
 
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
  * Decode one stored byte string for the dump, refusing bytes that are not valid
