@@ -238,6 +238,11 @@ function removeLock(lockPath: string, contents: string): void {
  * or undefined when it already exists; any other failure (missing directory,
  * permissions) propagates. */
 function tryCreateLock(lockPath: string): (() => void) | undefined {
+  // Before the file is there: a process that ends between creating it and writing it
+  // leaves a lock that names nobody.
+  const nonce = randomBytes(8).toString("hex");
+  const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
+  const contents = `${owner.join("\n")}\n`;
   let fd: number;
   try {
     fd = openSync(lockPath, "wx"); // "wx": exclusive create, fails if it exists
@@ -245,9 +250,6 @@ function tryCreateLock(lockPath: string): (() => void) | undefined {
     if ((error as { code?: string }).code === "EEXIST") return undefined;
     throw error;
   }
-  const nonce = randomBytes(8).toString("hex");
-  const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
-  const contents = `${owner.join("\n")}\n`;
   let held = false;
   try {
     try {

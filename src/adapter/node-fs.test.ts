@@ -557,6 +557,31 @@ test("a lock is on the disk with its text, or not at all", () => {
   expect(calls("closeSync")).toBe("writeFileSync, fsync of all, closeSync, EIO, nothing");
 });
 
+test("nothing comes between creating a lock and writing what it says", () => {
+  // An empty lock names nobody and refuses every later open. A process that ends between the two leaves one, so whatever
+  // the text needs (a nonce, the host, what /proc says of this process) is there before the file is.
+  const calls = inChild(
+    `const { mock } = await import("bun:test");
+     const calls = [];
+     for (const name of ["node:fs", "node:os", "node:crypto"]) {
+       const real = { ...await import(name) };
+       const watched = Object.entries(real).map(([call, does]) => {
+         if (typeof does !== "function" || /^[A-Z]/.test(call)) return [call, does];
+         const watch = (...given) => { calls.push(given[1] === "wx" ? "create" : call); return does(...given); };
+         return [call, Object.assign(watch, does)];
+       });
+       mock.module(name, () => ({ ...Object.fromEntries(watched), default: real.default }));
+     }
+     LOAD;
+     adapter.nodeFileSystem().lock(args[0]);
+     console.log(calls.join(" "));`,
+    tempPath("db"),
+  ).split(" ");
+  expect(calls).toContain("randomBytes"); // the other two modules are watched as well
+  expect(calls).toContain("hostname");
+  expect(calls.slice(calls.indexOf("create"))).toEqual(["create", "writeFileSync", "fsyncSync", "closeSync"]);
+});
+
 test("a non-EEXIST failure creating the lock surfaces unchanged (not LOCKED)", () => {
   const bogus = join(tmpdir(), "libredb-no-such-dir-xyz", "db");
   let caught: unknown;
