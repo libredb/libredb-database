@@ -91,7 +91,11 @@ test(
     /** What came of one recovery of the damaged log: the entries or the message, and the file. */
     const outcome = (seed: number, readSize: number): { refused: boolean; result: unknown; left: Uint8Array } => {
       const { fs } = crashedSeed(seed);
-      fs.corrupt(WAL, Math.floor(mulberry32(seed)() * fs.durableBytes(WAL).length));
+      const { length } = fs.durableBytes(WAL);
+      // Anywhere, which is nearly always in front of intact commits. Every second seed takes one of the last bytes
+      // instead, because damage is cut off only at the end; no record's payload is shorter than these seven.
+      const back = Math.floor(mulberry32(seed)() * (seed % 2 === 0 ? length : 7));
+      fs.corrupt(WAL, length - 1 - back);
       try {
         return { refused: false, result: recoverInPieces(fs, readSize), left: fs.durableBytes(WAL) };
       } catch (error) {

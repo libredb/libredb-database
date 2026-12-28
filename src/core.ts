@@ -220,7 +220,8 @@ export interface FileSystem {
  */
 export interface WalFile {
   /** The number of bytes currently in the file. Recovery asks when it begins, and
-   * again before it cuts off a torn tail. A file system that only reads, beside a
+   * again before it cuts off a torn tail. A commit asks before its append, so that
+   * it can be taken back if it fails. A file system that only reads, beside a
    * program that writes, returns what the file held when it was opened. */
   size(): number;
   /** Read `length` bytes starting at `offset`. Recovery calls this once for every

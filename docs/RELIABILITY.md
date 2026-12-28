@@ -140,14 +140,15 @@ The DST suite runs as part of the normal gate:
 bun run test            # runs a bounded 50 seeds (fast, CI-friendly)
 ```
 
-Run a longer soak by raising the seed count (and optionally the base seed):
+Run a longer soak by raising the seed count (and optionally the base seed). `--config=/dev/null` leaves
+out `bunfig.toml`, whose demand for full coverage a single file cannot meet:
 
 ```sh
-LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
-LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
-LIBREDB_DST_SEEDS=5000 bun test src/sim/compact.test.ts   # the same for compaction
-LIBREDB_DST_SEEDS=5000 bun test src/sim/opfs.test.ts      # and for compaction on OPFS
-LIBREDB_DST_SEEDS=5000 bun test src/sim/recovery.test.ts  # the same for recovery in pieces
+LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/dst.test.ts
+LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/dst.test.ts
+LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/compact.test.ts   # the same for compaction
+LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/opfs.test.ts      # and for compaction on OPFS
+LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/recovery.test.ts  # and for recovery in pieces
 ```
 
 ## Replaying a failure
