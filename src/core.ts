@@ -111,7 +111,8 @@ export interface Entry {
  * Buffer ownership: the kernel COPIES every key and value that crosses this
  * boundary, in both directions. A caller may freely reuse a scratch buffer
  * after set()/delete(), and may freely mutate anything get()/getRange()
- * returned — neither can corrupt the committed store.
+ * returned — neither can corrupt the committed store. A Node Buffer may be handed
+ * over like any Uint8Array; what comes back is always a plain Uint8Array.
  *
  * Keys are ordered by unsigned byte-lexicographic comparison. That ordering is
  * the kernel's defining property: it is what makes `getRange` meaningful and
@@ -385,6 +386,14 @@ function isThenable(value: unknown): boolean {
   );
 }
 
+/** A plain copy of what a caller hands over. Not `bytes.slice()`, which on a Buffer
+ * is a view of the same memory, and not `new Uint8Array(bytes)` alone, which takes a
+ * number for so many zeros and undefined for none: those have no subarray(), so they
+ * throw here. */
+function ownCopy(bytes: Uint8Array): Uint8Array {
+  return new Uint8Array(bytes.subarray());
+}
+
 /**
  * A transaction backed by `working`, a mutable snapshot of the committed store.
  * Reads and writes hit the snapshot directly, which is what gives
@@ -394,7 +403,8 @@ function isThenable(value: unknown): boolean {
  *
  * Every buffer is copied at this boundary — caller buffers on the way in,
  * kernel buffers on the way out — so no caller mutation can ever reach the
- * committed store or desynchronize memory from disk.
+ * committed store or desynchronize memory from disk. What is stored is always a
+ * plain Uint8Array, so on the way out slice() is a copy.
  */
 function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
   return {
@@ -405,13 +415,13 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
     set(key, value) {
       // One copy each, shared by the store and the journal: both treat entries
       // as immutable, so sharing the copy is safe and halves the allocations.
-      const ownedKey = key.slice();
-      const ownedValue = value.slice();
+      const ownedKey = ownCopy(key);
+      const ownedValue = ownCopy(value);
       applySet(working, ownedKey, ownedValue);
       journal.push({ kind: "set", key: ownedKey, value: ownedValue });
     },
     delete(key) {
-      const ownedKey = key.slice();
+      const ownedKey = ownCopy(key);
       applyDelete(working, ownedKey);
       journal.push({ kind: "delete", key: ownedKey });
     },
