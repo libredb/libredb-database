@@ -15,8 +15,10 @@ import { expect, test } from "bun:test";
 
 import { LibreDbError, open, recover, type ErrorCode, type FileSystem, type WalFile } from "./core.ts";
 
-/** A file in memory that hands out one good array at a time. The two hooks are for
- * what another program, or the disk, does to it in the meantime. */
+/** A file in memory that hands out one good array at a time. The hooks are for what
+ * another program, or the disk, does to it in the meantime. What it hands out is a
+ * Buffer, as a file system written for Node may: its slice() does not copy, and it
+ * can start anywhere in the memory behind it, as those from Node's pool do. */
 class PiecesFile implements WalFile {
   data: Uint8Array;
   /** The lengths asked for, one per read. */
@@ -26,9 +28,9 @@ class PiecesFile implements WalFile {
   beforeRead: (read: number) => void = () => {};
   /** Called in front of the size() with this number, counted from 0. */
   beforeSize: (call: number) => void = () => {};
-  /** The read that returns a byte less than the file holds. */
-  shortRead = -1;
-  private last = new Uint8Array();
+  /** The read with this number returns `by` bytes more than it was asked for. */
+  wrongRead = { read: -1, by: 0 };
+  private last = Buffer.alloc(0);
 
   constructor(data: Iterable<number> = []) {
     this.data = Uint8Array.from(data);
@@ -44,7 +46,9 @@ class PiecesFile implements WalFile {
     this.beforeRead(read);
     this.reads.push(length);
     this.spoilLast();
-    this.last = this.data.slice(offset, offset + length - (read === this.shortRead ? 1 : 0));
+    const wrongBy = read === this.wrongRead.read ? this.wrongRead.by : 0;
+    const held = this.data.subarray(offset, offset + length + Math.min(wrongBy, 0));
+    this.last = Buffer.concat([new Uint8Array(3), held, new Uint8Array(Math.max(wrongBy, 0))]).subarray(3);
     return this.last;
   }
 
@@ -234,20 +238,25 @@ function forEachRead(check: (readSize: number, read: number, at: string) => void
   }
 }
 
-test("a read that comes back short, whichever it is, is an IO fault and cuts nothing", () => {
-  let tried = 0;
-  forEachRead((readSize, read, at) => {
-    const file = new PiecesFile(TORN_LOG);
-    file.shortRead = read;
-    expect(
-      codeFrom(() => recover(file, readSize)),
-      at,
-    ).toBe("INCOMPLETE_READ");
-    expect([...file.data], at).toEqual(TORN_LOG);
-    tried++;
+for (const [what, by] of [
+  ["short", -1],
+  ["a byte too long", 1],
+] as const) {
+  test(`a read that comes back ${what}, whichever it is, is an IO fault and cuts nothing`, () => {
+    let tried = 0;
+    forEachRead((readSize, read, at) => {
+      const file = new PiecesFile(TORN_LOG);
+      file.wrongRead = { read, by };
+      expect(
+        codeFrom(() => recover(file, readSize)),
+        at,
+      ).toBe("INCOMPLETE_READ");
+      expect([...file.data], at).toEqual(TORN_LOG);
+      tried++;
+    });
+    expect(tried).toBeGreaterThan(TORN_LOG.length + 1); // more than the one read of a recovery in one piece
   });
-  expect(tried).toBeGreaterThan(TORN_LOG.length + 1); // more than the one read of a recovery in one piece
-});
+}
 
 test("a file that another program grows or cuts while it is read is not cut", () => {
   const grown = [...LOG, ...TORN];

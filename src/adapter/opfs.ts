@@ -76,8 +76,8 @@ const REACH = 2 ** 32;
 /** How much is written or copied at once. A call can cost a browser more than the
  * writing itself, so a compaction does not make one for every key. */
 const PIECE = 1 << 16;
-/** The most that one call is asked to read or write. Browsers refuse 2 GiB, so a
- * database that had grown past that took every commit and never opened again. */
+/** The most that one call is asked to read or write, because browsers refuse 2 GiB
+ * at once, and a single record may be longer. */
 const MOST = 2 ** 30;
 
 /** Is this the header of a log, with exactly this `mark`? */

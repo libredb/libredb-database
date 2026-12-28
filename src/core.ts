@@ -37,7 +37,7 @@ export const version = "0.3.1";
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
- *   - INCOMPLETE_READ      a read came back short, or the file's length changed while it was read
+ *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
  *   - LOCKED               another writer holds the database open
  *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
  */
@@ -218,11 +218,15 @@ export interface FileSystem {
  * truncate a torn tail.
  */
 export interface WalFile {
-  /** The number of bytes currently in the file. */
+  /** The number of bytes currently in the file. Recovery asks when it begins, and
+   * again before it cuts off a torn tail. A file system that only reads, beside a
+   * program that writes, returns what the file held when it was opened. */
   size(): number;
-  /** Read `length` bytes starting at `offset`. May return fewer only when the
-   * file itself ends early; the kernel treats a short read of bytes the file
-   * claims to hold as an IO fault, never as missing data. */
+  /** Read `length` bytes starting at `offset`. Recovery calls this once for every
+   * piece of the log. May return fewer only when the file itself ends early, and
+   * never more; the kernel treats anything else as an IO fault, never as missing
+   * data. The array may be used again for the next call: the kernel has copied
+   * what it keeps by then. */
   read(offset: number, length: number): Uint8Array;
   /** Append `bytes` to the end of the file. */
   append(bytes: Uint8Array): void;
@@ -623,7 +627,7 @@ function replayPayload(entries: StoredEntry[], payload: Uint8Array): void {
   }
 }
 
-/** The log as recovery reads it, which is never the whole of it at once. */
+/** The log as recovery reads it, a piece at a time. */
 interface LogReader {
   /** The bytes the file held when recovery began. */
   readonly size: number;
@@ -643,12 +647,16 @@ function readLog(file: WalFile, readSize: number): LogReader {
   const bytes = (offset: number, length: number): Uint8Array => {
     if (offset < start || offset + length > start + window.length) {
       const wanted = Math.min(Math.max(length, readSize), size - offset);
-      window = file.read(offset, wanted);
+      // A plain view of what came back, because a replay keeps what it slices out of
+      // it: a Buffer's slice() shares the memory where a Uint8Array's copies it.
+      const read = file.read(offset, wanted);
+      window = new Uint8Array(read.buffer, read.byteOffset, read.length);
       start = offset;
-      if (window.length < wanted) {
+      if (window.length !== wanted) {
         // The file held these bytes a moment ago. Treating the cut as a torn tail
         // would truncate committed data over a transient IO fault, so it is an
-        // error, never a recovery.
+        // error, never a recovery. So is a read of too many, which would pass for
+        // the log that follows.
         throw new LibreDbError(
           "INCOMPLETE_READ",
           `WAL read returned ${window.length} of ${wanted} bytes at offset ${offset}`,
