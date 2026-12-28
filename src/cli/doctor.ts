@@ -4,9 +4,10 @@
  *
  * Nothing here knows the format of a record or the rules of recovery. The kernel
  * opens the file through the read-only filesystem and says what it makes of it, the
- * adapter says what it makes of the lock, and this file puts the two together. It
- * takes both to tell a commit that a crash cut short from one that is being written
- * right now.
+ * adapter says what it makes of the lock, and this file puts the two together.
+ *
+ * It may run beside a writer at work, whose half written commit looks like damage. So
+ * what looks wrong counts only when a second look, a pause later, finds the same.
  */
 import { statSync } from "node:fs";
 
@@ -37,9 +38,8 @@ interface Finding {
   readonly compacted: number;
 }
 
-/** What lies beside the file, and what a writer cannot help changing about it. */
+/** What lies beside the file. */
 interface Surroundings {
-  readonly stamp: string;
   readonly lock: LockState;
   readonly rewrite: { readonly path: string; readonly size: number } | undefined;
 }
@@ -47,8 +47,8 @@ interface Surroundings {
 /** What a refusal means to whoever has the file. The kernel's own words come behind
  * it, because they say where. */
 const REFUSALS: Partial<Record<ErrorCode, string>> = {
-  NOT_A_DATABASE: "not a libredb database; every open leaves it as it is",
-  UNSUPPORTED_VERSION: "in a format that this libredb does not read; the one that wrote it opens it",
+  NOT_A_DATABASE: "not a libredb database, or one whose beginning is damaged; every open leaves it as it is",
+  UNSUPPORTED_VERSION: "written by a newer libredb, or damaged at its beginning; this version does not open it",
   CORRUPT_WAL: "damaged; every open refuses it and leaves it as it is, so restore a backup or work on a copy",
   INCOMPLETE_READ: "could not be read to its end, which says nothing about the data; look at the disk and try again",
 };
@@ -95,14 +95,62 @@ function examine(path: string, fs: FileSystem): Finding {
   }
 }
 
-function surroundingsOf(path: string): Surroundings {
-  const file = statSync(path, { bigint: true });
-  if (!file.isFile()) throw new Error(`libredb: ${path} is not a file`);
-  return {
-    stamp: [file.dev, file.ino, file.size, file.mtimeNs].join(" "),
-    lock: probeLock(path),
-    rewrite: probeRewrite(path),
-  };
+/** How often something in doubt is looked at before that is the verdict. */
+const LOOKS = 5;
+
+/** Half a second. Linux makes a writer wait for up to 200 ms at a time when the disk
+ * cannot keep up, and a commit that stands still for so long is still being written. */
+function halfASecond(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+}
+
+/** What was seen in the end, and whether it is settled: nothing about it was in doubt,
+ * or the same doubt was there twice in a row. */
+interface Settled<Seen> {
+  readonly seen: Seen;
+  readonly settled: boolean;
+}
+
+/**
+ * Look until nothing is in doubt, or until two looks in a row, a pause apart, find the
+ * same: a writer at work would have changed it. An error is a doubt like any other,
+ * because a file that is replaced meanwhile can cause one (on Bun, realpath fails now
+ * and then).
+ */
+function settle<Seen>(look: () => Seen, doubtOf: (seen: Seen) => string | undefined, pause: () => void): Settled<Seen> {
+  let before: string | undefined;
+  for (let looks = 1; ; looks++) {
+    let doubt: string | undefined;
+    let result: () => Seen;
+    try {
+      const seen = look();
+      doubt = doubtOf(seen);
+      result = () => seen;
+    } catch (error) {
+      doubt = String(error);
+      result = () => {
+        throw error;
+      };
+    }
+    const settled = doubt === undefined || doubt === before;
+    if (settled || looks === LOOKS) return { seen: result(), settled };
+    before = doubt;
+    pause();
+  }
+}
+
+/** What about the file itself a writer at work may be the cause of. */
+function doubtOfFile({ refusal, size, torn }: Finding): string | undefined {
+  if (refusal !== undefined) return refusal.message;
+  if (size === 0) return "empty";
+  return torn > 0 ? `${torn} bytes from byte ${size - torn} on` : undefined;
+}
+
+/** The same of what lies beside it. */
+function doubtOfSurroundings({ lock, rewrite }: Surroundings): string | undefined {
+  const left = mayBeInUse(lock) ? undefined : rewrite;
+  if (!isInTheWay(lock) && left === undefined) return undefined;
+  return JSON.stringify([lock, left]);
 }
 
 /** How the holder of a stale lock ended. */
@@ -115,6 +163,11 @@ const ENDED: Partial<Record<Liveness, string>> = {
 /** Whether somebody may have the database open for writing. */
 function mayBeInUse({ state }: LockState): boolean {
   return state === "held" || state === "unverifiable" || state === "anonymous";
+}
+
+/** Whether the lock is something to look at: neither free nor held by a living process. */
+function isInTheWay({ state }: LockState): boolean {
+  return state !== "free" && state !== "held";
 }
 
 function describeLock(lock: LockState): string {
@@ -137,93 +190,85 @@ function describeLock(lock: LockState): string {
   }
 }
 
-function describeTail(torn: number, end: number, lock: LockState): string {
+function describeTail({ seen: { torn, size }, settled }: Settled<Finding>): string {
   if (torn === 0) return "none";
-  const where = `${torn} bytes from byte ${end} on, `;
-  if (lock.state === "held") return `${where}the commit that pid ${lock.pid} is writing`;
-  if (mayBeInUse(lock)) return `${where}a commit that is being written, or that a crash cut short`;
-  return (
-    `${where}a commit that a crash cut short; the next writable open cuts them off, ` +
-    `so copy the file first if that is more than one commit can be`
-  );
+  const where = `${torn} bytes from byte ${size - torn} on, `;
+  if (!settled) return `${where}a commit that is being written`;
+  return `${where}the last commit, cut short or damaged; the next writable open cuts them off, so copy the file first`;
 }
 
-function describe(path: string, found: Finding, { lock, rewrite }: Surroundings): string[] {
-  const end = found.size - found.torn;
-  const dead = end - found.compacted;
+/** What to do with the file of a compaction. The only whole copy may be the one that
+ * looks like rubbish. */
+function describeLeftover(wrong: boolean, lock: LockState): string {
+  if (wrong) return "of a compaction; it may hold what the database has lost, so keep it and run doctor on it";
+  if (mayBeInUse(lock)) {
+    return "of a compaction that is under way, or that a crash cut short; leave it while the lock is held";
+  }
+  return "of a compaction that a crash cut short; you can delete it";
+}
+
+function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, rewrite }: Surroundings): string[] {
+  const { size, refusal, headed, torn, keys, compacted } = file.seen;
+  const dead = size - torn - compacted;
   const line = (what: string, text: string): string => `  ${`${what}:`.padEnd(11)} ${text}`;
   const lines: string[] = [];
-  if (found.refusal !== undefined) {
-    const { code, message } = found.refusal;
+  if (refusal !== undefined) {
+    const { code, message } = refusal;
     lines.push(
-      `${path}  ${found.size} bytes`,
+      `${path}  ${size} bytes`,
       line("integrity", `${REFUSALS[code]} (${code}: ${message.replace(/^libredb: /, "")})`),
     );
-  } else if (found.size === 0) {
-    lines.push(`${path}  0 bytes`, line("integrity", "empty, which every open takes for a new database"));
+  } else if (size === 0) {
+    lines.push(
+      `${path}  0 bytes`,
+      line("integrity", "empty; every open takes it for a new database, so if it held data, restore a backup"),
+    );
   } else {
     lines.push(
-      `${path}  ${found.size} bytes  format ${found.headed ? "v1" : "v0.1.x, which db.compact() turns into v1"}`,
-      line("integrity", `ok, ${found.keys} keys`),
-      line("torn tail", describeTail(found.torn, end, lock)),
+      `${path}  ${size} bytes  format ${headed ? "v1" : "v0.1.x, which db.compact() turns into v1"}`,
+      line("integrity", `ok, ${keys} keys`),
+      line("torn tail", describeTail(file)),
       line("dead bytes", dead > 0 ? `${dead}, which db.compact() frees` : "none that db.compact() could free"),
     );
   }
   lines.push(line("lock", describeLock(lock)));
   if (rewrite !== undefined) {
-    const from = mayBeInUse(lock)
-      ? "of a compaction that is under way, or that a crash cut short; leave it while the lock is held"
-      : "of a compaction that a crash cut short; you can delete it";
-    lines.push(line("leftover", `${rewrite.path}, ${rewrite.size} bytes, ${from}`));
+    lines.push(line("leftover", `${rewrite.path}, ${rewrite.size} bytes, ${describeLeftover(wrong, lock)}`));
   }
   return lines;
-}
-
-function codeOf(found: Finding, { lock, rewrite }: Surroundings): 0 | 1 | 2 {
-  if (found.refusal !== undefined) return 2;
-  const inTheWay = lock.state !== "free" && lock.state !== "held";
-  const leftBehind = !mayBeInUse(lock) && (found.torn > 0 || rewrite !== undefined);
-  return inTheWay || leftBehind ? 1 : 0;
-}
-
-/** One reading of the file and of what lies beside it. */
-interface Look {
-  readonly diagnosis: Diagnosis;
-  /** Whether anything about them changed meanwhile. */
-  readonly moved: boolean;
-  /** What is wrong with the file itself, if anything is: the part that a writer at
-   * work can make look so. */
-  readonly complaint: string | undefined;
-}
-
-function look(path: string, fs: FileSystem): Look {
-  const before = surroundingsOf(path);
-  const found = examine(path, fs);
-  const after = surroundingsOf(path);
-  const torn = found.torn > 0 && !mayBeInUse(after.lock) ? `torn from ${found.size - found.torn} on` : undefined;
-  return {
-    diagnosis: { lines: describe(path, found, after), code: codeOf(found, after) },
-    moved: JSON.stringify(before) !== JSON.stringify(after),
-    complaint: found.refusal?.message ?? torn,
-  };
 }
 
 /**
  * Diagnose the database at `path`.
  *
- * A live writer may append, cut a failed commit off again, or put a compacted file
- * in place while this reads, and a healthy database read in the middle of that can
- * look like anything. So whatever is wrong with a file that did not hold still is
- * looked at once more, and it counts when the file held still then, or when it is
- * the same again: no writer changes what is behind it.
+ * The file and what lies beside it are settled one after the other, so that a large
+ * file is read a second time only when it looks wrong itself, and a healthy database is
+ * read once and without a pause. The filesystem and the pause are parameters for the
+ * tests.
  */
-export function diagnose(path: string, fs: FileSystem = readonlyFileSystem()): Diagnosis {
-  const first = look(path, fs);
-  if (first.diagnosis.code === 0 || !first.moved) return first.diagnosis;
-  const second = look(path, fs);
-  if (!second.moved || second.complaint === undefined || second.complaint === first.complaint) return second.diagnosis;
+export function diagnose(
+  path: string,
+  fs: FileSystem = readonlyFileSystem(),
+  pause: () => void = halfASecond,
+): Diagnosis {
+  // Once and before all else: nothing that a writer does makes a mistyped path right.
+  if (!statSync(path).isFile()) throw new Error(`libredb: ${path} is not a file`);
+  const file = settle(() => examine(path, fs), doubtOfFile, pause);
+  const { seen: beside } = settle(
+    () => ({ lock: probeLock(path), rewrite: probeRewrite(path) }),
+    doubtOfSurroundings,
+    pause,
+  );
+  const isBeingWritten = !file.settled && file.seen.torn > 0 && mayBeInUse(beside.lock);
+  if (!file.settled && !isBeingWritten) {
+    return {
+      lines: [`${path}  was written to all the while it was read, so there is nothing to say; ask again`],
+      code: 2,
+    };
+  }
+  const wrong = !isBeingWritten && doubtOfFile(file.seen) !== undefined;
   return {
-    lines: [`${path}  was written to all the while it was read, so there is nothing to say; ask again`],
-    code: 2,
+    lines: describe(path, file, wrong, beside),
+    code: file.seen.refusal !== undefined ? 2 : wrong || doubtOfSurroundings(beside) !== undefined ? 1 : 0,
   };
 }

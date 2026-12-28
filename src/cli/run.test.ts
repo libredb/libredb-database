@@ -518,7 +518,10 @@ test("doctor prints its diagnosis to stdout and returns its code", () => {
   appendFileSync(path, "torn");
   says(1, /^ {2}torn tail: {2}4 bytes /m);
   writeFileSync(path, "a letter to a friend");
+  // Long enough for a writer that the disk holds up: Linux lets one wait for 200 ms.
+  const start = performance.now();
   says(2, /NOT_A_DATABASE/);
+  expect(performance.now() - start).toBeGreaterThan(400);
 });
 
 test("doctor on a path without a file, or with something else there, has no diagnosis (exit 2)", () => {
@@ -534,14 +537,16 @@ test("doctor on a path without a file, or with something else there, has no diag
 test.skipIf(process.platform === "win32")("doctor escapes a path and a lock's host name, and --raw does not", () => {
   const red = "\u001b[31m";
   const path = `${fixture()}${red}`;
-  open({ path }).close();
+  const db = open({ path });
+  kv(db).set("k", "v");
+  db.close();
   writeFileSync(`${path}.lock`, `${LOCK_SENTINEL}\n99999\n${red}host\nnonce\n`);
   const escaped = cli("doctor", path).out.join("\n");
   expect(escaped).not.toContain("\u001b");
-  expect(escaped).toContain("app.libredb\\x1b[31m  0 bytes");
+  expect(escaped).toContain("app.libredb\\x1b[31m  31 bytes");
   expect(escaped).toContain("(\\x1b[31mhost)");
   const raw = cli("doctor", path, "--raw").out.join("\n");
-  expect(raw).toContain(`app.libredb${red}  0 bytes`);
+  expect(raw).toContain(`app.libredb${red}  31 bytes`);
   expect(raw).toContain(`(${red}host)`);
   expect(cli("doctor", `${path}/x`).err.join()).not.toContain("\u001b");
   expect(cli("doctor", `${path}/x`, "--raw").err.join()).toContain(red);
