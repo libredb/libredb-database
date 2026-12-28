@@ -37,9 +37,12 @@ function recoverInPieces(fs: SimFS, readSize: number): Map<string, string> {
 test(
   `a crashed log read in pieces of any size recovers the committed state (${SEED_COUNT} seeds)`,
   () => {
+    let cut = 0;
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) {
       const whole = crashedSeed(seed).fs;
+      const crashed = whole.durableBytes(WAL).length;
       open({ path: WAL, fs: whole });
+      if (whole.durableBytes(WAL).length < crashed) cut++;
       for (const readSize of READ_SIZES) {
         const { fs, expected } = crashedSeed(seed);
         const at = `crashedSeed(${seed}), read size ${readSize}`;
@@ -47,33 +50,40 @@ test(
         expect(fs.durableBytes(WAL), at).toEqual(whole.durableBytes(WAL));
       }
     }
+    // The runs are only worth something if some crashes left a tail to cut.
+    expect(cut).toBeGreaterThan(0);
   },
   TIMEOUT,
 );
 
-test("whichever read of a recovery comes back short, nothing is cut and the next open has everything", () => {
-  let tried = 0;
-  for (let seed = SEED_BASE; seed < SEED_BASE + 5; seed++) {
-    for (let reads = 0; ; reads++) {
-      const { fs, expected } = crashedSeed(seed, { steps: 20 });
-      const before = fs.durableBytes(WAL);
-      fs.armShortRead(reads);
-      const at = `crashedSeed(${seed}, { steps: 20 }), read ${reads}`;
-      let code: string | undefined;
-      try {
-        recoverInPieces(fs, 31);
-      } catch (error) {
-        code = (error as LibreDbError).code;
+test(
+  `whichever read of a recovery comes back short, nothing is cut and the next open has everything (${SEED_COUNT} seeds)`,
+  () => {
+    let tried = 0;
+    for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) {
+      for (let reads = 0; ; reads++) {
+        const { fs, expected } = crashedSeed(seed, { steps: 20 });
+        const before = fs.durableBytes(WAL);
+        fs.armShortRead(reads);
+        const at = `crashedSeed(${seed}, { steps: 20 }), read ${reads}`;
+        expect(reads, at).toBeLessThan(before.length); // no recovery needs more reads than the log has bytes
+        let code: string | undefined;
+        try {
+          recoverInPieces(fs, 31);
+        } catch (error) {
+          code = (error as LibreDbError).code;
+        }
+        if (code === undefined) break; // the recovery was over before that read
+        expect(code, at).toBe("INCOMPLETE_READ");
+        expect(fs.durableBytes(WAL), at).toEqual(before);
+        expect(mapEqual(dump(open({ path: WAL, fs })), expected), at).toBe(true);
+        tried++;
       }
-      if (code === undefined) break; // the recovery was over before that read
-      expect(code, at).toBe("INCOMPLETE_READ");
-      expect(fs.durableBytes(WAL), at).toEqual(before);
-      expect(mapEqual(dump(open({ path: WAL, fs })), expected), at).toBe(true);
-      tried++;
     }
-  }
-  expect(tried).toBeGreaterThan(50);
-});
+    expect(tried).toBeGreaterThan(10 * SEED_COUNT);
+  },
+  TIMEOUT,
+);
 
 test(
   `damage anywhere is judged the same in pieces as at once (${SEED_COUNT} seeds)`,

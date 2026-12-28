@@ -30,6 +30,8 @@ class PiecesFile implements WalFile {
   beforeSize: (call: number) => void = () => {};
   /** The read with this number returns `by` bytes more than it was asked for. */
   wrongRead = { read: -1, by: 0 };
+  /** What the file held at the last fsync(). */
+  synced: number[] | undefined;
   private last = Buffer.alloc(0);
 
   constructor(data: Iterable<number> = []) {
@@ -71,7 +73,10 @@ class PiecesFile implements WalFile {
     this.data = cut;
   }
 
-  fsync(): void {}
+  fsync(): void {
+    this.synced = [...this.data];
+  }
+
   close(): void {}
 }
 
@@ -165,6 +170,7 @@ const ROWS: Row[] = [
     file: damaged(LOG, AT_SECOND + byte),
     want: "CORRUPT_WAL",
   })),
+  { name: "a header of zeros and then one byte", file: [...LOG, ...zeros(12), 1], want: "CORRUPT_WAL" },
   { name: "100 zeros and then one byte", file: [...LOG, ...zeros(100), 1], want: "CORRUPT_WAL" },
   {
     name: "a malformed payload in the middle",
@@ -219,7 +225,9 @@ for (const { name, file: contents, want } of ROWS) {
       expect({ entries: entries.map(({ key, value }) => [[...key], [...value]]), truncatedBytes, legacy }, at).toEqual(
         want,
       );
-      expect([...file.data], at).toEqual(contents.slice(0, contents.length - want.truncatedBytes));
+      const left = contents.slice(0, contents.length - want.truncatedBytes);
+      expect([...file.data], at).toEqual(left);
+      if (want.truncatedBytes > 0) expect(file.synced, at).toEqual(left); // the cut itself survives a crash
     }
   });
 }
@@ -229,10 +237,10 @@ for (const { name, file: contents, want } of ROWS) {
 const TORN_LOG = [...LOG, ...TORN.slice(0, 20)];
 
 /** Run `check` for every read size and, for each, every read that a recovery of
- * {@link TORN_LOG} makes with it. */
-function forEachRead(check: (readSize: number, read: number, at: string) => void): void {
-  for (let readSize = 1; readSize <= TORN_LOG.length + 1; readSize++) {
-    const undisturbed = new PiecesFile(TORN_LOG);
+ * `log` makes with it. */
+function forEachRead(log: number[], check: (readSize: number, read: number, at: string) => void): void {
+  for (let readSize = 1; readSize <= log.length + 1; readSize++) {
+    const undisturbed = new PiecesFile(log);
     recover(undisturbed, readSize);
     for (let read = 0; read < undisturbed.reads.length; read++) check(readSize, read, `size ${readSize}, read ${read}`);
   }
@@ -244,7 +252,7 @@ for (const [what, by] of [
 ] as const) {
   test(`a read that comes back ${what}, whichever it is, is an IO fault and cuts nothing`, () => {
     let tried = 0;
-    forEachRead((readSize, read, at) => {
+    forEachRead(TORN_LOG, (readSize, read, at) => {
       const file = new PiecesFile(TORN_LOG);
       file.wrongRead = { read, by };
       expect(
@@ -262,7 +270,7 @@ test("a file that another program grows or cuts while it is read is not cut", ()
   const grown = [...LOG, ...TORN];
   const shrunk = TORN_LOG.slice(0, 60);
   for (const left of [grown, shrunk]) {
-    forEachRead((readSize, read, at) => {
+    forEachRead(TORN_LOG, (readSize, read, at) => {
       const file = new PiecesFile(TORN_LOG);
       file.beforeRead = (now) => {
         if (now === read) file.data = Uint8Array.from(left);
@@ -282,6 +290,24 @@ test("a file that another program grows or cuts while it is read is not cut", ()
     expect(codeFrom(() => recover(file))).toBe("INCOMPLETE_READ");
     expect([...file.data]).toEqual(left);
   }
+});
+
+test("a file without a torn tail opens with what it held at first, whatever another program appends", () => {
+  const grown = [...LOG, ...TORN.slice(0, 20)];
+  forEachRead(LOG, (readSize, read, at) => {
+    const file = new PiecesFile(LOG);
+    file.beforeRead = (now) => {
+      if (now === read) file.data = Uint8Array.from(grown);
+    };
+    const { entries, truncatedBytes } = recover(file, readSize);
+    file.spoilLast();
+    expect(
+      entries.map(({ key, value }) => [[...key], [...value]]),
+      at,
+    ).toEqual(STATE);
+    expect(truncatedBytes, at).toBe(0);
+    expect([...file.data], at).toEqual(grown);
+  });
 });
 
 // --- the read size of open() ---
