@@ -24,7 +24,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/lens/document.ts` | Document lens | 314 | 137 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 566 | 318 |
 | `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
-| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 302 | 221 |
+| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 325 | 240 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
@@ -34,7 +34,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4397** | **2259** |
+| **Subtotal** | | **4420** | **2278** |
 
 ## Simulation / test-running harness (DST)
 
@@ -54,9 +54,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4397 | 2259 |
+| Shipped engine | 4420 | 2278 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5356** | **2794** |
+| **All production source** | **5379** | **2813** |
 
 ## Shipped size
 
@@ -67,7 +67,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 |---|---:|---|
 | Public entry, bundled | **6.201 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~73 kB | The download (`bun pm pack`): 35 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~228 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Unpacked `dist/` | ~229 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6.5 kB** budget (and the browser entry under **5.5 kB**) as part of

@@ -102,12 +102,14 @@ app.libredb  175 bytes  format v1
 - **dead bytes**: overwritten values and deleted keys. They cost time at every
   open, and `db.compact()` removes them.
 - **lock**: who has the database open for writing, or why the lock can go. An
-  application that runs has everything in memory, so when something is wrong with the
-  file, `db.compact()` in it writes a whole one, and a restart does not. It refuses
-  with `FAILED` after a commit that failed on the disk: reopen then, which loses
-  nothing acknowledged unless the file is damaged as well. It also refuses when
-  another file has taken the place of the one it has open: the running application
-  then holds the only copy, so read it out there before it ends.
+  application that had the file open before something went wrong with it still has
+  the data in memory, and a restart loses that. So do not stop it. Copy the file
+  elsewhere, and a leftover with it, because `db.compact()` deletes that one. Then let
+  the application call `db.compact()`, which writes a whole file. It refuses with
+  `FAILED` after a commit that failed on the disk: reopen then, which loses nothing
+  acknowledged unless the file is damaged as well. It also refuses when another file
+  has taken the place of the one it has open: the running application then holds the
+  only copy, so read it out there before it ends.
 - **leftover**: only there when a compaction was cut short, or is running. Its file
   may be the last whole copy when something is wrong with the database.
 
@@ -126,8 +128,8 @@ and returns `1`.
 
 It can take several times as long as an open, and up to two and a half times the
 memory. What looks wrong is read again, as a rule once and at most four times, and
-each time takes as long as the first. On Bun that takes up to 3.2 times the memory of
-an open.
+each time takes as long as the first. On Bun two looks take up to 3.2 times the
+memory of an open, and five up to 4.2 times.
 
 #### `get <path> <key>` — print one value
 
