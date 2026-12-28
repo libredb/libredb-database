@@ -120,8 +120,9 @@ You can run it beside a live application. What looks wrong counts only when a se
 look, half a second later, finds the same, so a commit that is being written is not
 taken for damage. A tail that changes but begins at the same byte at every look is
 reported with `1`: it can be a commit that is very large or fails again and again,
-or damage behind which the application goes on. Run it where the application runs: from another host or
-container it cannot tell whether the holder of a lock is alive, and returns `1`.
+or damage behind which the application goes on. Run it where the application runs:
+from another host or container it cannot tell whether the holder of a lock is alive,
+and returns `1`.
 
 It can take several times as long as an open, and up to two and a half times the
 memory. What looks wrong is read again, as a rule once and at most four times, and
