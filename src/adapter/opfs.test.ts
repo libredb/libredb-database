@@ -10,7 +10,7 @@
  */
 import { expect, test } from "bun:test";
 
-import { type Database, open, type RewriteFile } from "../core.ts";
+import { type Database, LibreDbError, open, type RewriteFile } from "../core.ts";
 import { opfsFileSystem, type SyncAccessHandle } from "./opfs.ts";
 
 /** Backing bytes shared across handles opened on the "same file", so a reopen
@@ -100,6 +100,57 @@ test("append loops until every byte is written, even on a short write", () => {
   const reopened = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
   expect(reopened.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
   reopened.close();
+});
+
+/** A handle on a file that cannot get longer than `backing.room`. Like Firefox's it throws nothing then: write() takes
+ * what fits, and says how much that was. A caller that goes on asking is stopped, so that its test fails and ends. */
+const crampedHandle = (backing: { bytes: Uint8Array; room: number }): SyncAccessHandle => {
+  const real = fakeHandle(backing);
+  let refused = 0;
+  return {
+    ...real,
+    write(buffer, options) {
+      const fits = Math.max(0, Math.min(buffer.length, backing.room - (options?.at ?? 0)));
+      if (fits === 0 && ++refused === 10) throw new Error("still asked for more");
+      return fits === 0 ? 0 : real.write(buffer.subarray(0, fits), options);
+    },
+  };
+};
+
+test("a commit that finds no room fails, though the browser throws nothing", () => {
+  for (const left of [5, 0]) {
+    const backing = { ...makeBacking(), room: Infinity };
+    const db = open({ path: "db", fs: opfsFileSystem(crampedHandle(backing)) });
+    db.transact((tx) => tx.set(bytes(1), bytes(10)));
+    const before = backing.bytes.slice();
+    const record = before.length - 8; // all but the file's header, and the next one is as long
+    backing.room = before.length + left;
+
+    let failure: unknown;
+    try {
+      db.transact((tx) => tx.set(bytes(2), bytes(20)));
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(LibreDbError);
+    const { code, cause } = failure as LibreDbError;
+    expect(code).toBe("FAILED");
+    expect(cause).toBeInstanceOf(LibreDbError);
+    expect(cause).toMatchObject({
+      code: "INCOMPLETE_WRITE",
+      message: `libredb: OPFS write took ${left} of ${record} bytes`,
+    });
+    expect(() => db.transact((tx) => tx.get(bytes(1)))).toThrow(expect.objectContaining({ code: "FAILED" }));
+    expect(backing.bytes).toEqual(before);
+    db.close();
+
+    let recovered = 0;
+    const fs = opfsFileSystem(crampedHandle(backing));
+    const reopened = open({ path: "db", fs, onRecovery: () => recovered++ });
+    expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
+    expect(recovered).toBe(0);
+    reopened.close();
+  }
 });
 
 test("no call reads or writes as much at once as a browser refuses", () => {
@@ -290,6 +341,27 @@ test("running out of quota in a compaction costs nothing but the compaction", ()
   db.compact();
   expect(backing.bytes.length).toBeLessThan(before.length / 10);
   db.close();
+});
+
+test("a compaction that finds no room fails, and the database goes on", () => {
+  const needed = 8 + 78 + 8; // as above
+  for (const left of [40, needed - 1]) {
+    const backing = { ...makeBacking(), room: Infinity };
+    const db = worn(crampedHandle(backing));
+    const before = backing.bytes.slice();
+    backing.room = before.length + left;
+    expect(() => db.compact()).toThrow(expect.objectContaining({ code: "INCOMPLETE_WRITE" }));
+    expect(backing.bytes).toEqual(before);
+
+    expect(db.transact((tx) => tx.get(text("kept")))).toEqual(text("yes"));
+    db.transact((tx) => tx.set(text("later"), text("too")));
+    db.close();
+
+    const reopened = open({ path: "db", fs: opfsFileSystem(crampedHandle(backing)) });
+    const all = reopened.transact((tx) => ["counter", "kept", "later"].map((key) => tx.get(text(key))));
+    expect(all).toEqual([text("99"), text("yes"), text("too")]);
+    reopened.close();
+  }
 });
 
 /** A handle on a file of `size` bytes, however many, that keeps only what is written to it. The rest reads as zeros. */

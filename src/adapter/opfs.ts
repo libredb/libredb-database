@@ -114,9 +114,16 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     // write() may write fewer bytes than asked (hence the returned count),
     // so loop until the whole record is on the handle — otherwise a short
     // write would persist a torn record while fsync reports success. This
-    // mirrors the node-fs adapter's writeSync loop.
+    // mirrors the node-fs adapter's writeSync loop. Firefox reports a write
+    // that failed only by this count: whether the quota is used up, the disk
+    // is full or it fails, it throws nothing and returns 0. So that is an
+    // error, and which of them it was cannot be told here.
     for (let written = 0; written < data.length;) {
-      written += handle.write(data.subarray(written, written + MOST), { at: offset + written });
+      const count = handle.write(data.subarray(written, written + MOST), { at: offset + written });
+      if (count === 0) {
+        throw new LibreDbError("INCOMPLETE_WRITE", `OPFS write took ${written} of ${data.length} bytes`);
+      }
+      written += count;
     }
   };
 
