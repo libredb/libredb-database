@@ -121,10 +121,11 @@ function inspect({ path, io, raw }: Ctx): number {
     for (const [name, entry] of registry) {
       // Namespace names are user data too: the lens validator rejects ":" and
       // surrogates but not control characters, so a name could otherwise carry
-      // terminal escapes into whoever inspects the file. Schemas are safe as
-      // JSON.stringify output (it escapes control characters itself).
+      // terminal escapes into whoever inspects the file. Schemas and indexes are
+      // safe as JSON.stringify output (it escapes control characters itself).
       const schema = entry.schema === undefined ? "" : `  ${JSON.stringify(entry.schema)}`;
-      io.out(`  ${sanitize(name, raw)}  ${entry.kind}${schema}`);
+      const indexes = entry.indexes?.length ? `  indexes ${JSON.stringify(entry.indexes)}` : "";
+      io.out(`  ${sanitize(name, raw)}  ${entry.kind}${schema}${indexes}`);
     }
     return 0;
   });

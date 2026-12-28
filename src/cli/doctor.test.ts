@@ -30,7 +30,7 @@ import { crc32 } from "node:zlib";
 import { afterEach, expect, test } from "bun:test";
 
 import { containerOf, LOCK_SENTINEL, startOf } from "../adapter/node-fs.ts";
-import { type FileSystem, open } from "../index.ts";
+import { type Database, doc, type FileSystem, kv, open, table } from "../index.ts";
 import { diagnose as diagnoseWith, type Diagnosis } from "./doctor.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
@@ -90,6 +90,7 @@ const healthy = (): string => {
 const HEALTHY = [
   "  integrity:  ok, 2 keys",
   "  torn tail:  none",
+  "  indexes:    none",
   "  dead bytes: 18, which db.compact() frees",
   "  lock:       not held",
 ] as const;
@@ -147,12 +148,93 @@ test("a healthy headerless v0.1.x database", () => {
         "which libredb 0.1.3 and older cut to nothing when they open it",
       "  integrity:  ok, 1 keys",
       "  torn tail:  none",
+      "  indexes:    none",
       "  dead bytes: 50",
       "  lock:       not held",
     ],
     code: 0,
   });
 });
+
+// --- the indexes ---
+
+/** A database with an index on a collection and a unique one on a table, after what `change` does to it. */
+const indexed = (change: (db: Database) => void = () => {}): string => {
+  const path = tempPath();
+  const db = open({ path });
+  doc(db, "c").put("1", { v: "a" });
+  doc(db, "c").createIndex("v");
+  const people = table(db, "t", { primaryKey: "id", columns: { id: "string", email: "string" } });
+  people.insert({ id: "1", email: "ada@x.io" });
+  people.createIndex("email", { unique: true });
+  change(db);
+  db.close();
+  return path;
+};
+const indexLines = ({ lines, code }: Diagnosis): [string[], number] => [
+  lines.filter((line) => line.startsWith("  indexes:    ")).map((line) => line.slice(14)),
+  code,
+];
+const stale = (index: string, call: string): string =>
+  `the index on ${index} does not agree with its documents: something that does not maintain it has written to them ` +
+  `(kv, transact(), the CLI, an older version); ${call} builds it again`;
+const STALE_C = stale('"v" of "c"', 'createIndex("v")');
+const STALE_T = stale('"email" of "t"', 'createIndex("email", { unique: true })');
+
+test("indexes that agree with their documents are counted", () => {
+  expect(indexLines(diagnose(indexed()))).toEqual([["2, in step with the documents"], 0]);
+});
+
+test("an index that does not agree with its documents, one line for each", () => {
+  const one = indexed((db) => kv(db).set("c:1", '{"v":"b"}'));
+  expect(indexLines(diagnose(one))).toEqual([[STALE_C], 1]);
+  const both = indexed((db) => ["c:1", "t:1"].map((key) => kv(db).delete(key)));
+  expect(indexLines(diagnose(both))).toEqual([[STALE_C, STALE_T], 1]);
+});
+
+test("a document under an index that cannot be read, and a catalog that cannot", () => {
+  const words = (text: string): string => {
+    try {
+      return JSON.parse(text) as never;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+  const document = indexed((db) => kv(db).set("c:2", "no JSON"));
+  expect(indexLines(diagnose(document))).toEqual([[`"c", which has an index, cannot be read: ${words("no JSON")}`], 1]);
+  const registry = indexed((db) => kv(db).set("\u0000libredb:catalog:c", "{"));
+  expect(indexLines(diagnose(registry))).toEqual([[`the catalog cannot be read: ${words("{")}`], 1]);
+});
+
+test("whoever does what the line of an index says, and nothing else, loses nothing", () => {
+  const change = (db: Database): void => void kv(db).set("c:1", '{"v":"b"}');
+  const repair = (path: string): void => {
+    const db = open({ path });
+    doc(db, "c").createIndex("v");
+    db.close();
+  };
+
+  // A tail is cut off by the first open that can write. So the copy comes first.
+  const torn = indexed(change);
+  const half = Uint8Array.of(0, 0, 0, 30, 1, 2, 3);
+  appendFileSync(torn, half);
+  expect(indexLines(diagnose(torn))).toEqual([[`copy the file first; ${STALE_C}`], 1]);
+  copyFileSync(torn, `${torn}-copy`);
+  repair(torn);
+  expect(readFileSync(`${torn}-copy`).includes(half)).toBe(true);
+  expect(readFileSync(torn).includes(half)).toBe(false);
+  expect(indexLines(diagnose(torn))).toEqual([["2, in step with the documents"], 0]);
+
+  // Nothing but db.compact() deletes the file of a compaction.
+  const beside = indexed(change);
+  writeFileSync(`${beside}.libredb-compact`, "half of it");
+  expect(indexLines(diagnose(beside))).toEqual([[STALE_C], 1]);
+  repair(beside);
+  expect(readFileSync(`${beside}.libredb-compact`, "latin1")).toBe("half of it");
+  expect(indexLines(diagnose(beside))).toEqual([["2, in step with the documents"], 1]);
+});
+
+// --- files that are not whole ---
 
 const EMPTY =
   "  integrity:  empty; every open takes it for a new database; if it held data, restore a backup, " +
@@ -185,8 +267,9 @@ test("a torn tail after a crash", () => {
       `${path}  132 bytes  format v1`,
       HEALTHY[0],
       `  torn tail:  7 bytes ${TAIL}`,
+      "  indexes:    none",
       "  dead bytes: 18",
-      HEALTHY[3],
+      HEALTHY[4],
     ],
     code: 1,
   });
@@ -201,8 +284,9 @@ test("zeros at the end of the file", () => {
       `${path}  225 bytes  format v1`,
       HEALTHY[0],
       `  torn tail:  100 bytes ${TAIL}`,
+      "  indexes:    none",
       "  dead bytes: 18",
-      HEALTHY[3],
+      HEALTHY[4],
     ],
     code: 1,
   });
@@ -349,7 +433,7 @@ const withLock = (lock: string | undefined): [text: string | undefined, code: nu
   const path = healthy();
   if (lock !== undefined) writeFileSync(`${path}.lock`, lock);
   const { lines, code } = diagnose(path);
-  expect(lines.slice(0, -1)).toEqual([`${path}  125 bytes  format v1`, ...HEALTHY.slice(0, 3)]);
+  expect(lines.slice(0, -1)).toEqual([`${path}  125 bytes  format v1`, ...HEALTHY.slice(0, 4)]);
   return [lines.at(-1), code];
 };
 
@@ -477,7 +561,7 @@ test("dead bytes are what a real compact() frees", () => {
   const none = "  dead bytes: none that db.compact() could free";
   const old = legacy();
   for (const path of [healthy(), old, thousand]) {
-    const said = diagnose(path).lines[3];
+    const said = diagnose(path).lines[4];
     const before = statSync(path).size;
     const real = open({ path });
     real.compact();
@@ -486,7 +570,7 @@ test("dead bytes are what a real compact() frees", () => {
     // In one transaction the thousand share a header. compact() gives each its own, so the file grows.
     expect(freed > 0).toBe(path !== thousand);
     expect(said).toBe(freed > 0 ? `  dead bytes: ${freed}${path === old ? "" : ", which db.compact() frees"}` : none);
-    expect(diagnose(path).lines[3]).toBe(none);
+    expect(diagnose(path).lines[4]).toBe(none);
   }
 });
 
@@ -525,7 +609,7 @@ test("only what looks wrong is looked at again", () => {
   }
 });
 
-const WHOLE_BY_NOW = ["  integrity:  ok, 3 keys", ...HEALTHY.slice(1, 3)];
+const WHOLE_BY_NOW = ["  integrity:  ok, 3 keys", ...HEALTHY.slice(1, 4)];
 
 test("a commit that is finished in the pause is no damage", () => {
   const { path, half, rest } = halfWritten();
@@ -556,6 +640,7 @@ test("another half commit at each look is being written by whoever may have the 
       `${path}  236 bytes  format v1`,
       "  integrity:  ok, 3 keys",
       tail,
+      "  indexes:    none",
       "  dead bytes: 90, which db.compact() frees", // 72 more: three of the four are overwritten
       IS_HELD,
     ],
@@ -590,7 +675,14 @@ test("a tail that begins at the same byte at every look is reported: damage behi
     appendFileSync(path, half.subarray(0, 5));
     writeFileSync(`${path}.lock`, lock);
     expect(during(path, (nth) => appendFileSync(path, half.subarray(4 + nth, 5 + nth)))).toEqual({
-      lines: [`${path}  134 bytes  format v1`, HEALTHY[0], changing(9, 125), "  dead bytes: 18", holder],
+      lines: [
+        `${path}  134 bytes  format v1`,
+        HEALTHY[0],
+        changing(9, 125),
+        "  indexes:    none",
+        "  dead bytes: 18",
+        holder,
+      ],
       code: 1,
       looks: 5,
       pauses: expect.any(Number),
@@ -757,7 +849,7 @@ test("a lock and a database that were only just created get their contents in th
   const lock = healthy();
   writeFileSync(`${lock}.lock`, "");
   expect(during(lock, () => writeFileSync(`${lock}.lock`, held()))).toEqual({
-    lines: [`${lock}  125 bytes  format v1`, ...HEALTHY.slice(0, 3), IS_HELD],
+    lines: [`${lock}  125 bytes  format v1`, ...HEALTHY.slice(0, 4), IS_HELD],
     code: 0,
     looks: 1,
     pauses: 1,
@@ -770,7 +862,7 @@ test("a compaction that ends in the pause has left nothing", () => {
   const path = healthy();
   const beside = `${path}.libredb-compact`;
   writeFileSync(beside, "half of it");
-  expect(during(path, () => rmSync(beside))).toMatchObject({ code: 0, lines: { length: 5 } });
+  expect(during(path, () => rmSync(beside))).toMatchObject({ code: 0, lines: { length: 6 } });
   // Nor is one a leftover that grows, by whoever has taken the lock since.
   writeFileSync(beside, "half of it");
   const goesOn = (): void => {

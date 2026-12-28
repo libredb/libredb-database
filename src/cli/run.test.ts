@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 
 import { LOCK_SENTINEL } from "../adapter/node-fs.ts";
-import { open } from "../index.ts";
+import { type Database, open } from "../index.ts";
 import { isReservedKey } from "../lens/catalog.ts";
 import { doc } from "../lens/document.ts";
 import { kv } from "../lens/kv.ts";
@@ -107,6 +107,28 @@ test("inspect lists each namespace with its kind and a table schema", () => {
   expect(text).toMatch(/logs\s+document/);
   expect(text).toMatch(/people\s+relational/);
   expect(text).toMatch(/primaryKey/); // the table's schema is shown
+});
+
+test("inspect lists the indexes of a namespace, while it has one", () => {
+  const path = fixture();
+  const lineOf = (name: string): string | undefined => cli("inspect", path).out.find((line) => line.includes(name));
+  const change = (body: (db: Database) => void): void => {
+    const db = open({ path });
+    body(db);
+    db.close();
+  };
+  change((db) => {
+    doc(db, "logs").createIndex("message", { unique: true });
+    doc(db, "logs").createIndex("a\u001b[2J.b");
+  });
+  expect(lineOf("logs")).toBe(
+    '  logs  document  indexes [{"field":"message","unique":true},{"field":"a\\u001b[2J.b","unique":false}]',
+  );
+  change((db) => {
+    doc(db, "logs").dropIndex("message");
+    doc(db, "logs").dropIndex("a\u001b[2J.b");
+  });
+  expect(lineOf("logs")).toBe("  logs  document");
 });
 
 test("inspect on a file with no catalogued namespaces says so", () => {
