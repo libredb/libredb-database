@@ -635,7 +635,7 @@ interface LogReader {
 }
 
 /** Read the log behind `file` through a window of `readSize` bytes that moves along
- * with the replay, so that a large file costs its live data and not its length. */
+ * with the replay, so that opening takes memory for the live data, not for the log. */
 function readLog(file: WalFile, readSize: number): LogReader {
   const size = file.size();
   let start = 0;

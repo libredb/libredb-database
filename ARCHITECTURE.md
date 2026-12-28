@@ -428,9 +428,9 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 ```
 
 The log is never in memory as a whole. Keys and values are copied out of the piece
-they were read in, which is then dropped, so opening a file costs what is live in it
-plus its longest record, not its length. Where one piece ends has no influence on any
-of these decisions.
+they were read in, which is then dropped, so opening a file takes memory for what is
+live in it and for its longest record, not for its length. Where one piece ends has no
+influence on any of these decisions.
 
 The CRC-32 is computed without a lookup table, on purpose: the mechanism stays in
 plain sight in the source rather than hiding behind a precomputed table.

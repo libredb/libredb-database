@@ -533,9 +533,9 @@ sorted array (the file is only the log that rebuilds it). So:
 
 Above that sit two harder caps, neither of them LibreDB's:
 
-- **The longest single read.** Every engine limits the length of a typed array
+- **The longest single buffer.** Every engine limits the length of a typed array
   (Firefox documents 2^33 on 64-bit builds and 2 GiB - 1 on 32-bit ones). That
-  limits one transaction, not the file.
+  limits one transaction, which is read whole, but not the file.
 - **The tab or Worker's memory budget**, which is much lower on mobile, in
   embedded WebViews, and in headless/CI browsers than the engine cap suggests.
 
