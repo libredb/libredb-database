@@ -176,8 +176,11 @@ export interface Database {
    * A crash leaves the old log or the new one, each complete. Failing to write
    * the new log (a full disk) surfaces the filesystem's own error, and the
    * database goes on with the old one; failing to put it in the old one's place
-   * latches with code FAILED, as a failed commit does. A no-op for an in-memory
-   * database, which has no log. Throws if called from inside a transaction body.
+   * latches with code FAILED, as a failed commit does. A value of 2 GiB or more,
+   * which only a file system of the caller's own can have written, is refused with
+   * code INVALID_ARGUMENT and the database goes on: delete its key first. A no-op
+   * for an in-memory database, which has no log. Throws if called from inside a
+   * transaction body.
    */
   compact(): void;
   /** Flush pending state and release resources. Safe to call once. Throws if
@@ -389,10 +392,11 @@ function isThenable(value: unknown): boolean {
 
 /** A plain copy of what a caller hands over. Not `bytes.slice()`, which on a Buffer
  * is a view of the same memory, and not `new Uint8Array(bytes)` alone, which takes a
- * number for so many zeros and undefined for none: those have no subarray(), so they
- * throw here. */
+ * number for so many zeros and undefined for none. Only an array has findIndex(), so
+ * those throw here, and so does a view that no longer fits its buffer. */
 function ownCopy(bytes: Uint8Array): Uint8Array {
-  return new Uint8Array(bytes.subarray());
+  bytes.findIndex(() => true);
+  return new Uint8Array(bytes);
 }
 
 /**
@@ -572,10 +576,11 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
   }
 
   const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
-  if (header + size >= 2 ** 31) {
+  if (FILE_HEADER + RECORD_HEADER + size >= 2 ** 31) {
     // The header can count up to 4 GiB, and recovery reads a record that long. But Node
     // and Bun write less than 2 GiB in one call, Bun needs minutes for the checksum of a
-    // longer array, and a 32-bit browser has none.
+    // longer array, and a 32-bit browser has none. Both headers count, needed or not: a
+    // first commit, a later one, a v0.1.x file and compact() have the same limit.
     throw new LibreDbError("INVALID_ARGUMENT", `a transaction of ${size} bytes is over the limit of 2 GiB; split it`);
   }
 

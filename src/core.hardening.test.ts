@@ -566,8 +566,6 @@ const noMemory = new RangeError("no memory for that array");
 test("a transaction too long for one record is refused, and the database goes on", () => {
   const { fs, file } = faultFs();
   const db = open({ path: "wal", fs });
-  db.transact((tx) => tx.set(bytes(8), bytes(80)));
-  const before = [...file.data];
 
   /** Commit one key for each of `lengths`, with a value that claims to be that long. It takes no memory, and an array
    * that would is not made: whatever the kernel does, nothing here allocates gigabytes. */
@@ -588,18 +586,22 @@ test("a transaction too long for one record is refused, and the database goes on
     );
   };
 
-  // Beside its value a set takes ten bytes (a tag, two lengths, the key), and its record twelve more for the header.
-  // The last length is one that the header cannot count.
-  for (const lengths of [[2 ** 30, 2 ** 30], [2 ** 31 - 22], [2 ** 32]]) {
-    const error = errorFrom(() => commit(...lengths));
-    expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toMatch(/limit of 2 GiB/);
-    expect(file.data).toEqual(before);
-    expect(db.transact((tx) => tx.get(bytes(1)))).toBeUndefined();
+  // Beside its value a set takes ten bytes (a tag, two lengths, the key), its record twelve more for the header, and the
+  // file's own header eight. The file has that one from its first commit on, but the limit is the same before and after.
+  for (const next of [8, 9]) {
+    const before = [...file.data];
+    // The last length is one that the record's header cannot count.
+    for (const lengths of [[2 ** 30, 2 ** 30], [2 ** 31 - 30], [2 ** 32]]) {
+      const error = errorFrom(() => commit(...lengths));
+      expect(error.code).toBe("INVALID_ARGUMENT");
+      expect(error.message).toMatch(/limit of 2 GiB/);
+      if (lengths.length === 2) expect(error.message).toContain("2147483668 bytes");
+      expect(file.data).toEqual(before);
+      expect(db.transact((tx) => tx.get(bytes(1)))).toBeUndefined();
+    }
+    expect(() => commit(2 ** 31 - 31)).toThrow(noMemory); // a byte less fits, if there is memory for it
+    db.transact((tx) => tx.set(bytes(next), bytes(next * 10)));
   }
-  expect(() => commit(2 ** 31 - 23)).toThrow(noMemory); // a byte less fits, if there is memory for it
-
-  db.transact((tx) => tx.set(bytes(9), bytes(90)));
   db.close();
   const reopened = open({ path: "wal", fs });
   expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual([
@@ -744,6 +746,24 @@ for (const [kind, array] of [
     db.close();
   });
 }
+
+test("a view that no longer fits its buffer is refused, not taken for an empty one", () => {
+  const db = open();
+  db.transact((tx) => {
+    tx.set(bytes(), bytes(1)); // what an empty key would overwrite or delete
+    tx.set(bytes(1), bytes(10));
+  });
+  const all = () => db.transact((tx) => [...tx.getRange(bytes(), bytes(255))]);
+  const before = all();
+  const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+  const view = new Uint8Array(buffer, 0, 4);
+  buffer.resize(2);
+  expect(() => db.transact((tx) => tx.set(bytes(1), view))).toThrow(TypeError);
+  expect(() => db.transact((tx) => tx.set(view, bytes(2)))).toThrow(TypeError);
+  expect(() => db.transact((tx) => tx.delete(view))).toThrow(TypeError);
+  expect(all()).toEqual(before);
+  db.close();
+});
 
 test("a key or value that is no array of bytes is refused, stores nothing, and the database goes on", () => {
   // What an untyped caller can hand over. Taken for a length or for nothing, it would be stored as zeros or as empty.
