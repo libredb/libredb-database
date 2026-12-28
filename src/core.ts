@@ -585,11 +585,13 @@ function readU32(buffer: Uint8Array, offset: number): number {
  * one a crash left half-flushed.
  */
 function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff;
+  let crc = -1; // 0xffffffff as a signed 32-bit integer; with the number itself the loop takes half as long again
   for (let i = 0; i < data.length; i++) {
     crc ^= data[i] as number;
     for (let bit = 0; bit < 8; bit++) {
-      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+      // 0 minus it and not -(crc & 1): that is -0 for every even value, which no integer can hold, and the loop is
+      // then four to six times slower, in Firefox always and in V8 once its middle compiler (Maglev) has it.
+      crc = (crc >>> 1) ^ (0xedb88320 & (0 - (crc & 1)));
     }
   }
   return (crc ^ 0xffffffff) >>> 0;

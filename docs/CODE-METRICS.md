@@ -18,7 +18,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1201 | 572 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1203 | 572 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
 | `src/cli/run.ts` | CLI command implementations | 411 | 294 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
@@ -34,7 +34,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4427** | **2283** |
+| **Subtotal** | | **4429** | **2283** |
 
 ## Simulation / test-running harness (DST)
 
@@ -54,9 +54,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4427 | 2283 |
+| Shipped engine | 4429 | 2283 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5386** | **2818** |
+| **All production source** | **5388** | **2818** |
 
 ## Shipped size
 
@@ -67,7 +67,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 |---|---:|---|
 | Public entry, bundled | **6.201 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~73 kB | The download (`bun pm pack`): 35 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~229 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Unpacked `dist/` | ~230 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6.5 kB** budget (and the browser entry under **5.5 kB**) as part of
