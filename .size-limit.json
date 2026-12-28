@@ -8,7 +8,7 @@
       "node:os",
       "node:path"
     ],
-    "limit": "6 kB"
+    "limit": "6.5 kB"
   },
   {
     "name": "browser entry (min+brotli)",

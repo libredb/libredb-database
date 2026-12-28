@@ -41,7 +41,7 @@ enough to learn how a database actually works, and serious enough to grow into m
   run.
 - **In-memory or durable** — `open()` for tests, `open({ path })` for a crash-safe, WAL-backed,
   fsync-on-commit file.
-- **TypeScript-native** — full types shipped, ESM-only, tree-shakeable, under 6 kB min+brotli.
+- **TypeScript-native** — full types shipped, ESM-only, tree-shakeable, under 6.5 kB min+brotli.
 - **Crash recovery you can trust** — 100% line coverage on the core, plus deterministic simulation
   testing that tortures the write-ahead log under a simulated crashing filesystem.
 - **Nothing hidden** — queries are plain in-engine scans, errors surface, and costs are obvious (O(n)

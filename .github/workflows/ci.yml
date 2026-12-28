@@ -44,7 +44,7 @@ jobs:
         if: always()
         run: |
           BYTES=$(bun run size --json 2>/dev/null | jq -r '.[0].size // empty' || true)
-          if [ -n "$BYTES" ]; then KB=$(awk "BEGIN{printf \"%.2f\", $BYTES/1024}"); else KB="n/a"; fi
+          if [ -n "$BYTES" ]; then KB=$(awk "BEGIN{printf \"%.2f\", $BYTES/1000}"); else KB="n/a"; fi
           BUDGET=$(jq -r '.[0].limit' .size-limit.json)
           {
             echo "## LibreDB CI"

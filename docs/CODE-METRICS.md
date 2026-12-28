@@ -69,7 +69,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 | Unpacked `dist/` | ~209 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
-under a **6 kB** budget (and the browser entry under **5.5 kB**) as part of
+under a **6.5 kB** budget (and the browser entry under **5.5 kB**) as part of
 `bun run gate`, so an accidental heavy dependency or a non-tree-shakeable
 import fails the build. Raising the budget has to be a conscious edit — the
 byte-level analog of the core line-count discipline.
