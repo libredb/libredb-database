@@ -419,6 +419,7 @@ const put = (db: Database, key: string, value: string): void =>
 const FOREIGN: [what: string, write: (db: Database) => void, idsOfA: string[]][] = [
   ["a new value", (db) => kv(db).set("c:1", '{"v":"c"}'), []],
   ["a new document", (db) => kv(db).set("c:3", '{"v":"c"}'), ["1"]],
+  ["a new document with a colon in its id", (db) => kv(db).set("c:a:7", '{"v":"c"}'), ["1"]],
   ["a document removed", (db) => kv(db).delete("c:1"), []],
   ["an entry removed", (db) => kv(db).delete('\x00libredb:index:c:v:3:"a":1'), ["1"]],
   ["all entries removed", (db) => ['"a":1', '"b":2'].map((of) => kv(db).delete(`${INDEX}c:v:3:${of}`)), ["1"]],
