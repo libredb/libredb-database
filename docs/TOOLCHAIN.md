@@ -161,7 +161,7 @@ little headroom on the public entry, so it catches a real regression early (an a
 dep or a non-treeshakeable import). Raising the limit must be a conscious edit, the same discipline as
 the core LOC budget. The browser entry's went from 5 to 5.5 kB on 2026-12-28: `compact()` on OPFS had
 filled it to 4.98 kB, reading the log in pieces took another 0.16, and what a transaction checks and
-copies before it is written 0.05.
+copies before it is written 0.06.
 
 ```jsonc
 // .size-limit.json
