@@ -30,8 +30,8 @@ const utf8 = new TextDecoder();
 
 /** Recover the log on `fs` with reads of `readSize` bytes, as a map of strings. */
 function recoverInPieces(fs: SimFS, readSize: number): Map<string, string> {
-  const { entries } = recover(fs.open(WAL), readSize);
-  return new Map(entries.map(({ key, value }) => [utf8.decode(key), utf8.decode(value)]));
+  const { blocks } = recover(fs.open(WAL), readSize);
+  return new Map(blocks.flat().map(({ key, value }) => [utf8.decode(key), utf8.decode(value)]));
 }
 
 test(
