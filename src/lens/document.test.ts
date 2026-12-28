@@ -376,6 +376,62 @@ describe("doc collection: what is no JSON object is refused", () => {
   });
 });
 
+describe("doc collection: a number that JSON cannot hold is refused", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
+  });
+
+  const lost: [name: string, document: object, message: string][] = [
+    ["NaN in a field", { weight: NaN }, 'field "weight" is NaN, which JSON cannot hold'],
+    ["Infinity", { weight: Infinity }, 'field "weight" is Infinity, which JSON cannot hold'],
+    ["-Infinity, nested", { a: { b: { c: -Infinity } } }, 'field "c" is -Infinity, which JSON cannot hold'],
+    ["one in a list, by its index", { list: [1, 2, NaN] }, 'field "2" is NaN, which JSON cannot hold'],
+    ["one that toJSON() returns", { t: { toJSON: () => NaN } }, 'field "t" is NaN, which JSON cannot hold'],
+    ["one behind a real null", { note: null, weight: NaN }, 'field "weight" is NaN, which JSON cannot hold'],
+  ];
+
+  test.each(lost)("%s: nothing is stored, in memory and after a reopen", (_name, document, message) => {
+    const dir = mkdtempSync(join(tmpdir(), "libredb-lost-"));
+    dirs.push(dir);
+    const path = join(dir, "db");
+    for (const db of [open(), open({ path })]) {
+      expect(refusal(() => doc(db, "notes").put("a", document as Doc))).toBe(`INVALID_ARGUMENT: libredb: ${message}`);
+      expect(doc(db, "notes").get("a")).toBeUndefined();
+      expect(catalog(db).size).toBe(0);
+      db.close();
+    }
+    const again = open({ path });
+    expect(doc(again, "notes").get("a")).toBeUndefined();
+    expect(catalog(again).size).toBe(0);
+    again.close();
+  });
+
+  test("everything else is stored as JSON writes it", () => {
+    const c = doc(open(), "c");
+    const given = {
+      nothing: null,
+      text: "null",
+      left: undefined,
+      date: new Date(0),
+      list: [undefined, 1],
+      large: 1e308,
+      zero: -0,
+      map: new Map([[1, 2]]),
+    };
+    c.put("a", given as unknown as Doc);
+    expect(c.get("a")).toStrictEqual({
+      nothing: null,
+      text: "null",
+      date: "1970-01-01T00:00:00.000Z",
+      list: [null, 1],
+      large: 1e308,
+      zero: 0,
+      map: {},
+    });
+  });
+});
+
 describe("doc collection — find() equality filter", () => {
   /** Seed three users with overlapping field values for the filter cases. */
   const seed = (): ReturnType<typeof doc> => {

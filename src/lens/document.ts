@@ -54,7 +54,16 @@ export function encodeDoc(doc: Doc): Uint8Array {
   // undefined for undefined, a function and a symbol, whatever the types say
   const json = JSON.stringify(doc) as string | undefined;
   if (json?.[0] !== "{") throw new LibreDbError("INVALID_ARGUMENT", "a document must be a JSON object");
+  // JSON writes null for NaN and the infinities, and nobody would notice.
+  if (json.includes("null")) JSON.stringify(doc, refuseWhatIsNoNumber);
   return utf8.encode(json);
+}
+
+/** A replacer that changes nothing. JSON.stringify calls it with each field, at any
+ * depth and after `toJSON()`, and with the index as the field in a list. */
+function refuseWhatIsNoNumber(field: string, value: unknown): unknown {
+  if (typeof value !== "number" || Number.isFinite(value)) return value;
+  throw new LibreDbError("INVALID_ARGUMENT", `field ${JSON.stringify(field)} is ${value}, which JSON cannot hold`);
 }
 
 /**

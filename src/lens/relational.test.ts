@@ -96,6 +96,23 @@ describe("relational insert-time row validation", () => {
     expect(() => users.insert({ ...validUser, profile: null } as unknown as Row)).toThrow(/profile.*object/i);
   });
 
+  // The example of issue #119: it was stored as { weight: null, nested: { ok: null } }.
+  test("refuses a number that JSON cannot hold inside an object column, at any depth", () => {
+    const db = open();
+    const items = table(db, "items", { primaryKey: "sku", columns: { sku: "string", meta: "object" } });
+    const insert = (meta: object): void => void items.insert({ sku: "A1", meta });
+    const refused = (field: string, value: string): object =>
+      expect.objectContaining({
+        code: "INVALID_ARGUMENT",
+        message: `libredb: field "${field}" is ${value}, which JSON cannot hold`,
+      });
+    expect(() => insert({ weight: Infinity, nested: { ok: NaN } })).toThrow(refused("weight", "Infinity"));
+    expect(() => insert({ weight: 1, nested: { ok: NaN } })).toThrow(refused("ok", "NaN"));
+    expect(items.all().toArray()).toEqual([]);
+    insert({ weight: 1, nested: { ok: null } });
+    expect(items.get("A1")).toEqual({ sku: "A1", meta: { weight: 1, nested: { ok: null } } });
+  });
+
   test("rejects a row with an unknown (extra) field", () => {
     const users = table(open(), "users", userSchema);
     expect(() => users.insert({ ...validUser, nickname: "Ada" } as Row)).toThrow(/unknown.*nickname/i);
