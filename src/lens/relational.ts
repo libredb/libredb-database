@@ -68,10 +68,7 @@ function matchesType(value: string | number | boolean | object, type: ColumnType
     case "string":
       return typeof value === "string";
     case "number":
-      // NaN and Infinity pass `typeof` but JSON cannot represent them —
-      // JSON.stringify writes null, so the value would round-trip as a
-      // schema-violating null. Only finite numbers are numbers here.
-      return typeof value === "number" && Number.isFinite(value);
+      return typeof value === "number"; // encodeDoc refuses NaN and the infinities, here and inside an object
     case "boolean":
       return typeof value === "boolean";
     case "object":

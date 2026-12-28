@@ -147,8 +147,8 @@ export function matcher(predicate: Predicate): (document: Doc) => boolean {
     const wanted = text === undefined ? undefined : (JSON.parse(text) as JsonValue);
     if (wanted === undefined || !deepEqual(wanted, asked as JsonValue)) {
       return refuse(
-        `predicate field ${JSON.stringify(field)} holds a value that JSON cannot (undefined, NaN, a Date, a function); ` +
-          `omit the field to not filter by it`,
+        `predicate field ${JSON.stringify(field)} holds a value that JSON cannot (undefined, NaN, a Date, a function). ` +
+          `Dates are stored as text: use toISOString(). To not filter by the field, omit it.`,
       );
     }
     if (!isObject(wanted) || !Object.keys(wanted).some((key) => key.startsWith("$"))) {

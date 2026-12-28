@@ -19,7 +19,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
 | `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1203 | 572 |
-| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 371 | 158 |
+| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 368 | 158 |
 | `src/cli/run.ts` | CLI command implementations | 411 | 294 |
 | `src/lens/document.ts` | Document lens | 267 | 116 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 566 | 318 |
@@ -35,7 +35,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4560** | **2350** |
+| **Subtotal** | | **4557** | **2350** |
 
 ## Simulation / test-running harness (DST)
 
@@ -55,9 +55,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4560 | 2350 |
+| Shipped engine | 4557 | 2350 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5519** | **2885** |
+| **All production source** | **5516** | **2885** |
 
 ## Shipped size
 
@@ -66,7 +66,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.643 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| Public entry, bundled | **6.667 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~76 kB | The download (`bun pm pack`): 37 files including `.js`, `.d.ts` types, README, and LICENSE. |
 | Unpacked `dist/` | ~238 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 

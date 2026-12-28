@@ -637,8 +637,8 @@ describe("doc collection: find() with operators and paths", () => {
 
   // Each against an EMPTY collection: the mistake is one of the call, not of a row.
   const noJson =
-    'INVALID_ARGUMENT: libredb: predicate field "v" holds a value that JSON cannot (undefined, NaN, a Date, a function); ' +
-    "omit the field to not filter by it";
+    'INVALID_ARGUMENT: libredb: predicate field "v" holds a value that JSON cannot (undefined, NaN, a Date, a function). ' +
+    "Dates are stored as text: use toISOString(). To not filter by the field, omit it.";
   test.each([
     ["undefined", undefined],
     ["NaN", NaN],
