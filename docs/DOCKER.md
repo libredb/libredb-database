@@ -20,15 +20,15 @@ The same image is pushed to two registries (use whichever you prefer):
 | GitHub Container Registry | `ghcr.io/libredb/libredb` |
 | Docker Hub | `libredb/libredb` |
 
-Tags: the release version (e.g. `0.1.3`) and `latest`. Architectures:
+Tags: the release version and `latest`. Architectures:
 `linux/amd64` and `linux/arm64` (Docker pulls the right one automatically).
 
 ```sh
 docker pull ghcr.io/libredb/libredb:latest
 # or a pinned version:
-docker pull ghcr.io/libredb/libredb:0.1.3
+docker pull ghcr.io/libredb/libredb:0.3.1
 # or from Docker Hub:
-docker pull libredb/libredb:0.1.3
+docker pull libredb/libredb:0.3.1
 ```
 
 ---

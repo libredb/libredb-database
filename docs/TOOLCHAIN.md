@@ -318,9 +318,10 @@ exported `version`). There is deliberately NO `changeset publish` script: publis
 **Version single-source.** `src/core.ts` exports a `version` constant (part of the public API), and
 `changeset version` only touches package.json. `scripts/sync-version.ts` (run by `changeset:version`)
 rewrites that constant from package.json so the two never drift - package.json is the single source of
-truth. The sync stays OUT of `core.ts` (no runtime package.json read in the guarded core) and out of the
-gate; the "version matches package.json" test in `core.test.ts` is the backstop that fails the gate if a
-release ever skips the sync.
+truth. It does the same for `jsr.json` and for every version that a reader can copy from the README,
+`docs/BROWSER.md` and `docs/DOCKER.md`. The sync stays OUT of `core.ts` (no runtime package.json read in
+the guarded core) and out of the gate; the tests in `core.test.ts` are the backstop that fails the gate
+if a release ever skips the sync.
 
 Release flow: add changesets during work (`bun run changeset`) -> when ready, `bun run changeset:version`
 to bump + generate the changelog -> commit -> create the matching tag + GitHub Release -> `publish.yml`

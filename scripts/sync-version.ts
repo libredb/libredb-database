@@ -2,10 +2,11 @@
 // the places that must agree: the exported `version` constant in src/core.ts (so
 // `changeset version`, which only touches package.json + CHANGELOG, cannot leave
 // the public API reporting a stale version), the `version` field in jsr.json (the
-// JSR manifest, which carries its own version), and the pinned esm.sh example in
-// README.md (so the CDN snippet never drifts behind a release). The "version
-// matches package.json" tests in core.test.ts are the backstop if this ever
-// fails to run.
+// JSR manifest, which carries its own version), and every version that a reader can
+// copy from the documents: an esm.sh address (`libredb@1.2.3`) or an image tag
+// (`libredb:1.2.3`). Those must never drift behind a release, because 0.1.3 empties
+// a file of today, the library when it opens it and the CLI with its first write.
+// The tests in core.test.ts are the backstop if this ever fails to run.
 //
 // Kept OUT of src/core.ts (no runtime package.json read in the guarded core)
 // and out of the gate; it runs only in the release flow (changeset:version).
@@ -34,13 +35,19 @@ if (!jsrPattern.test(jsrBefore)) {
 writeFileSync(jsrPath, jsrBefore.replace(jsrPattern, `"version": "${pkg.version}"`));
 console.log(`sync-version: jsr.json version -> ${pkg.version}`);
 
-const readmePath = new URL("../README.md", import.meta.url);
-const readmePattern = /esm\.sh\/@libredb\/libredb@[\w.-]+/g;
-const readmeBefore = readFileSync(readmePath, "utf8");
+const pinPattern = /(libredb[@:])\d[\w.-]*/g;
 
-if (!readmeBefore.includes("esm.sh/@libredb/libredb@")) {
-  throw new Error("sync-version: esm.sh pin not found in README.md");
+for (const path of ["README.md", "docs/BROWSER.md", "docs/DOCKER.md"]) {
+  const docPath = new URL(`../${path}`, import.meta.url);
+  const docBefore = readFileSync(docPath, "utf8");
+
+  if (docBefore.search(pinPattern) === -1) {
+    throw new Error(`sync-version: no pinned version found in ${path}`);
+  }
+
+  writeFileSync(
+    docPath,
+    docBefore.replace(pinPattern, (_, name: string) => `${name}${pkg.version}`),
+  );
+  console.log(`sync-version: ${path} pins -> ${pkg.version}`);
 }
-
-writeFileSync(readmePath, readmeBefore.replace(readmePattern, `esm.sh/@libredb/libredb@${pkg.version}`));
-console.log(`sync-version: README.md esm.sh pin -> ${pkg.version}`);
