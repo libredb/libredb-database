@@ -34,6 +34,7 @@ libredb - inspect and edit .libredb files
 Usage:
   libredb inspect <path>             List each namespace, its kind, and table schemas
   libredb stats <path>               Summarize the file: size and namespace counts
+  libredb doctor <path>              Say what is wrong with a file and its lock, and change neither
   libredb get <path> <key>           Print the value stored at a key
   libredb scan <path> <prefix>       Print key=value for every key under a prefix
   libredb export <path> <file.json>  Dump every key to a JSON object (the shape import reads)
@@ -78,6 +79,42 @@ $ libredb stats app.libredb
 app.libredb  412 bytes  2 namespaces
   kv: 0  document: 1  relational: 1
 ```
+
+#### `doctor <path>`: is anything wrong with this file
+
+Opens the file read-only, looks at its lock, and says what an application that
+opens it would meet.
+
+```sh
+$ libredb doctor app.libredb
+app.libredb  175 bytes  format v1
+  integrity:  ok, 3 keys
+  torn tail:  none
+  dead bytes: 79, which db.compact() frees
+  lock:       not held
+```
+
+- **integrity**: every record was read and its checksum is right, or the reason
+  why no open accepts the file. Catalog entries are not counted.
+- **torn tail**: what a crash left of the last commit. It was never acknowledged,
+  and the next writable open cuts it off.
+- **dead bytes**: overwritten values and deleted keys. They cost time at every
+  open, and `db.compact()` removes them.
+- **lock**: who has the database open for writing, or why the lock can go.
+- **leftover**: only there when a compaction was cut short, or is running.
+
+The exit code is for scripts: `0` nothing to do, `1` the database opens and there
+is something to look at, `2` it does not open or could not be examined. A
+diagnosis goes to stdout, whatever the code, and names a refusal by its error
+code, such as `CORRUPT_WAL`. The rest of the wording may change between versions.
+
+You can run it beside a live application. A commit that is being written is
+reported as that, not as damage. Run it where the application runs: from another
+host or container it cannot tell whether the holder of a lock is alive, and
+returns `1`.
+
+It needs the time and the memory of an open, and up to twice of both when little
+in the file is dead.
 
 #### `get <path> <key>` — print one value
 
@@ -184,7 +221,7 @@ The CLI touches real database files, so it is deliberately careful:
 
 - **Reads never mutate the file.** Opening a database runs crash recovery, which
   would normally truncate a torn tail — a write. Read commands
-  (`inspect`/`stats`/`get`/`scan`/`export`) open through a **read-only filesystem
+  (`inspect`/`stats`/`doctor`/`get`/`scan`/`export`) open through a **read-only filesystem
   adapter**: recovery drops a torn tail *in memory only*; the bytes on disk are
   left exactly as found. That adapter also has no lock at all, so a read never
   creates a `<path>.lock` — `export` can dump a file a live writer holds open.
@@ -233,6 +270,10 @@ file copy — with one rule.
   replacement for the file copy above: the copy is byte-exact (it carries the
   catalog and the log itself), while a dump carries only the keys `import` can
   write back.
+- **Check a copy before you need it:** `libredb doctor backup/app-20261228.libredb`
+  exits with `0` when the copy opens with everything in it. A `1` with a torn tail
+  means that it was taken while a commit was being written: every commit before
+  that one is there. See [`doctor`](#doctor-path-is-anything-wrong-with-this-file).
 
 ---
 
@@ -243,6 +284,9 @@ file copy — with one rule.
 | `0` | Success | a read/write completed |
 | `1` | Runtime error | file not found, `get` on a missing key, lock held by another writer |
 | `2` | Usage error | unknown command/option, missing argument, malformed import JSON, reserved key |
+
+`doctor` uses them for its verdict instead: see
+[there](#doctor-path-is-anything-wrong-with-this-file).
 
 This makes the CLI scriptable — e.g. in CI:
 

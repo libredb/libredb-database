@@ -59,8 +59,8 @@ On macOS you may need to clear the quarantine attribute the first time
 ## Usage
 
 Identical to the CLI — see [`CLI.md`](./CLI.md) for the full command reference
-(`inspect`, `stats`, `get`, `scan`, `set`, `delete`, `import`), the safety model,
-and exit codes. For example:
+(`inspect`, `stats`, `doctor`, `get`, `scan`, `export`, `set`, `delete`, `import`),
+the safety model, and exit codes. For example:
 
 ```sh
 libredb stats app.libredb
