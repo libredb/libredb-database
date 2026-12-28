@@ -119,6 +119,65 @@ test("a call fails on command, with some of its work done, and the others do not
   expect([...seen].sort()).toEqual(["1 1", "1 1 3", "2 1", "2 1 3", "2 2", "2 2 3"]);
 });
 
+/** Each count that a call may return which did `done` of three bytes and then failed. */
+const anyCount = (done: number): string[] => [0, 1, 2, 3, done + 30_698].map((count) => `${done}: ${count}`);
+
+test("a quiet handle throws nothing for a write that fails, and returns any count", () => {
+  const seen = new Set<string>();
+  const claims = new Set<string>();
+  for (let seed = 0; seed < 2000; seed++) {
+    const handle = new SimHandle(seed, bytes(1, 1));
+    handle.quiet = true;
+    handle.failAfter(0, 2, 3);
+    const claimed = handle.write(bytes(2, 3, 4), { at: 3 }); // behind a gap, which shows whether it did anything
+    claims.add(`${Math.max(0, handle.getSize() - 3)}: ${claimed}`);
+    seen.add(text(handle));
+    expect(handle.failures).toBe(1);
+    expect(handle.write(bytes(5))).toBe(1);
+    expect(() => handle.flush()).toThrow("simhandle: injected fault");
+    expect(() => handle.truncate(2)).toThrow("simhandle: injected fault");
+    expect(handle.failures).toBe(3);
+  }
+  expect([...seen].sort()).toEqual(["1 1", "1 1 0 2", "1 1 0 2 3", "1 1 0 2 3 4"]);
+  // One that did it all has not failed if it says so.
+  const didAll = anyCount(3).map((claim) => (claim === "3: 3" ? "3: 4" : claim));
+  expect([...claims].sort()).toEqual([...[0, 1, 2].flatMap(anyCount), ...didAll].sort());
+});
+
+test("a quiet write that fails never returns what was asked if the bytes that are missing were there before", () => {
+  const claims = new Set<string>();
+  for (let seed = 0; seed < 2000; seed++) {
+    const handle = new SimHandle(seed, bytes(1, 1, 1));
+    handle.quiet = true;
+    handle.failAfter(0);
+    const claimed = handle.write(bytes(2, 1, 1));
+    claims.add(`${text(handle)}: ${claimed === 3 ? "all" : "another"}`);
+  }
+  // The first byte is a new one. Without it the write can say that it did all, and with it no more.
+  expect([...claims].sort()).toEqual(["1 1 1: all", "1 1 1: another", "2 1 1: another"]);
+});
+
+test("reads fail on command, each with a part of the bytes and any count", () => {
+  const brought = new Set<string>();
+  const claims = new Set<string>();
+  for (let seed = 0; seed < 2000; seed++) {
+    const handle = new SimHandle(seed, bytes(1, 2, 3));
+    handle.failReadsAfter(1, 2);
+    const reads = [0, 0, 0, 0].map(() => {
+      const buffer = new Uint8Array(3);
+      return { count: handle.read(buffer), came: buffer.filter((byte) => byte > 0).length, found: buffer.join(" ") };
+    });
+    expect(handle.failures).toBe(2);
+    for (const nth of [0, 3]) expect(reads[nth]).toEqual({ count: 3, came: 3, found: "1 2 3" });
+    for (const { count, came, found } of reads.slice(1, 3)) {
+      brought.add(found);
+      claims.add(`${came}: ${count}`);
+    }
+  }
+  expect([...brought].sort()).toEqual(["0 0 0", "1 0 0", "1 2 0"]);
+  expect([...claims].sort()).toEqual([0, 1, 2].flatMap(anyCount).sort());
+});
+
 test("no later flush brings to the disk what a failed one gave up, though it reads back", () => {
   const seen = outcomes((handle) => {
     handle.write(bytes(2, 3), { at: 3 });

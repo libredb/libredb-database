@@ -38,6 +38,7 @@ export const version = "0.3.1";
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
  *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
+ *   - INCOMPLETE_WRITE     a browser wrote fewer bytes than it was given: its storage is full, or the disk failed
  *   - LOCKED               another writer holds the database open
  *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of 2 GiB or more
  */
@@ -51,6 +52,7 @@ export type ErrorCode =
   | "UNSUPPORTED_VERSION"
   | "CORRUPT_WAL"
   | "INCOMPLETE_READ"
+  | "INCOMPLETE_WRITE"
   | "LOCKED"
   | "INVALID_ARGUMENT";
 

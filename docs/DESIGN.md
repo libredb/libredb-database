@@ -188,6 +188,9 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   **Update (2026-12-28, what a transaction hands over):** `core.ts` is 1,145 physical lines, 544 of them
   code. The 11 new ones copy a `Buffer` for real, and make the bytes of a commit, or refuse to, before
   the step that can latch the database.
+  **Update (2026-12-28, a write that takes nothing):** `core.ts` is 1,147 physical lines, 545 of them
+  code. The new ones are the error code `INCOMPLETE_WRITE` and what it means; the check is in the OPFS
+  adapter.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded

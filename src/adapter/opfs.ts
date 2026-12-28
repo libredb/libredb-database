@@ -85,6 +85,9 @@ function isHeader(bytes: Uint8Array, mark: number): boolean {
   return String.fromCharCode(...bytes.subarray(0, 4)) === "LRDB" && ((bytes[4] as number) & MARK) === mark;
 }
 
+const incompleteWrite = (offset: number, data: Uint8Array): LibreDbError =>
+  new LibreDbError("INCOMPLETE_WRITE", `OPFS write of ${data.length} bytes at offset ${offset} is incomplete`);
+
 /** Build a {@link FileSystem} backed by an open OPFS sync access `handle`. */
 export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
   /** Logs open on the handle: two while one replaces the other. Closing the last
@@ -93,30 +96,47 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
   /** Whether the disk is known to hold what a read finds (see settle). */
   let settled = false;
 
+  // When the disk refuses, Chromium and Safari throw. Firefox returns a number, which
+  // is 0 if the quota is used up and otherwise says nothing about what was read or
+  // written. So a count is believed here only when something else bears it out.
+
   const read = (offset: number, length: number): Uint8Array => {
     // read() may return fewer bytes than asked even when more exist (the
     // returned count exists precisely because short reads are legal), so
     // loop until the request is filled. Bytes that are not there although the
     // file is long enough are an IO fault: taken for the end of the log, they
-    // would have recovery truncate committed data. Mirrors write().
+    // would have recovery truncate committed data. Of a read that failed, the
+    // last byte it claims has not come. If that one still is what the buffer
+    // held before, the same is read again over something else, to be sure.
     const buffer = new Uint8Array(length);
+    let blank = 0; // what the buffer holds where nothing has come yet
+    let doubted = false;
     for (let filled = 0; filled < length;) {
-      const count = handle.read(buffer.subarray(filled, filled + MOST), { at: offset + filled });
-      if (count === 0) {
-        throw new LibreDbError("INCOMPLETE_READ", `OPFS read returned ${filled} of ${length} bytes`);
+      const piece = buffer.subarray(filled, filled + MOST);
+      const count = handle.read(piece, { at: offset + filled });
+      const last = piece[count - 1]; // none for a count of 0, or of more than was asked
+      if (last !== undefined && last !== blank) {
+        filled += count;
+        doubted = false;
+      } else {
+        if (doubted) {
+          throw new LibreDbError("INCOMPLETE_READ", `OPFS read returned ${filled} of ${length} bytes`);
+        }
+        doubted = true;
+        blank = 1 - blank;
+        buffer.fill(blank, filled);
       }
-      filled += count;
     }
     return buffer;
   };
 
-  const write = (offset: number, data: Uint8Array): void => {
-    // write() may write fewer bytes than asked (hence the returned count),
-    // so loop until the whole record is on the handle — otherwise a short
-    // write would persist a torn record while fsync reports success. This
-    // mirrors the node-fs adapter's writeSync loop.
-    for (let written = 0; written < data.length;) {
-      written += handle.write(data.subarray(written, written + MOST), { at: offset + written });
+  /** Write `data`, no more than a PIECE, over what is at `offset`. Only the bytes
+   * themselves show that it is there, and not even they do if the same was written
+   * before and the flush failed. So the count has to be right as well. */
+  const writeOver = (offset: number, data: Uint8Array): void => {
+    const count = handle.write(data, { at: offset });
+    if (count !== data.length || !read(offset, count).every((byte, i) => byte === data[i])) {
+      throw incompleteWrite(offset, data);
     }
   };
 
@@ -129,7 +149,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
    */
   const settle = (): void => {
     if (settled) return;
-    if (handle.getSize() >= HEADER) write(0, read(0, HEADER));
+    if (handle.getSize() >= HEADER) writeOver(0, read(0, HEADER));
     handle.flush();
     settled = true;
   };
@@ -149,7 +169,16 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
   const writeLast = (offset: number, data: Uint8Array): void => {
     settle();
     if (handle.getSize() > offset) cut(offset);
-    write(offset, data);
+    // write() may write fewer bytes than asked (hence the returned count),
+    // so loop until the whole record is on the handle: otherwise a short
+    // write would persist a torn record while fsync reports success. This
+    // mirrors the node-fs adapter's writeSync loop. That the bytes are there
+    // shows in the file's length, which has to be what the count says.
+    for (let written = 0; written < data.length;) {
+      const count = handle.write(data.subarray(written, written + MOST), { at: offset + written });
+      written += count;
+      if (count === 0 || handle.getSize() !== offset + written) throw incompleteWrite(offset, data);
+    }
   };
 
   /** Copy `length` bytes, the last ones first, so that `to` may lie among them. */
@@ -157,7 +186,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     for (let left = length; left > 0;) {
       const piece = Math.min(left, PIECE);
       left -= piece;
-      write(to + left, read(from + left, piece));
+      writeOver(to + left, read(from + left, piece));
     }
   };
 
@@ -166,7 +195,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
    * them together: they are in the file's first sector. */
   const writeHeader = (header: Uint8Array, mark: number): void => {
     header[4] = ((header[4] as number) & ~MARK) | mark;
-    write(0, header);
+    writeOver(0, header);
     handle.flush();
   };
 
@@ -186,7 +215,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     if (!copied) {
       writeHeader(header, MARK);
       copy(start + HEADER, HEADER, length - HEADER);
-      write(length, FENCE);
+      writeOver(length, FENCE);
       handle.flush();
     }
     cut(length + TAIL);
