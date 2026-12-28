@@ -57,7 +57,11 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 - **Mid-log corruption refuses to open.** A record that fails its checksum with intact records *after*
   it cannot be a crash artifact (only the final append can tear) — it is damage to once-durable bytes
   (bit rot, a partial copy). Recovery throws `code: "CORRUPT_WAL"` and truncates nothing, preserving
-  the evidence and the committed records behind it. The v1 record header additionally checksums its
+  the evidence and the committed records behind it. An application that still has the database open
+  has everything in memory: `db.compact()` in it writes a whole file, and a restart does not. It
+  refuses with `FAILED` after a commit that failed on the disk (reopen then: what was acknowledged is
+  in the file, unless that is damaged as well), and when another file has taken the place of the one
+  it has open (read the data out there before the application ends). The v1 record header additionally checksums its
   own *length field*, so a damaged length is also refused as corruption instead of being mistaken for
   a torn tail (a tear loses bytes at the end; it never rewrites bytes already written). Only with
   nothing but zeros after it is it taken for one. Zeros that damage left at the end of the file look

@@ -96,11 +96,18 @@ app.libredb  175 bytes  format v1
 
 - **integrity**: every record was read and its checksum is right, or the reason
   why no open accepts the file. Catalog entries are not counted.
-- **torn tail**: bytes behind the last whole commit: one that was cut short, or the
-  last one, damaged. The next writable open cuts them off.
+- **torn tail**: everything behind the last commit that can be read, cut short or
+  damaged. As a rule that is one commit that a crash cut short; behind damage it can
+  be many. The next writable open cuts it off.
 - **dead bytes**: overwritten values and deleted keys. They cost time at every
   open, and `db.compact()` removes them.
-- **lock**: who has the database open for writing, or why the lock can go.
+- **lock**: who has the database open for writing, or why the lock can go. An
+  application that runs has everything in memory, so when something is wrong with the
+  file, `db.compact()` in it writes a whole one, and a restart does not. It refuses
+  with `FAILED` after a commit that failed on the disk: reopen then, which loses
+  nothing acknowledged unless the file is damaged as well. It also refuses when
+  another file has taken the place of the one it has open: the running application
+  then holds the only copy, so read it out there before it ends.
 - **leftover**: only there when a compaction was cut short, or is running. Its file
   may be the last whole copy when something is wrong with the database.
 
@@ -111,13 +118,15 @@ code, such as `CORRUPT_WAL`. The rest of the wording may change between versions
 
 You can run it beside a live application. What looks wrong counts only when a second
 look, half a second later, finds the same, so a commit that is being written is not
-taken for damage. Run it where the application runs: from another
-host or container it cannot tell whether the holder of a lock is alive, and
-returns `1`.
+taken for damage. A tail that changes but begins at the same byte at every look is
+reported with `1`: it can be a commit that is very large or fails again and again,
+or damage behind which the application goes on. Run it where the application runs: from another host or
+container it cannot tell whether the holder of a lock is alive, and returns `1`.
 
 It can take several times as long as an open, and up to two and a half times the
-memory. When something is wrong with the file it takes twice as long as otherwise,
-and on Bun up to 3.2 times the memory of an open.
+memory. What looks wrong is read again, as a rule once and at most four times, and
+each time takes as long as the first. On Bun that takes up to 3.2 times the memory of
+an open.
 
 #### `get <path> <key>` — print one value
 
