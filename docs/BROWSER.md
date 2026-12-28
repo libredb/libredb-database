@@ -296,9 +296,14 @@ setup from §4.1.
 - **Persistence can be evicted.** OPFS data is per-origin and may be cleared by the
   browser under storage pressure unless you request persistent storage. How much
   space you get, how to ask for it, and what happens when it runs out are in §7.
-- **An OPFS file cannot be compacted.** The log grows with every write, dead records count against
-  the origin's quota, and `db.compact()` throws `INVALID_ARGUMENT` here: it replaces the file in one
-  step, which a sync access handle cannot do. (In memory it is a no-op.) What to do instead is in §7.5.
+- **The file grows with every write.** Overwritten values and deleted keys stay in it and count against
+  the origin's quota until you call `db.compact()`. When to call it and what it needs is in §7.5. (In
+  memory it is a no-op.)
+- **Hold on to the file while its handle is made.** If the `FileSystemFileHandle` is garbage-collected
+  before `createSyncAccessHandle()` is through, Chrome (seen in 159) never settles that promise, and the
+  Worker waits forever. A helper that chains the two calls,
+  `(await root.getFileHandle(name)).createSyncAccessHandle()`, invites that now and then. Keep the file
+  in a variable, as in §4.1.
 - **In-memory is ephemeral.** `open()` data vanishes on reload — by design.
 - **Release the handle.** Call `db.close()` (which closes the sync access handle)
   when you're done, e.g. on `worker` teardown, so the file's exclusive lock is
@@ -315,8 +320,8 @@ setup from §4.1.
 different ceilings answer that, and they are not the same number:
 
 1. **Memory** — the whole store lives in RAM. This is the real limit today.
-2. **WAL growth** — the file grows with write *history*, not just live data, and
-   on OPFS nothing shrinks it yet.
+2. **WAL growth** — the file grows with write *history*, not just live data,
+   until you compact it.
 3. **The origin's storage quota** — usually the largest of the three, and the
    only one people expect.
 
@@ -473,9 +478,11 @@ browser's failure to it.
 
 **One trap specific to append-only storage: deleting data does not free quota.**
 A delete appends a tombstone record, so the file gets *bigger*, and once the quota
-is full the delete itself fails and latches the database again. Room has to come
-from somewhere else: the origin's other data (IndexedDB, the Cache API), or in
-Firefox the larger quota that comes with persistent storage.
+is full the delete itself fails and latches the database again. Compacting is what
+frees it, but that needs some room to begin with (§7.5), so do it before the quota
+is full. After that, room has to come from somewhere else: the origin's other data
+(IndexedDB, the Cache API), or in Firefox the larger quota that comes with
+persistent storage.
 
 ### 7.5 WAL growth: quota is spent on history, not just data
 
@@ -486,17 +493,30 @@ times can easily sit behind a multi-gigabyte file — the quota is consumed by
 superseded versions and tombstones, not by your data.
 
 Compaction is what reclaims that history (one record per live key, superseded
-versions and tombstones dropped). On Node `db.compact()` does it. **On OPFS it does
-not work yet**: it replaces the file in one step, which a sync access handle cannot
-do, so it throws `INVALID_ARGUMENT` and leaves the database as it was.
+versions and tombstones dropped), and `db.compact()` does it. On Node it writes a
+second file and renames it over the first. A sync access handle cannot do that, so
+here the new log is written behind the old one in the same file, then copied to the
+front, and the rest is cut off.
 
-Until then, reclaim space by hand: open a second OPFS file as a new database, copy
-the live data over, and delete the old file once the new one is complete. Copy
-from one `transact()` to the other rather than through a lens, so that every
-namespace and the catalog come along, and split a large set over several
-transactions, because each one is built in memory before it is written. Both files
-count against the quota while you do it, so do it while there is still room, not
-after a write has failed.
+- **When to call it is yours to decide.** The Worker does nothing else meanwhile. As
+  a measure: 200,000 records of about 100 bytes, in a file that went from 59 MB to
+  22 MB, took 0.3 to 1.2 seconds on a desktop, depending on the browser. A file that
+  has doubled since the last time is a fair sign, and `handle.getSize()` tells you
+  how long it is.
+- **It needs room for a second copy of the live data** while it runs. If the quota
+  does not have it, `compact()` throws the browser's `QuotaExceededError`, and the
+  database goes on with the file as it was. So compact while there is room, not after
+  a write has failed.
+- **A crash in the middle costs nothing.** Whether the user closes the tab or the
+  browser dies, the file has the old log or the new one complete, and the next
+  `open()` finishes what was begun. It may call `onRecovery` with what it cleared
+  away, though no commit was lost. For a sudden power cut that is as true as
+  `flush()` is strong on that system (§2).
+- **Open an interrupted file here before you use it elsewhere.** If it was stopped in
+  its last part, Node, the CLI and older versions (from 0.2 on) refuse the file as
+  `UNSUPPORTED_VERSION` and leave it as it is.
+- **Live data of about 4 GiB cannot be compacted.** `compact()` then throws
+  `INVALID_ARGUMENT`, and the database goes on. Memory (§7.6) is the nearer limit.
 
 ### 7.6 The ceiling that actually stops you: memory
 
@@ -550,10 +570,11 @@ superseded versions and tombstones, not data.
 - **Eviction** is the risk nobody sees coming: the origin goes as a whole, and in a
   Safari tab seven days of browser use without interaction are enough.
 
-What to do, in order: copy the live data into a fresh file while the quota holds
-both (§7.5); request persistence and keep an export or sync path for when it is
-refused; check `estimate()` before large imports; and keep the live set inside the
-memory budget of the weakest device you support.
+What to do, in order: call `compact()` long before the file gets there, while the
+quota has room for a second copy of the live data (§7.5); request persistence and
+keep an export or sync path for when it is refused; check `estimate()` before large
+imports; and keep the live set inside the memory budget of the weakest device you
+support.
 
 ---
 

@@ -91,7 +91,7 @@ export type FileSystem = KernelFileSystem;
 /** An open handle to a write-ahead log file: the operations the WAL performs. */
 export type WalFile = KernelWalFile;
 /** A file that is to replace another in one step: what a filesystem of your own
- * returns from `rewrite` to make `compact()` possible (OPFS has no such step). */
+ * returns from `rewrite` to make `compact()` possible, as the OPFS one does. */
 export type RewriteFile = KernelRewriteFile;
 /** The minimal transact-only seam the lenses build on; implement it to put a
  * lens over something that is not a kernel database. */

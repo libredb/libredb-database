@@ -18,14 +18,14 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1059 | 503 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1063 | 503 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
 | `src/cli/run.ts` | CLI command implementations | 395 | 281 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 502 | 282 |
 | `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
-| `src/adapter/opfs.ts` | Browser OPFS adapter | 96 | 45 |
+| `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 290 | 170 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
 | `src/lens/types.ts` | Shared types | 70 | 16 |
 | `src/browser.ts` | Browser entry / export surface | 175 | 81 |
@@ -33,7 +33,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 49 | 28 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **3645** | **1775** |
+| **Subtotal** | | **3843** | **1900** |
 
 ## Simulation / test-running harness (DST)
 
@@ -43,18 +43,19 @@ ship in the product. Kept separate from the shipped engine.
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
 | `src/sim/simfs.ts` | Simulated file system (fault injection, crash, corruption) | 238 | 128 |
-| `src/sim/workload.ts` | Workload generator | 159 | 88 |
-| `src/sim/dst.ts` | Crash/recovery oracle runner | 201 | 99 |
+| `src/sim/simhandle.ts` | Simulated OPFS sync access handle (power loss, failing calls) | 192 | 119 |
+| `src/sim/workload.ts` | Workload generator | 162 | 91 |
+| `src/sim/dst.ts` | Crash/recovery oracle runner | 291 | 157 |
 | `src/sim/prng.ts` | Deterministic PRNG | 24 | 9 |
-| **Subtotal** | | **622** | **324** |
+| **Subtotal** | | **907** | **504** |
 
 ## Grand total
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 3645 | 1775 |
-| Simulation harness | 622 | 324 |
-| **All production source** | **4267** | **2099** |
+| Shipped engine | 3843 | 1900 |
+| Simulation harness | 907 | 504 |
+| **All production source** | **4750** | **2404** |
 
 ## Shipped size
 
@@ -64,8 +65,8 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 | What | Size | Meaning |
 |---|---:|---|
 | Public entry, bundled | **5.77 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~60 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~184 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| npm tarball | ~64 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~201 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6 kB** budget (and the browser entry under **5 kB**) as part of

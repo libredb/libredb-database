@@ -17,8 +17,10 @@
  * Like the rest of `src/sim/`, this is TEST HARNESS code: it is excluded from
  * the package build (tsconfig.build.json) and never ships on npm.
  */
+import { opfsFileSystem } from "../adapter/opfs.ts";
 import { open } from "../core.ts";
 import { SimFS } from "./simfs.ts";
+import { SimHandle } from "./simhandle.ts";
 import {
   dump,
   generateWorkload,
@@ -187,6 +189,94 @@ export function runCompaction(seed: number, cutAfter: number): CompactionResult 
   const recovered = dump(open({ path: WAL_PATH, fs }));
   const replaced = fs.durableBytes(WAL_PATH).length < before;
   return { recovered, expected: modelAfter(steps), finished, replaced };
+}
+
+/** `log` as v0.1.x wrote it: no file header, no checksum of a record's length. */
+function headerless(log: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  for (let at = 8; at < log.length;) {
+    const end = at + 12 + new DataView(log.buffer).getUint32(at);
+    out.push(...log.subarray(at, at + 4), ...log.subarray(at + 8, end));
+    at = end;
+  }
+  return Uint8Array.from(out);
+}
+
+/** A log for an OPFS run to compact. */
+export interface LogToCompact {
+  readonly log: Uint8Array;
+  /** What the log holds. */
+  readonly holds: Map<string, string>;
+  /** For {@link SimHandle}. A headerless file gets a header of eight bytes at
+   * once, where in any other one byte changes. It relies on the disk not to part
+   * them, as they are in the file's first sector. */
+  readonly sector: number;
+}
+
+/**
+ * The log that a seed's OPFS runs compact. The seeds take turns: one that was
+ * written over and over, one that is shorter than what compaction makes of it
+ * (many keys in one transaction, which then get a record each), and a headerless
+ * one.
+ */
+export function logToCompact(seed: number): LogToCompact {
+  const fs = new SimFS(seed);
+  const manyAtOnce = { steps: 1, keys: 1000, maxOps: 100, abortRate: 0 };
+  const steps = generateWorkload(seed, seed % 3 === 1 ? manyAtOnce : { steps: 40 });
+  runWorkload(open({ path: WAL_PATH, fs }), steps);
+  const log = fs.durableBytes(WAL_PATH);
+  const old = seed % 3 === 2;
+  return { log: old ? headerless(log) : log, holds: modelAfter(steps), sector: old ? 8 : 1 };
+}
+
+/** What a compaction on OPFS and the next open left behind, with the power gone
+ * in the middle of both. */
+export interface OpfsCompactionResult {
+  readonly recovered: Map<string, string>;
+  readonly expected: Map<string, string>;
+  /** False when the power went before the compaction was over. */
+  readonly finished: boolean;
+  /** False when it went again before the next open was over. */
+  readonly reopened: boolean;
+  /** What the first crash left, before anything opened it. */
+  readonly crashed: Uint8Array;
+}
+
+/**
+ * {@link runCompaction} for the OPFS adapter, which replaces the log inside the
+ * one file it has. The power goes in the middle of the call on the handle after
+ * `cutAfter` others, and again after `cutAgainAfter` calls of the open that
+ * follows, because that one may have a compaction to finish. `from` is only for
+ * a caller that has the seed's log already.
+ */
+export function runOpfsCompaction(
+  seed: number,
+  cutAfter: number,
+  cutAgainAfter: number,
+  from = logToCompact(seed),
+): OpfsCompactionResult {
+  const handle = new SimHandle(seed, from.log, from.sector);
+  const openIt = () => open({ path: WAL_PATH, fs: opfsFileSystem(handle) });
+
+  /** True when `step` was over before the power went. Then the crash. */
+  const survives = (calls: number, step: () => void): boolean => {
+    handle.cutPowerAfter(calls);
+    let over = true;
+    try {
+      step();
+    } catch (error) {
+      if (!String(error).includes("the power went")) throw error;
+      over = false;
+    }
+    handle.crash();
+    return over;
+  };
+
+  const db = openIt();
+  const finished = survives(cutAfter, () => db.compact());
+  const crashed = handle.bytes();
+  const reopened = survives(cutAgainAfter, openIt);
+  return { recovered: dump(openIt()), expected: from.holds, finished, reopened, crashed };
 }
 
 /** Render a string map as a stable, sorted `{k=v, ...}` for failure messages. */

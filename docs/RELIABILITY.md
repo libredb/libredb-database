@@ -27,7 +27,7 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   tail. Without the latch, later "successful" commits would sit behind the torn record and be
   silently destroyed by the next recovery. What no reopen can see is a failed commit that reads back
   whole. After an error of the disk itself, call `compact()` once the database is open again: it
-  writes everything anew, to another file.
+  writes everything anew, and on Node to another file.
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic
@@ -74,6 +74,13 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   the next compaction replaces it, and deleting it is always safe. A log that something else replaced
   while the database was open (a restored backup, a sync tool) is not overwritten: `compact()`
   refuses.
+- **Nor does it in the browser, where one file cannot replace another.** On OPFS the new log is
+  written behind the old one in the same file, copied over it, and the rest is cut off. Every step is
+  flushed before the next one begins, so a crash at any moment leaves one of the two logs complete,
+  and the next `open()` finishes what was begun. From the moment the new log counts until the old one
+  is gone, the header carries a mark that makes every other reader (Node, the CLI, earlier versions
+  from 0.2 on) refuse the file with `code: "UNSUPPORTED_VERSION"` instead of misreading it. If a step
+  fails, it ends as above: with the old log and an error, or latched until the next open.
 - **A short read is an IO fault, not missing data.** If the filesystem returns fewer bytes than the
   file holds, recovery throws (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail
   and truncating committed transactions.
@@ -82,7 +89,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),
   new-file entry durability is the OS's best effort.
 - **In the browser (OPFS), the durability point is `flush()`**, which may be weaker than a POSIX
-  `fsync` against power loss — see [`BROWSER.md`](./BROWSER.md).
+  `fsync` against power loss — see [`BROWSER.md`](./BROWSER.md). Compaction there also counts on it to
+  keep its steps in order. A crash of the tab or the browser cannot change that order. A power cut in
+  the middle of a compaction can, where `flush()` does not reach the disk itself, and may then damage
+  the file.
 
 ## How it works
 
@@ -108,6 +118,12 @@ Compaction is the one operation that replaces the log instead of appending to it
 exhaustively rather than at one seeded point: for every seed, power is lost in the middle of each
 write the rewrite does, one run per write, and what reopens must be exactly the committed state.
 
+On OPFS it even writes over the old log, below the seam that `SimFS` stands in for. So there the real
+adapter runs on a simulated sync access handle, whose crash decides for every call since the last
+flush whether it got to the disk, in part or not at all. Power is lost in each call of the compaction
+and again in each call of the open that follows. Every call is also made to fail, alone and together
+with those that would clean up after it, and a commit after that has to survive the next power loss.
+
 ## Running it
 
 The DST suite runs as part of the normal gate:
@@ -122,6 +138,7 @@ Run a longer soak by raising the seed count (and optionally the base seed):
 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_SEEDS=5000 bun test src/sim/compact.test.ts   # the same for compaction
+LIBREDB_DST_SEEDS=5000 bun test src/sim/opfs.test.ts      # and for compaction on OPFS
 ```
 
 ## Replaying a failure
