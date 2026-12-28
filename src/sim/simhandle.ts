@@ -17,6 +17,9 @@
  *
  * A flush that FAILS is worse than one that never ran, as in SimFS: what the
  * disk did not take is given up, but reads back until the crash.
+ *
+ * A write that fails throws, as in Chromium and Safari, or when the handle is
+ * `quiet` returns a number that is wrong, as in Firefox.
  */
 import type { SyncAccessHandle } from "../adapter/opfs.ts";
 import { mulberry32 } from "./prng.ts";
@@ -56,6 +59,11 @@ export class SimHandle implements SyncAccessHandle {
   private faults: number[] = [];
   /** Reads left before one that finds nothing. */
   private readsLeft = Infinity;
+  /** Reads left before those that fail, and how many do. */
+  private readsBeforeFault = Infinity;
+  private readFaults = 0;
+  /** Whether a write that fails throws nothing. A cut or a flush always throws. */
+  quiet = false;
   /** Which part of a write gets to the disk when only a part does: any, or the
    * beginning, which is what the kernel takes for granted of a commit's. */
   tears: "anywhere" | "at the end" = "anywhere";
@@ -80,6 +88,14 @@ export class SimHandle implements SyncAccessHandle {
     if (this.readsLeft-- === 0) return 0;
     const at = options?.at ?? 0;
     const found = this.file.subarray(at, at + buffer.length);
+    if (this.readsBeforeFault > 0) {
+      this.readsBeforeFault--;
+    } else if (this.readFaults > 0) {
+      this.readFaults--;
+      const came = Math.floor(this.random() * found.length);
+      buffer.set(found.subarray(0, came));
+      return this.claimed(came, buffer.length);
+    }
     buffer.set(found);
     return found.length;
   }
@@ -88,9 +104,13 @@ export class SimHandle implements SyncAccessHandle {
     const cut = this.powerFails();
     const whole = { at: options?.at ?? 0, bytes: buffer.slice(), from: 0, to: buffer.length };
     if (this.nextFails()) {
-      const { to } = this.torn(whole); // it got as far as this
-      this.change({ ...whole, bytes: whole.bytes.subarray(0, to), to });
-      throw new Error("simhandle: injected fault");
+      const to = this.quiet && this.random() < 0.5 ? 0 : this.torn(whole).to; // it got as far as this
+      if (to > 0 || !this.quiet) this.change({ ...whole, bytes: whole.bytes.subarray(0, to), to });
+      if (!this.quiet) throw new Error("simhandle: injected fault");
+      // Never exactly what was asked. Over the same bytes, after a flush that failed, such a write looks in every way
+      // like one that worked, and if the power goes then, nothing could have told.
+      const claimed = this.claimed(to, buffer.length);
+      return claimed === buffer.length ? claimed + 1 : claimed;
     }
     this.change(whole);
     if (cut) throw new Error("simhandle: the power went");
@@ -142,6 +162,13 @@ export class SimHandle implements SyncAccessHandle {
     this.readsLeft = reads;
   }
 
+  /** Let `reads` more reads complete and have the `times` after them fail as in
+   * Firefox: each brings a part, throws nothing and returns more than that. */
+  failReadsAfter(reads: number, times: number): void {
+    this.readsBeforeFault = reads;
+    this.readFaults = times;
+  }
+
   /**
    * The crash: settle each change in doubt, and bring the power back. It got to
    * the disk, or it did not, or a part of a write did, and the file may already
@@ -158,6 +185,13 @@ export class SimHandle implements SyncAccessHandle {
     this.inDoubt = [];
     this.file = this.disk;
     this.callsLeft = Infinity;
+  }
+
+  /** What a call returns that did `done` bytes of `asked` and then failed: that,
+   * and a number on top which is large, or small, or no more than was asked. */
+  private claimed(done: number, asked: number): number {
+    const most = [1, 8, asked][Math.floor(this.random() * 3)] as number;
+    return done + (most === 1 ? 30_698 : 1 + Math.floor(this.random() * most));
   }
 
   /** A write of which only a part gets to the disk. */

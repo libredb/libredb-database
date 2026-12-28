@@ -111,6 +111,15 @@ test("whatever a crash leaves of the first thing an OPFS compaction writes, the 
   }
 });
 
+/** Whether a call that was made to fail is what `error` comes from: the handle threw, or the adapter found it out. */
+const isFault = (error: unknown): boolean =>
+  [error, (error as Error).cause].some(
+    (e) =>
+      String(e).includes("injected fault") ||
+      (e instanceof LibreDbError && ["INCOMPLETE_READ", "INCOMPLETE_WRITE"].includes(e.code)),
+  );
+const isLatched = (error: unknown): boolean => error instanceof LibreDbError && error.code === "FAILED";
+
 /** How a compaction with failing calls ended, and what came of the commit after
  * it. */
 interface FaultResult {
@@ -126,7 +135,8 @@ const NEXT_COMMIT: WorkloadStep[] = [{ ops: [{ kind: "set", key: "k0", value: "t
 
 /**
  * Compact with every call failing that comes after one of `faults` others, and
- * again after a failure if there are `tries` left. Then go on as an application
+ * again after a failure if there are `tries` left. When `quiet`, a write that
+ * fails throws nothing. Then go on as an application
  * would: if the database asks for it, close it and open it again until that
  * works, which the faults may reach into, and commit. The power goes after
  * `cutAfter` calls of that.
@@ -134,16 +144,17 @@ const NEXT_COMMIT: WorkloadStep[] = [{ ops: [{ kind: "set", key: "k0", value: "t
 function compactWithFaults(
   seed: number,
   from: LogToCompact,
-  { faults, tries }: { faults: number[]; tries: number },
+  { faults, tries, quiet }: { faults: number[]; tries: number; quiet: boolean },
   cutAfter: number,
 ): FaultResult {
   const handle = new SimHandle(seed + cutAfter, from.log, from.sector);
+  handle.quiet = quiet;
   /** What `step` failed with, when that was a fault. */
   const faultIn = (step: () => void): unknown => {
     try {
       step();
     } catch (error) {
-      if (String(error).includes("injected fault")) return error;
+      if (isFault(error)) return error;
       throw error;
     }
     return undefined;
@@ -153,8 +164,8 @@ function compactWithFaults(
   handle.failAfter(...faults);
   let fault: unknown;
   do fault = faultIn(() => db.compact());
-  while (--tries > 0 && fault !== undefined && !(fault instanceof LibreDbError));
-  const latched = fault instanceof LibreDbError;
+  while (--tries > 0 && fault !== undefined && !isLatched(fault));
+  const latched = isLatched(fault);
 
   handle.tears = "at the end"; // now for a commit, of which the kernel takes that for granted
   handle.cutPowerAfter(cutAfter);
@@ -182,6 +193,7 @@ test(
     const seen = new Set<string>();
     for (let seed = SEED_BASE; seed < SEED_BASE + FAULT_SEEDS; seed++) {
       const from = logToCompact(seed);
+      const hows = seed % 2 === 0 ? [false, true] : [false]; // quiet or not, and quiet for half of the seeds
       const withTheCommit = new Map(from.holds).set("k0", "the next commit");
       for (let fault = 0, failed = true; failed; fault++) {
         failed = false;
@@ -191,9 +203,9 @@ test(
           ...[1, 2, 3, 4].map((behind) => ({ faults: [fault, fault + behind], tries: 1 })),
           // The clean-up fails in its flush, and so does the next compaction, before it did anything.
           { faults: [fault, fault + 2, fault + 4], tries: 2 },
-        ]) {
+        ].flatMap((faults) => hows.map((quiet) => ({ ...faults, quiet })))) {
           for (let cutAfter = 0, over = false; !over; cutAfter++) {
-            const run = `seed ${seed}, ${how.tries} tries, faults after ${how.faults.join(", ")}, power gone after ${cutAfter}`;
+            const run = `seed ${seed}, ${how.quiet ? "quiet" : "loud"}, ${how.tries} tries, faults after ${how.faults.join(", ")}, power gone after ${cutAfter}`;
             const result = named(run, () => compactWithFaults(seed, from, how, cutAfter));
             const { compaction, committed, recovered } = result;
             const survived = mapEqual(recovered, withTheCommit) || (!committed && mapEqual(recovered, from.holds));
@@ -211,23 +223,27 @@ test(
 );
 
 /** How often a run in any order came to what it is there for. */
-type Encounters = Record<"compacted" | "fault" | "latched" | "power", number>;
+type Encounters = Record<"compacted" | "fault" | "read" | "refused" | "latched" | "power", number>;
 
 /**
  * Commit, compact, close and open in a random order, with calls failing and the
  * power going at random, also several times before the database is open again.
- * Every open must find what was acknowledged. No call fails in a commit: what is
- * left if the disk refuses that and then to take it back is the kernel's affair.
+ * Every open must find what was acknowledged. When `quiet`, a write that fails
+ * throws nothing, and reads fail too. Then one call of a commit may fail as well,
+ * and the commit must be gone: what is left if the disk also refuses to take it
+ * back is the kernel's affair.
  */
-function anyOrder(seed: number, seen: Encounters): void {
+function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
   const random = mulberry32(seed);
   const upTo = (n: number): number => Math.floor(random() * n);
   const { log, holds, sector } = logToCompact(seed);
   const handle = new SimHandle(seed, log, sector);
+  handle.quiet = quiet;
   const steps = generateWorkload(seed, { steps: 20 });
   let state = holds;
   let committing: Map<string, string> | undefined; // what a commit that the power cut short may have made of it
   let db: Database | undefined;
+  let powerToGo = false; // whether a call is set up for it
 
   const goOn = (): void => {
     if (db === undefined) {
@@ -246,7 +262,8 @@ function anyOrder(seed: number, seen: Encounters): void {
       db.close();
       db = undefined;
     } else {
-      handle.failAfter();
+      handle.failAfter(...(quiet && !powerToGo && upTo(4) === 0 ? [upTo(3)] : []));
+      handle.failReadsAfter(0, 0);
       handle.tears = "at the end";
       committing = modelAfter(steps.slice(0, 1), state);
       runWorkload(db, steps.slice(0, 1));
@@ -258,19 +275,28 @@ function anyOrder(seed: number, seen: Encounters): void {
 
   while (steps.length > 0) {
     handle.tears = "anywhere";
-    if (upTo(6) === 0) handle.cutPowerAfter(upTo(30));
+    if (upTo(6) === 0) {
+      handle.cutPowerAfter(upTo(30));
+      powerToGo = true;
+    }
     if (upTo(6) === 0) handle.failAfter(upTo(20), upTo(20));
+    if (quiet && upTo(6) === 0) handle.failReadsAfter(upTo(10), 1 + upTo(3));
     try {
       goOn();
     } catch (error) {
       if (String(error).includes("power")) {
         seen.power++;
         handle.crash();
+        powerToGo = false;
         db = undefined;
-      } else if (!String(error).includes("injected fault")) {
-        throw error;
-      } else if (error instanceof LibreDbError) {
+        continue;
+      }
+      if (!isFault(error)) throw error;
+      if (String(error).includes("OPFS read")) seen.read++;
+      if (isLatched(error)) {
         seen.latched++;
+        if (committing !== undefined) seen.refused++;
+        committing = undefined; // the next open must find nothing of it
         db?.close();
         db = undefined;
       } else {
@@ -283,9 +309,9 @@ function anyOrder(seed: number, seen: Encounters): void {
 test(
   `commits, OPFS compactions, faults and crashes in any order lose no acknowledged commit (${SEED_COUNT * 8} seeds)`,
   () => {
-    const seen: Encounters = { compacted: 0, fault: 0, latched: 0, power: 0 };
+    const seen: Encounters = { compacted: 0, fault: 0, read: 0, refused: 0, latched: 0, power: 0 };
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT * 8; seed++)
-      named(`seed ${seed}`, () => anyOrder(seed, seen));
+      for (const quiet of [false, true]) named(`seed ${seed}, quiet: ${quiet}`, () => anyOrder(seed, quiet, seen));
     expect(Math.min(...Object.values(seen))).toBeGreaterThan(SEED_COUNT);
   },
   Math.max(5_000, SEED_COUNT * 400),

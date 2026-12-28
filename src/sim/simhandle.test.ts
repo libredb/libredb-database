@@ -119,6 +119,48 @@ test("a call fails on command, with some of its work done, and the others do not
   expect([...seen].sort()).toEqual(["1 1", "1 1 3", "2 1", "2 1 3", "2 2", "2 2 3"]);
 });
 
+test("a quiet handle throws nothing for a write that fails, and returns more than it took, never what was asked", () => {
+  const seen = new Set<string>();
+  const claims = new Set<number>();
+  for (let seed = 0; seed < 2000; seed++) {
+    const handle = new SimHandle(seed, bytes(1, 1));
+    handle.quiet = true;
+    handle.failAfter(0, 2, 3);
+    const claimed = handle.write(bytes(2, 3, 4), { at: 3 }); // behind a gap, which shows whether it did anything
+    const took = Math.max(0, handle.getSize() - 3);
+    expect(claimed).toBeGreaterThan(took);
+    expect(claimed).not.toBe(3);
+    claims.add(claimed - took);
+    seen.add(text(handle));
+    expect(handle.write(bytes(5))).toBe(1);
+    expect(() => handle.flush()).toThrow("simhandle: injected fault");
+    expect(() => handle.truncate(2)).toThrow("simhandle: injected fault");
+  }
+  expect([...seen].sort()).toEqual(["1 1", "1 1 0 2", "1 1 0 2 3", "1 1 0 2 3 4"]);
+  expect([...claims].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 30_698]);
+});
+
+test("reads fail on command, each with a part of the bytes and a count that says more", () => {
+  const brought = new Set<string>();
+  const claims = new Set<number>();
+  for (let seed = 0; seed < 2000; seed++) {
+    const handle = new SimHandle(seed, bytes(1, 2, 3));
+    handle.failReadsAfter(1, 2);
+    const reads = [0, 0, 0, 0].map(() => {
+      const buffer = new Uint8Array(3);
+      return { count: handle.read(buffer), came: buffer.filter((byte) => byte > 0).length, found: buffer.join(" ") };
+    });
+    for (const nth of [0, 3]) expect(reads[nth]).toEqual({ count: 3, came: 3, found: "1 2 3" });
+    for (const { count, came, found } of reads.slice(1, 3)) {
+      expect(count).toBeGreaterThan(came);
+      brought.add(found);
+      claims.add(count);
+    }
+  }
+  expect([...brought].sort()).toEqual(["0 0 0", "1 0 0", "1 2 0"]);
+  expect([...claims].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 30_698, 30_699, 30_700]);
+});
+
 test("no later flush brings to the disk what a failed one gave up, though it reads back", () => {
   const seen = outcomes((handle) => {
     handle.write(bytes(2, 3), { at: 3 });

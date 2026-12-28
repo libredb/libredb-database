@@ -8,7 +8,7 @@
  * the adapter against an in-memory fake that mimics a FileSystemSyncAccessHandle,
  * proving the mapping and full crash/reopen durability without a real browser.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { type Database, LibreDbError, open, type RewriteFile } from "../core.ts";
 import { opfsFileSystem, type SyncAccessHandle } from "./opfs.ts";
@@ -103,8 +103,12 @@ test("append loops until every byte is written, even on a short write", () => {
 });
 
 /** A handle on a file that cannot get longer than `backing.room`. Like Firefox's it throws nothing then: write() takes
- * what fits, and says how much that was. A caller that goes on asking is stopped, so that its test fails and ends. */
-const crampedHandle = (backing: { bytes: Uint8Array; room: number }): SyncAccessHandle => {
+ * what fits, and returns how much that was, and a number on top. For a used up quota that number is 0. A caller that
+ * goes on asking is stopped, so that its test fails and ends. */
+const crampedHandle = (
+  backing: { bytes: Uint8Array; room: number },
+  onTop: (missing: number) => number = () => 0,
+): SyncAccessHandle => {
   const real = fakeHandle(backing);
   let refused = 0;
   return {
@@ -112,43 +116,133 @@ const crampedHandle = (backing: { bytes: Uint8Array; room: number }): SyncAccess
     write(buffer, options) {
       const fits = Math.max(0, Math.min(buffer.length, backing.room - (options?.at ?? 0)));
       if (fits === 0 && ++refused === 10) throw new Error("still asked for more");
-      return fits === 0 ? 0 : real.write(buffer.subarray(0, fits), options);
+      if (fits > 0) real.write(buffer.subarray(0, fits), options);
+      return fits === buffer.length ? fits : fits + onTop(buffer.length - fits);
     },
   };
 };
 
-test("a commit that finds no room fails, though the browser throws nothing", () => {
-  for (const left of [5, 0]) {
-    const backing = { ...makeBacking(), room: Infinity };
-    const db = open({ path: "db", fs: opfsFileSystem(crampedHandle(backing)) });
-    db.transact((tx) => tx.set(bytes(1), bytes(10)));
-    const before = backing.bytes.slice();
-    const record = before.length - 8; // all but the file's header, and the next one is as long
-    backing.room = before.length + left;
+test("a commit that finds no room fails, though the browser throws nothing, whatever it returns", () => {
+  const onTop = { one: () => 1, more: () => 30_698, all: (missing: number) => missing, quota: () => 0 };
+  for (const [name, number] of Object.entries(onTop)) {
+    for (const size of [1, 100_000]) {
+      for (const left of [5, 0]) {
+        const run = `${name}, a value of ${size} bytes, room for ${left}`;
+        const backing = { ...makeBacking(), room: Infinity };
+        const db = open({ path: "db", fs: opfsFileSystem(crampedHandle(backing, number)) });
+        db.transact((tx) => tx.set(bytes(1), bytes(10)));
+        const before = backing.bytes.slice();
+        const record = before.length - 8 - 1 + size; // as the first one, which is all but the file's header
+        backing.room = before.length + left;
 
-    let failure: unknown;
-    try {
-      db.transact((tx) => tx.set(bytes(2), bytes(20)));
-    } catch (error) {
-      failure = error;
+        let failure: unknown;
+        try {
+          db.transact((tx) => tx.set(bytes(2), new Uint8Array(size).fill(20)));
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, run).toBeInstanceOf(LibreDbError);
+        const { code, cause } = failure as LibreDbError;
+        expect(code, run).toBe("FAILED");
+        expect(cause, run).toBeInstanceOf(LibreDbError);
+        expect(cause, run).toMatchObject({
+          code: "INCOMPLETE_WRITE",
+          message: `libredb: OPFS write of ${record} bytes at offset ${before.length} is incomplete`,
+        });
+        expect(() => db.transact((tx) => tx.get(bytes(1)))).toThrow(expect.objectContaining({ code: "FAILED" }));
+        expect(backing.bytes, run).toEqual(before);
+        db.close();
+
+        let recovered = 0;
+        const fs = opfsFileSystem(crampedHandle(backing));
+        const reopened = open({ path: "db", fs, onRecovery: () => recovered++ });
+        expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
+        expect(recovered).toBe(0);
+        reopened.close();
+      }
     }
-    expect(failure).toBeInstanceOf(LibreDbError);
-    const { code, cause } = failure as LibreDbError;
-    expect(code).toBe("FAILED");
-    expect(cause).toBeInstanceOf(LibreDbError);
-    expect(cause).toMatchObject({
-      code: "INCOMPLETE_WRITE",
-      message: `libredb: OPFS write took ${left} of ${record} bytes`,
-    });
-    expect(() => db.transact((tx) => tx.get(bytes(1)))).toThrow(expect.objectContaining({ code: "FAILED" }));
-    expect(backing.bytes).toEqual(before);
-    db.close();
+  }
+});
 
-    let recovered = 0;
-    const fs = opfsFileSystem(crampedHandle(backing));
-    const reopened = open({ path: "db", fs, onRecovery: () => recovered++ });
-    expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
-    expect(recovered).toBe(0);
+/** A handle on `backing` that can read no byte from `end` on, for the first `times` reads that want one. Like Firefox's
+ * it throws nothing then, and returns what `claim` makes of what came and what was asked for. */
+const unreadableFrom = (
+  backing: { bytes: Uint8Array },
+  end: number,
+  claim: (came: number, asked: number) => number,
+  times = Infinity,
+): SyncAccessHandle => {
+  const real = fakeHandle(backing);
+  return {
+    ...real,
+    read(buffer, options) {
+      const came = Math.max(0, end - (options?.at ?? 0));
+      if (came >= buffer.length || times-- <= 0) return real.read(buffer, options);
+      if (came > 0) real.read(buffer.subarray(0, came), options);
+      return claim(came, buffer.length);
+    },
+  };
+};
+
+const CLAIMS = [
+  (_came: number, asked: number): number => asked,
+  (_came: number, asked: number): number => asked + 30_698,
+  (came: number): number => came + 1,
+];
+
+/** The file of a few small commits, to key 0 and up. */
+const small = (commits: number): Uint8Array => {
+  const backing = makeBacking();
+  const db = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
+  for (let i = 0; i < commits; i++) db.transact((tx) => tx.set(bytes(i), bytes(i, 0)));
+  db.close();
+  return backing.bytes;
+};
+
+test("a read that fails is never the end of the log, though the browser says that all of it came", () => {
+  const file = small(5);
+  for (const claim of CLAIMS) {
+    for (let end = 0; end < file.length; end++) {
+      const backing: { bytes: Uint8Array } = { bytes: file.slice() };
+      const fs = opfsFileSystem(unreadableFrom(backing, end, claim));
+      expect(() => open({ path: "db", fs }), `${claim}, nothing from ${end} on`).toThrow(
+        expect.objectContaining({ code: "INCOMPLETE_READ" }),
+      );
+      expect(backing.bytes).toEqual(file);
+    }
+  }
+});
+
+test("a read that fails once is made again, and everything is there", () => {
+  const file = small(5);
+  for (const claim of CLAIMS) {
+    for (let end = 0; end < file.length; end++) {
+      const backing: { bytes: Uint8Array } = { bytes: file.slice() };
+      const db = open({ path: "db", fs: opfsFileSystem(unreadableFrom(backing, end, claim, 1)) });
+      const found = db.transact((tx) => [0, 1, 2, 3, 4].map((i) => tx.get(bytes(i))));
+      expect(found, `${claim}, nothing from ${end} on`).toEqual([0, 1, 2, 3, 4].map((i) => bytes(i, 0)));
+      expect(backing.bytes).toEqual(file);
+      db.close();
+    }
+  }
+});
+
+test("a healthy file is read right whatever it holds, and however little a call brings", () => {
+  const values = [() => 0, () => 1, (i: number) => i % 2, (i: number) => (i >> 1) % 2].map((byte) =>
+    Uint8Array.from({ length: 50 }, (_, i) => byte(i)),
+  );
+  const backing = makeBacking();
+  const db = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
+  values.forEach((value, i) => db.transact((tx) => tx.set(bytes(i), value)));
+  db.close();
+  const real = fakeHandle(backing);
+  for (const most of [1, 7, Infinity]) {
+    const read: SyncAccessHandle["read"] = (buffer, options) => real.read(buffer.subarray(0, most), options);
+    const reopened = open({ path: "db", fs: opfsFileSystem({ ...real, read }) });
+    expect(
+      reopened.transact((tx) => values.map((_, i) => tx.get(bytes(i)))),
+      `${most} at once`,
+    ).toEqual(values);
     reopened.close();
   }
 });
@@ -156,20 +250,53 @@ test("a commit that finds no room fails, though the browser throws nothing", () 
 test("no call reads or writes as much at once as a browser refuses", () => {
   // Chrome refuses 2 GiB - 1 already, Firefox 2 GiB. The arrays cost no memory, since nothing is written to them.
   const large = new Uint8Array(2 ** 31 + 5);
-  /** A call that does all it is asked for, and has to go on where the last one ended. */
-  const inOrder = (): SyncAccessHandle["write"] => {
+  let size = 0;
+  /** A call that does all it is asked for, as `done` shows, and has to go on where the last one ended. */
+  const inOrder = (done: (buffer: Uint8Array) => void): SyncAccessHandle["write"] => {
     let next = 0;
     return (buffer, options) => {
       expect(buffer.length).toBeLessThan(2 ** 31 - 1);
       expect(options?.at).toBe(next);
       next += buffer.length;
+      done(buffer);
       return buffer.length;
     };
   };
-  const log = opfsFileSystem({ ...fakeHandle(makeBacking()), read: inOrder(), write: inOrder() }).open("db");
+  const log = opfsFileSystem({
+    ...fakeHandle(makeBacking()),
+    getSize: () => size,
+    read: inOrder((buffer) => (buffer[buffer.length - 1] = 1)),
+    write: inOrder((buffer) => (size += buffer.length)),
+  }).open("db");
   log.append(large);
   expect(log.size()).toBe(large.length);
   expect(log.read(0, large.length).length).toBe(large.length);
+});
+
+test("a read that fails is noticed also behind the first piece of a long one", () => {
+  const PIECE = 2 ** 30;
+  const size = PIECE + 8;
+  const log = opfsFileSystem({
+    ...fakeHandle(makeBacking()),
+    getSize: () => size,
+    read(buffer, options) {
+      // The first piece is there and ends in a zero, so it is read twice. Of the rest nothing comes.
+      if (options?.at === 0) buffer[buffer.length - 1] = 0;
+      return buffer.length;
+    },
+  });
+  // To fill all of that would take 1 GiB of memory. Only the last byte of what is filled matters here.
+  const lastOnly = spyOn(Uint8Array.prototype, "fill").mockImplementation(function (this: Uint8Array, value) {
+    this[this.length - 1] = value;
+    return this;
+  });
+  try {
+    const file = log.open("db");
+    expect(() => file.read(0, size)).toThrow(`OPFS read returned ${PIECE} of ${size} bytes`);
+    expect(lastOnly).toHaveBeenCalledTimes(3); // with the one for the file's header
+  } finally {
+    lastOnly.mockRestore();
+  }
 });
 
 test("recovery truncates a torn tail through the handle", () => {
@@ -437,7 +564,7 @@ test("a new log too long to be dropped if a crash comes is refused, and the old 
     const nothingKept: SyncAccessHandle = {
       ...fakeHandle(makeBacking()),
       getSize: () => size,
-      read: (buffer) => buffer.length,
+      read: (buffer) => buffer.fill(1).length, // of the header only
       write: (buffer, options) => ((size = Math.max(size, (options?.at ?? 0) + buffer.length)), buffer.length),
       truncate: (newSize) => (size = newSize),
     };
@@ -520,30 +647,92 @@ test("an interrupted compaction whose new log is not where the file says is refu
   refused(interrupted(log.map((byte, at) => (at === 4 ? 0x80 : byte))));
 });
 
+/** A database that has something to compact, and one whose compaction an open has to finish. */
+const movingTheLog = (): { file: Uint8Array; step: (handle: SyncAccessHandle) => void }[] => {
+  const backing = makeBacking();
+  worn(fakeHandle(backing)).close();
+  const opened = (handle: SyncAccessHandle): Database => open({ path: "db", fs: opfsFileSystem(handle) });
+  return [
+    { file: backing.bytes, step: (handle) => opened(handle).compact() },
+    { file: interrupted(live()), step: opened },
+    { file: backing.bytes, step: opened },
+  ];
+};
+
+const expectAllOfWorn = (backing: { bytes: Uint8Array }, run: string): void => {
+  const db = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
+  const found = db.transact((tx) => [tx.get(text("counter")), tx.get(text("kept"))]);
+  expect(found, run).toEqual([text("99"), text("yes")]);
+  db.close();
+};
+
 test("a read that ends early is an error, never the end of the log that is being moved", () => {
-  /** Run `step` on `file` once for each read it makes, which then finds nothing; what it left must still open. */
-  const everyRead = (file: Uint8Array, step: (handle: SyncAccessHandle) => void): number => {
+  /** Run `step` on `file` once for each read it makes, which then brings half and claims the rest, as do the next ones
+   * unless it fails `once`. What it left must still open. Returns how many reads there are. */
+  const everyRead = ({ file, step }: ReturnType<typeof movingTheLog>[number], once: boolean): number => {
     for (let failing = 0; ; failing++) {
+      const run = `read ${failing}${once ? "" : " and all after it"}`;
       const backing = { bytes: file.slice() };
       const real = fakeHandle(backing);
       let reads = 0;
-      const read: SyncAccessHandle["read"] = (...args) => (reads++ === failing ? 0 : real.read(...args));
+      const read: SyncAccessHandle["read"] = (buffer, options) => {
+        const nth = reads++;
+        if (once ? nth !== failing : nth < failing) return real.read(buffer, options);
+        real.read(buffer.subarray(0, buffer.length / 2), options);
+        return buffer.length;
+      };
+      let failure: unknown;
       try {
         step({ ...real, read });
       } catch (error) {
-        expect(String(error)).toMatch(/read returned 0 of \d+ bytes/);
+        failure = error;
+        expect(String(error), run).toMatch(/OPFS read returned \d+ of \d+ bytes/);
       }
-      const db = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
-      expect(db.transact((tx) => [tx.get(text("counter")), tx.get(text("kept"))])).toEqual([text("99"), text("yes")]);
-      db.close();
+      expectAllOfWorn(backing, run);
       if (reads <= failing) return reads;
+      if (!once) expect(failure, run).toBeDefined();
     }
   };
-  const backing = makeBacking();
-  worn(fakeHandle(backing)).close();
-  const opening = everyRead(backing.bytes, (handle) => open({ path: "db", fs: opfsFileSystem(handle) }));
-  const compacting = everyRead(backing.bytes, (handle) => open({ path: "db", fs: opfsFileSystem(handle) }).compact());
-  const finishing = everyRead(interrupted(live()), (handle) => open({ path: "db", fs: opfsFileSystem(handle) }));
-  // Each reads the header in front, where the new log starts, its header to check it and again, and the rest of it.
-  expect([compacting - opening, finishing - opening]).toEqual([5, 5]);
+  const [compacting, finishing, opening] = movingTheLog().map((what) => {
+    const reads = everyRead(what, true);
+    expect(everyRead(what, false)).toBe(reads);
+    return reads;
+  }) as [number, number, number];
+  // What ends in a zero is read twice, as every header is. Both read the header in front before it is written once more
+  // as it is, and what was written over it all three times: 8. Where the new log starts: 1, its header to check it and
+  // again: 4, the rest of it and that in its place: 4, the fence behind it: 1. The live log itself ends in a zero too.
+  expect([compacting - opening, finishing - opening]).toEqual([18, 18 + 1]);
+});
+
+test("a write that takes nothing is an error, also where it goes over the log and its count is right", () => {
+  const claims = { "all of it": 0, more: 30_698, less: -1 };
+  for (const { file, step } of movingTheLog().slice(0, 2)) {
+    for (const [claim, onTop] of Object.entries(claims)) {
+      let writes = 0;
+      for (let failing = 0; failing <= writes; failing++) {
+        const run = `write ${failing} claims ${claim}`;
+        const backing = { bytes: file.slice() };
+        const real = fakeHandle(backing);
+        let noticeable = false;
+        writes = 0;
+        const write: SyncAccessHandle["write"] = (buffer, options) => {
+          if (writes++ !== failing) return real.write(buffer, options);
+          const at = options?.at ?? 0;
+          // The header is written once more as it is. If that takes nothing and says all, nothing is missing.
+          noticeable = onTop !== 0 || Buffer.compare(backing.bytes.subarray(at, at + buffer.length), buffer) !== 0;
+          return buffer.length + onTop;
+        };
+        let failure: unknown;
+        try {
+          step({ ...real, write });
+        } catch (error) {
+          failure = error;
+        }
+        if (noticeable) expect(String(failure), run).toMatch(/OPFS write of \d+ bytes at offset \d+ is incomplete/);
+        else expect(failure, run).toBeUndefined();
+        expectAllOfWorn(backing, run);
+      }
+      expect(writes).toBeGreaterThan(4);
+    }
+  }
 });
