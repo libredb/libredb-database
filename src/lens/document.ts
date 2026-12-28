@@ -14,9 +14,17 @@
 import { result, type Result, type WriteResult } from "./types.ts";
 import { matcher, type Predicate } from "../query/match.ts";
 import { prefixRange } from "../query/range.ts";
-import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument, textFrom } from "./catalog.ts";
+import {
+  assertUserName,
+  assertWellFormedText,
+  type CatalogEntry,
+  entryAt,
+  type IndexDefinition,
+  textFrom,
+  writeEntry,
+} from "./catalog.ts";
 import type { Store } from "../adapter/store.ts";
-import { LibreDbError } from "../core.ts";
+import { LibreDbError, type Transaction } from "../core.ts";
 
 /**
  * Any value JSON can represent: the closure of the primitives under arrays and
@@ -142,43 +150,29 @@ export function doc(store: Store, collection: string): DocCollection {
   // A collection name may not intrude on the reserved catalog namespace and
   // must be isolatable in the key layout — reject it before any key is derived.
   assertUserName(collection);
-  // The relational-kind guard runs INSIDE each operation's own transaction
-  // (lazily, memoized after the first pass) rather than here: a construction-
-  // time check would need a transaction of its own, which would break the
-  // established pattern of building a handle inside a transact() body.
-  let checked = false;
-  const ensure = (read: (key: Uint8Array) => Uint8Array | undefined): void => {
-    if (checked) return;
-    const kind = catalogKindAt(read, collection);
-    if (kind === "relational") {
+  // Asked inside each operation's own transaction rather than here: a check at
+  // construction would need a transaction of its own, and handles are built inside
+  // transact() bodies too. Asked every time, because a later table() can take a name
+  // that nobody had used yet.
+  return collectionHandle(store, collection, (entry) => {
+    if (entry?.kind === "relational") {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
         `${JSON.stringify(collection)} is a relational table; use table() instead of doc()`,
       );
     }
-    // Memoize ONLY the settled state. Once cataloged as a document collection
-    // the name can never become relational (recordRelational refuses a name of
-    // another kind), so the check is done for good. An UNCATALOGED name must
-    // keep re-checking: a later table() could catalog it as relational, and a
-    // handle whose guard went quiet on a stale "uncataloged" answer would
-    // write around that table's schema validation.
-    if (kind === "document") checked = true;
-  };
-  return collectionHandle(store, collection, ensure);
+  });
 }
 
 /**
- * The unguarded collection builder behind {@link doc}. The relational lens uses
- * it directly: a table IS this handle plus schema validation, so the "is this
- * name relational?" guard that protects doc() callers must not apply there.
- * `ensure` (when given) runs at the start of every operation's transaction —
- * doc() uses it to refuse a relational table's name without needing its own
- * transaction at construction time.
+ * The collection builder behind {@link doc} and the relational lens: a table IS this
+ * handle plus schema validation. `guard` sees what the catalog says of the collection
+ * at the start of every operation, and throws if the handle is not the one for it.
  */
 export function collectionHandle(
   store: Store,
   collection: string,
-  ensure?: (read: (key: Uint8Array) => Uint8Array | undefined) => void,
+  guard?: (entry: CatalogEntry | undefined) => void,
 ): DocCollection {
   // The byte range covering every `<collection>:` key. prefixRange computes the
   // [start, end) bound on raw bytes so it agrees with the kernel's order, which
@@ -188,28 +182,32 @@ export function collectionHandle(
   const prefix = `${collection}:`;
   const { start, end } = prefixRange(utf8.encode(prefix));
 
-  // The shared collection scan behind both all() and find(): walk the prefix
-  // range in id (byte) order and return the documents `keep` accepts. The thunk
-  // re-runs per iteration, so the Result stays lazy and re-iterable; rows are
-  // materialized inside the transaction because the kernel's getRange is only
-  // valid in the tx body.
-  const scan = (keep: (document: Doc) => boolean): Result<DocEntry> =>
-    result(() =>
-      store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const rows: DocEntry[] = [];
-        for (const entry of tx.getRange(start, end)) {
-          const document = decodeDoc(entry.value);
-          if (keep(document)) {
-            rows.push({
-              id: textFrom(entry.key).slice(prefix.length),
-              doc: document,
-            });
-          }
-        }
-        return rows;
-      }),
-    );
+  const run = <T>(body: (tx: Transaction, indexes: readonly IndexDefinition[], entry?: CatalogEntry) => T): T =>
+    store.transact((tx) => {
+      const entry = entryAt(tx, collection);
+      guard?.(entry);
+      return body(tx, entry?.indexes ?? [], entry);
+    });
+
+  /** The collection's documents in id (byte) order. */
+  function* rows(tx: Transaction): Iterable<DocEntry> {
+    for (const { key, value } of tx.getRange(start, end)) {
+      yield { id: textFrom(key).slice(prefix.length), doc: decodeDoc(value) };
+    }
+  }
+
+  const read = (tx: Transaction, id: string): Doc | undefined => {
+    const bytes = tx.get(keyOf(collection, id));
+    return bytes === undefined ? undefined : decodeDoc(bytes);
+  };
+
+  // Rows are materialized inside the transaction because the kernel's getRange is
+  // only valid in the tx body.
+  const scan = (tx: Transaction, accepts: (document: Doc) => boolean): DocEntry[] => {
+    const found: DocEntry[] = [];
+    for (const row of rows(tx)) if (accepts(row.doc)) found.push(row);
+    return found;
+  };
 
   return {
     put(id, document) {
@@ -217,14 +215,11 @@ export function collectionHandle(
       // encoding — two distinct malformed ids would silently share one key.
       assertWellFormedText(id, "document id");
       const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
-      store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
+      run((tx, indexes, entry) => {
         // Register this collection in the catalog on its first write (DESIGN.md
-        // section 6.3). Idempotent and inside the write's own transaction, so the
-        // registration and the document are durable together. A table's inserts
-        // also reach here, but recordDocument is write-if-absent and the
-        // relational entry already exists, so it never downgrades that entry.
-        recordDocument(tx, collection);
+        // section 6.3), inside the write's own transaction, so the registration and
+        // the document are durable together.
+        if (entry === undefined) writeEntry(tx, collection, { kind: "document" });
         tx.set(keyOf(collection, id), bytes);
       });
       return { changed: 1 };
@@ -235,33 +230,27 @@ export function collectionHandle(
       // stored under "\ufffd" — reading (and below, deleting) someone else's
       // document instead of failing loudly.
       assertWellFormedText(id, "document id");
-      return store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const bytes = tx.get(keyOf(collection, id));
-        return bytes === undefined ? undefined : decodeDoc(bytes);
-      });
+      return run((tx) => read(tx, id));
     },
     delete(id) {
       // Read-before-delete in one transaction: the kernel's delete is a silent
       // no-op on a missing key, so this is how the lens tells 1 from 0 changes.
       assertWellFormedText(id, "document id"); // same aliasing hazard as get()
-      const changed = store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const k = keyOf(collection, id);
-        const existed = tx.get(k) !== undefined;
-        tx.delete(k);
-        return existed ? 1 : 0;
+      return run((tx) => {
+        const key = keyOf(collection, id);
+        if (tx.get(key) === undefined) return { changed: 0 };
+        tx.delete(key);
+        return { changed: 1 };
       });
-      return { changed };
     },
     all() {
-      return scan(() => true);
+      return result(() => run((tx) => scan(tx, () => true)));
     },
     find(predicate) {
       // Checked and copied here, outside the lazy scan, so a mistake fails at the
       // call site and not at the first row.
       const accepts = matcher(predicate);
-      return scan(accepts);
+      return result(() => run((tx) => scan(tx, accepts)));
     },
   };
 }

@@ -57,6 +57,7 @@ import {
   RESERVED_MARKER as RESERVED_MARKER_VALUE,
   type CatalogEntry as LensCatalogEntry,
   type CatalogRegistry as LensCatalogRegistry,
+  type IndexDefinition as LensIndexDefinition,
 } from "./lens/catalog.ts";
 import type { Result as LensResult, WriteResult as LensWriteResult } from "./lens/types.ts";
 import type { Operators as MatchOperators, Predicate as MatchPredicate } from "./query/match.ts";
@@ -171,6 +172,8 @@ export const CATALOG_PREFIX: string = CATALOG_PREFIX_VALUE;
 export const RESERVED_MARKER: string = RESERVED_MARKER_VALUE;
 /** One catalog entry: a namespace's lens kind, plus a table's schema. */
 export type CatalogEntry = LensCatalogEntry;
+/** One secondary index: its field, and whether it is unique. */
+export type IndexDefinition = LensIndexDefinition;
 /** The whole catalog as a snapshot, keyed by namespace name. */
 export type CatalogRegistry = LensCatalogRegistry;
 

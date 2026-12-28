@@ -102,39 +102,23 @@ function wellFormednessError(text: string, what: string): LibreDbError {
  * deliberately not guarded — it is the raw layer with full keyspace access
  * (DESIGN.md section 6.3).
  */
-export function assertUserName(name: string): void {
+export function assertUserName(name: string, what = "namespace name"): void {
   if (name.startsWith(RESERVED_MARKER)) {
     throw new LibreDbError(
       "INVALID_ARGUMENT",
-      `namespace name ${JSON.stringify(name)} may not start with the reserved catalog marker (U+0000)`,
+      `${what} ${JSON.stringify(name)} may not start with the reserved catalog marker (U+0000)`,
     );
   }
   if (name === "") {
-    throw new LibreDbError("INVALID_ARGUMENT", "namespace name may not be empty");
+    throw new LibreDbError("INVALID_ARGUMENT", `${what} may not be empty`);
   }
   if (name.includes(":")) {
     throw new LibreDbError(
       "INVALID_ARGUMENT",
-      `namespace name ${JSON.stringify(name)} may not contain ":" (it delimits the namespace in the key ` +
-        `layout); encode variable parts into document ids instead`,
+      `${what} ${JSON.stringify(name)} may not contain ":" (it delimits the names in the key layout)`,
     );
   }
-  assertWellFormedText(name, "namespace name");
-}
-
-/** The cataloged kind of `name` as seen through `read` (a point-read inside
- * the caller's own transaction), or undefined when it is not cataloged. The
- * lens entry points use this to route a name to the right lens: `doc()` refuses
- * a relational table (its rows are schema-validated), `table()` refuses a
- * document collection (its documents never were). Taking a read function
- * instead of a Store keeps the check inside whatever transaction the caller is
- * already running — the kernel forbids nesting a fresh one. */
-export function catalogKindAt(
-  read: (key: Uint8Array) => Uint8Array | undefined,
-  name: string,
-): CatalogEntry["kind"] | undefined {
-  const bytes = read(catalogKey(name));
-  return bytes === undefined ? undefined : (JSON.parse(fromUtf8.decode(bytes)) as CatalogEntry).kind;
+  assertWellFormedText(name, what);
 }
 
 /**
@@ -165,6 +149,16 @@ export interface CatalogEntry {
   readonly kind: "kv" | "document" | "relational";
   /** A relational table's declared schema; absent for the schemaless kinds. */
   readonly schema?: TableSchema;
+  /** The secondary indexes on the namespace. Absent until the first one is created. */
+  readonly indexes?: readonly IndexDefinition[];
+}
+
+/** One secondary index, as `createIndex()` was asked for it. */
+export interface IndexDefinition {
+  /** The indexed field: a top-level name, or a path into nested objects. */
+  readonly field: string;
+  /** Whether no two documents may have the same value in it. */
+  readonly unique: boolean;
 }
 
 /**
@@ -184,6 +178,20 @@ const fromUtf8 = new TextDecoder();
  * low byte, this key always sorts outside every user-data range. */
 function catalogKey(name: string): Uint8Array {
   return utf8.encode(CATALOG_PREFIX + name);
+}
+
+/** What the catalog says of `name`, or undefined when it is not cataloged. It is read
+ * inside the caller's own transaction (the kernel forbids nesting a fresh one) and by
+ * every operation again: another handle can have made the name a table, or created an
+ * index on it, since this one last looked. */
+export function entryAt(tx: Transaction, name: string): CatalogEntry | undefined {
+  const bytes = tx.get(catalogKey(name));
+  return bytes === undefined ? undefined : (JSON.parse(fromUtf8.decode(bytes)) as CatalogEntry);
+}
+
+/** Record `entry` as what the catalog says of `name`. */
+export function writeEntry(tx: Transaction, name: string, entry: CatalogEntry): void {
+  tx.set(catalogKey(name), utf8.encode(JSON.stringify(entry)));
 }
 
 /** Whether two table schemas are equal by structure: same primary key and the
@@ -215,14 +223,11 @@ function schemasEqual(a: TableSchema, b: TableSchema): boolean {
  */
 export function recordRelational(store: Store, name: string, schema: TableSchema): void {
   store.transact((tx) => {
-    const key = catalogKey(name);
-    const existing = tx.get(key);
-    if (existing === undefined) {
-      const entry: CatalogEntry = { kind: "relational", schema };
-      tx.set(key, utf8.encode(JSON.stringify(entry)));
+    const persisted = entryAt(tx, name);
+    if (persisted === undefined) {
+      writeEntry(tx, name, { kind: "relational", schema });
       return;
     }
-    const persisted = JSON.parse(fromUtf8.decode(existing)) as CatalogEntry;
     if (persisted.kind !== "relational") {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
@@ -236,32 +241,6 @@ export function recordRelational(store: Store, name: string, schema: TableSchema
       );
     }
   });
-}
-
-/**
- * Register a document collection in the catalog on its first write, recording
- * only `{ kind: "document" }` — documents are schemaless, so existence and kind
- * are all there is to record (DESIGN.md section 6.3). Idempotent: it writes the
- * entry only when the namespace is not already cataloged, so repeated writes
- * neither duplicate nor error.
- *
- * Unlike {@link recordRelational}, this takes the caller's {@link Transaction}
- * rather than a {@link Store}: a document collection registers lazily on its
- * first `put`, which is already inside a transaction, and the kernel forbids
- * nested `transact`. Riding the write's own transaction also makes the
- * registration and the first document durable together (one fsync, atomic).
- *
- * Write-if-absent is the crux that keeps a relational table's catalog entry
- * intact: `table()` routes its inserts through an internal document `put`, but
- * the `{ kind: "relational", schema }` entry was already recorded at table
- * construction (see {@link recordRelational}), so this no-ops there and never
- * downgrades it to a bare `document` kind.
- */
-export function recordDocument(tx: Transaction, name: string): void {
-  const key = catalogKey(name);
-  if (tx.get(key) !== undefined) return;
-  const entry: CatalogEntry = { kind: "document" };
-  tx.set(key, utf8.encode(JSON.stringify(entry)));
 }
 
 /**

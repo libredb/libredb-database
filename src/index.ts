@@ -63,6 +63,6 @@ export { table } from "./lens/relational.ts";
 export type { Table, TableSchema, Row, ColumnType, Query } from "./lens/relational.ts";
 
 export { catalog, isReservedKey, CATALOG_PREFIX, RESERVED_MARKER } from "./lens/catalog.ts";
-export type { CatalogEntry, CatalogRegistry } from "./lens/catalog.ts";
+export type { CatalogEntry, CatalogRegistry, IndexDefinition } from "./lens/catalog.ts";
 
 export type { Result, WriteResult } from "./lens/types.ts";
