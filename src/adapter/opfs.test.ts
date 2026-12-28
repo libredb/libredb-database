@@ -102,6 +102,25 @@ test("append loops until every byte is written, even on a short write", () => {
   reopened.close();
 });
 
+test("no call reads or writes as much at once as a browser refuses", () => {
+  // Chrome refuses 2 GiB - 1 already, Firefox 2 GiB. The arrays cost no memory, since nothing is written to them.
+  const large = new Uint8Array(2 ** 31 + 5);
+  /** A call that does all it is asked for, and has to go on where the last one ended. */
+  const inOrder = (): SyncAccessHandle["write"] => {
+    let next = 0;
+    return (buffer, options) => {
+      expect(buffer.length).toBeLessThan(2 ** 31 - 1);
+      expect(options?.at).toBe(next);
+      next += buffer.length;
+      return buffer.length;
+    };
+  };
+  const log = opfsFileSystem({ ...fakeHandle(makeBacking()), read: inOrder(), write: inOrder() }).open("db");
+  log.append(large);
+  expect(log.size()).toBe(large.length);
+  expect(log.read(0, large.length).length).toBe(large.length);
+});
+
 test("recovery truncates a torn tail through the handle", () => {
   const backing = makeBacking();
   const first = open({ path: "db", fs: opfsFileSystem(fakeHandle(backing)) });
