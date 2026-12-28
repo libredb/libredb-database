@@ -268,7 +268,7 @@ Import the browser entry directly from an esm.sh-style CDN or your bundle:
 
 ```html
 <script type="module">
-  import { open, kv } from "https://esm.sh/@libredb/libredb@0.1.3/browser";
+  import { open, kv } from "https://esm.sh/@libredb/libredb@0.3.1/browser";
   const db = open();
   kv(db).set("k", "v");
 </script>

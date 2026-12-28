@@ -28,6 +28,17 @@ test("the JSR manifest version matches package.json", async () => {
   expect(jsr.version).toBe(pkg.version);
 });
 
+test("a version that a reader can copy from the documents is the package's", async () => {
+  // An older one is not only old: 0.1.3 empties a file of today when it writes to it.
+  // sync-version.ts keeps these in step during a release.
+  const pkg = (await import("../package.json")) as { version: string };
+  for (const path of ["README.md", "docs/BROWSER.md", "docs/DOCKER.md"]) {
+    const text = await Bun.file(new URL(`../${path}`, import.meta.url)).text();
+    const pinned = text.match(/libredb[@:]\d[\w.-]*/g)?.map((pin) => pin.slice("libredb@".length)) ?? [];
+    expect({ path, pinned: [...new Set(pinned)] }).toEqual({ path, pinned: [pkg.version] });
+  }
+});
+
 test("the public entry exposes a usable kv lens over an opened database", () => {
   const db = open();
   const store = kv(db);
