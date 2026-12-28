@@ -84,9 +84,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 - **A short read is an IO fault, not missing data.** Recovery reads the log a piece at a time. If the
   filesystem returns fewer bytes for one of them than the file held when recovery began, it throws
   (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail and truncating committed
-  transactions. It throws the same when an incomplete record is to be cut off the end and the file has
-  another length by then: something that heeds no lock is writing to it, for example a backup being
-  copied back.
+  transactions. A filesystem of your own that returns more than it was asked for is refused the same
+  way: the bytes on top would pass for the log that follows. And so is a file that has another length
+  when an incomplete record is to be cut off its end: something that heeds no lock is writing to it,
+  for example a backup being copied back.
 - **Opening a database fsyncs the parent directory** (POSIX does not make a new directory entry
   durable until then, and whoever created the file or compacted it may have been killed before doing
   so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),

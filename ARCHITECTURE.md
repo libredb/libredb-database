@@ -427,10 +427,10 @@ Because the log is append-only and fsynced, a crash can only ever damage the
                               replay stops here, tail is truncated away
 ```
 
-The log is never in memory as a whole. Keys and values are copied out of the piece
-they were read in, which is then dropped, so opening a file takes memory for what is
-live in it and for its longest record, not for its length. Where one piece ends has no
-influence on any of these decisions.
+The log is read a piece at a time. Keys and values are copied out of the piece they
+were read in, which is then dropped, so opening a file takes memory for what is live in
+it and for its longest record, not for its length. Where one piece ends has no influence
+on any of these decisions.
 
 The CRC-32 is computed without a lookup table, on purpose: the mechanism stays in
 plain sight in the source rather than hiding behind a precomputed table.
@@ -801,9 +801,10 @@ known limitations, not new directions:
   state and nothing else (section 5), which bounds the file's size and the time a
   reopen takes. Calling it is the application's job.
 - **Short-read recovery robustness** -- done, and stricter than first sketched:
-  a read that returns fewer bytes than the file holds throws a typed
-  INCOMPLETE_READ error instead of being treated as data or as a torn tail, so
-  a transient IO fault can never cause recovery to truncate committed records.
+  a read that returns fewer bytes than the file holds, or more than it was asked
+  for, throws a typed INCOMPLETE_READ error instead of being treated as data or as
+  a torn tail, so a transient IO fault can never cause recovery to truncate
+  committed records.
 
 **Scaling features (each reopens a locked decision).**
 These are not on the v1 path and would each force a deliberate decision to be

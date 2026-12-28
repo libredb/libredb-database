@@ -181,8 +181,8 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   original ~500. Compaction itself is about 40 lines of code; it is here and not beside the kernel
   because it replaces the log, the most dangerous thing done to it. What it needs from the platform (a
   second file, an atomic rename) stays in the adapter, behind one optional method of the seam.
-  **Update (2026-12-28, recovery in pieces):** `core.ts` is 1,107 physical lines, 532 of them code. The
-  29 new ones are the reader that hands recovery the log 4 MiB at a time, and the check that a tail
+  **Update (2026-12-28, recovery in pieces):** `core.ts` is 1,115 physical lines, 533 of them code. The
+  30 new ones are the reader that hands recovery the log 4 MiB at a time, and the check that a tail
   still holds still before it is cut. They are here and not in the adapters because what a torn tail is
   gets decided while reading, and because a `FileSystem` that somebody else wrote should not need them.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
