@@ -8,6 +8,8 @@
  * truncate/close). The full crash-injecting SimFS is a later phase (S2); this is
  * the trivial-fake check the seam must satisfy first.
  */
+import { crc32 } from "node:zlib";
+
 import { expect, test } from "bun:test";
 
 import { open, type FileSystem, type WalFile } from "./core.ts";
@@ -99,6 +101,29 @@ test("committed state recovers from the injected filesystem after a reopen", () 
   expect(mem.calls).toContain("size");
   expect(mem.calls).toContain("read");
   second.close();
+});
+
+test("the checksums in the file are the CRC-32 that zlib computes, for values of every length from 1 to 300", () => {
+  const mem = memFs();
+  const db = open({ path: "db", fs: mem.fs });
+  for (let length = 1; length <= 300; length++) {
+    const value = Uint8Array.from({ length }, (_, i) => i * 89 + length * 31);
+    db.transact((tx) => tx.set(bytes(1), value));
+  }
+  db.close();
+
+  // Behind the 8-byte file header: [length][checksum of the length][checksum of the payload][payload], again and again.
+  const log = Buffer.from(mem.files.get("db") as number[]);
+  let at = 8;
+  for (let length = 1; length <= 300; length++) {
+    // In front of the value: what the operation is, the length of the key, the key, the length of the value.
+    const payload = log.subarray(at + 12, at + 12 + 1 + 4 + 1 + 4 + length);
+    expect(log.readUInt32BE(at)).toBe(payload.length);
+    expect(log.readUInt32BE(at + 4)).toBe(crc32(log.subarray(at, at + 4)));
+    expect(log.readUInt32BE(at + 8)).toBe(crc32(payload));
+    at += 12 + payload.length;
+  }
+  expect(at).toBe(log.length);
 });
 
 test("opening a path without a filesystem throws a clear error", () => {
