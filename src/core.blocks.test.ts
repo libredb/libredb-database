@@ -6,7 +6,7 @@
  * what recover() returns; random histories against a model that knows no blocks; and
  * writes that stop half way, which have to leave the list as it was.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { open, recover, type Transaction } from "./core.ts";
 import { mulberry32 } from "./sim/prng.ts";
@@ -78,6 +78,31 @@ test("a block takes 128 entries and is cut in halves by the next one", () => {
   expect(blocksOf(fs).map(({ length }) => length)).toEqual([128]);
   db.transact((tx) => tx.set(key(128), key(128)));
   expect(blocksOf(fs).map(({ length }) => length)).toEqual([64, 65]);
+});
+
+test("recovery copies a block only to cut it in two", () => {
+  const fs = new SimFS(1);
+  const db = open({ path: WAL, fs });
+  /** How many copies of arrays one recovery of the log makes, and how many blocks it returns. */
+  const recovered = (): { copies: number; blocks: number } => {
+    const file = fs.open(WAL);
+    const log = file.read(0, file.size()); // beforehand, because SimFS copies an array for each read
+    file.read = (offset, length) => log.subarray(offset, offset + length);
+    const slice = spyOn(Array.prototype, "slice");
+    try {
+      const { blocks } = recover(file);
+      return { copies: slice.mock.calls.length, blocks: blocks.length };
+    } finally {
+      slice.mockRestore();
+    }
+  };
+  db.transact((tx) => shuffled(span(0, 1000), mulberry32(1)).forEach((n) => tx.set(key(n), key(n))));
+  const { copies, blocks } = recovered();
+  expect(blocks).toBeGreaterThan(1000 / BLOCK_SIZE);
+  expect(copies).toBe(2 * (blocks - 1)); // a cut takes two and makes one block more
+  // Overwrites and deletes cut nothing, and these leave no block empty.
+  db.transact((tx) => span(0, 1000).forEach((n) => (n % 2 === 0 ? tx.set(key(n), key(7)) : tx.delete(key(n)))));
+  expect(recovered()).toEqual({ copies, blocks });
 });
 
 // --- the model ---

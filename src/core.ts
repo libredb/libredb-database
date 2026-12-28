@@ -354,9 +354,9 @@ const BLOCK_SIZE = 128;
 
 /**
  * The store: all entries in key order, cut into blocks. No block is empty, and none
- * is ever changed: a write puts a changed copy in its place. So a transaction works on
- * a copy of the list of blocks, which is short, and an insert moves the entries of one
- * block instead of everything behind it.
+ * that a transaction can see is ever changed: a write puts a changed copy in its place.
+ * So a transaction works on a copy of the list of blocks, which is short, and an insert
+ * moves the entries of one block instead of everything behind it.
  */
 type Blocks = (readonly StoredEntry[])[];
 
@@ -384,21 +384,28 @@ function locate(blocks: Blocks, key: Key): { readonly found: boolean; readonly b
   return { found: entry !== undefined && compareKeys(entry.key, key) === 0, block, index };
 }
 
+/** The block to change: a copy of `entries`, or `entries` itself where the change goes `inPlace`. That is for
+ * recovery alone: nobody has seen its blocks yet, and a copy for each record of the log would cost time and leave
+ * its garbage with the process. */
+function toChange(entries: readonly StoredEntry[] = [], inPlace: boolean): StoredEntry[] {
+  return inPlace ? (entries as StoredEntry[]) : entries.slice();
+}
+
 /** Set `key` to `value`, keeping the order. Shared by live transaction writes and by
  * log replay during recovery, so "what a set means" has exactly one definition. */
-function applySet(blocks: Blocks, key: Key, value: Value): void {
+function applySet(blocks: Blocks, key: Key, value: Value, inPlace = false): void {
   const { found, block, index } = locate(blocks, key);
-  const entries = (blocks[block] ?? []).slice();
+  const entries = toChange(blocks[block], inPlace);
   entries.splice(index, found ? 1 : 0, { key, value });
   if (entries.length <= BLOCK_SIZE) blocks[block] = entries;
   else blocks.splice(block, 1, entries.slice(0, BLOCK_SIZE / 2), entries.slice(BLOCK_SIZE / 2));
 }
 
 /** Remove `key`. A no-op if it is absent. Shared like {@link applySet}. */
-function applyDelete(blocks: Blocks, key: Key): void {
+function applyDelete(blocks: Blocks, key: Key, inPlace = false): void {
   const { found, block, index } = locate(blocks, key);
   if (!found) return;
-  const entries = (blocks[block] as readonly StoredEntry[]).slice();
+  const entries = toChange(blocks[block], inPlace);
   entries.splice(index, 1);
   if (entries.length > 0) blocks[block] = entries;
   else blocks.splice(block, 1);
@@ -677,9 +684,9 @@ function replayPayload(blocks: Blocks, payload: Uint8Array): void {
       if (off + valueLength > payload.length) corrupt();
       const value = payload.slice(off, off + valueLength);
       off += valueLength;
-      applySet(blocks, key, value);
+      applySet(blocks, key, value, true); // in place: nobody has seen these blocks yet
     } else {
-      applyDelete(blocks, key);
+      applyDelete(blocks, key, true);
     }
   }
 }
