@@ -96,25 +96,28 @@ app.libredb  175 bytes  format v1
 
 - **integrity**: every record was read and its checksum is right, or the reason
   why no open accepts the file. Catalog entries are not counted.
-- **torn tail**: what a crash left of the last commit. It was never acknowledged,
-  and the next writable open cuts it off.
+- **torn tail**: bytes behind the last whole commit: one that was cut short, or the
+  last one, damaged. The next writable open cuts them off.
 - **dead bytes**: overwritten values and deleted keys. They cost time at every
   open, and `db.compact()` removes them.
 - **lock**: who has the database open for writing, or why the lock can go.
-- **leftover**: only there when a compaction was cut short, or is running.
+- **leftover**: only there when a compaction was cut short, or is running. Its file
+  may be the last whole copy when something is wrong with the database.
 
 The exit code is for scripts: `0` nothing to do, `1` the database opens and there
 is something to look at, `2` it does not open or could not be examined. A
 diagnosis goes to stdout, whatever the code, and names a refusal by its error
 code, such as `CORRUPT_WAL`. The rest of the wording may change between versions.
 
-You can run it beside a live application. A commit that is being written is
-reported as that, not as damage. Run it where the application runs: from another
+You can run it beside a live application. What looks wrong counts only when a second
+look, half a second later, finds the same, so a commit that is being written is not
+taken for damage. Run it where the application runs: from another
 host or container it cannot tell whether the holder of a lock is alive, and
 returns `1`.
 
-It needs the time and the memory of an open, and up to two and a half times as
-much of both when little in the file is dead.
+It can take several times as long as an open, and up to two and a half times the
+memory. When something is wrong with the file it takes twice as long as otherwise,
+and on Bun up to 3.2 times the memory of an open.
 
 #### `get <path> <key>` — print one value
 
@@ -271,9 +274,10 @@ file copy — with one rule.
   catalog and the log itself), while a dump carries only the keys `import` can
   write back.
 - **Check a copy before you need it:** `libredb doctor backup/app-20261228.libredb`
-  exits with `0` when the copy opens with everything in it. A `1` with a torn tail
-  means that it was taken while a commit was being written: every commit before
-  that one is there. See [`doctor`](#doctor-path-is-anything-wrong-with-this-file).
+  says whether the copy opens and how many keys it has. It cannot say whether that
+  is everything: a copy that was cut short opens with the commits up to there, and
+  with exit code `0` when the cut falls between two of them. Compare it with the
+  original as well, for example with `cmp`. See [`doctor`](#doctor-path-is-anything-wrong-with-this-file).
 
 ---
 

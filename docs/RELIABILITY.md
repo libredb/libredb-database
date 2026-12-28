@@ -74,9 +74,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   leaves the old log or the new one, each complete. If writing fails (a full disk), the error
   surfaces, the second file is removed and the database goes on with the log it had; if the rename
   fails, the database latches like after a failed commit. A crash can leave the second file behind:
-  the next compaction replaces it, and deleting it is always safe. A log that something else replaced
-  while the database was open (a restored backup, a sync tool) is not overwritten: `compact()`
-  refuses.
+  the next compaction replaces it, and deleting it is safe as long as the log itself opens whole. If
+  the log was damaged since, the second file may be the last whole copy. A log that something else
+  replaced while the database was open (a restored backup, a sync tool) is not overwritten:
+  `compact()` refuses.
 - **Nor does it in the browser, where one file cannot replace another.** On OPFS the new log is
   written behind the old one in the same file, copied over it, and the rest is cut off. Every step is
   flushed before the next one begins, so a crash at any moment leaves one of the two logs complete,
