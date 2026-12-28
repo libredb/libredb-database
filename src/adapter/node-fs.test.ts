@@ -95,8 +95,7 @@ test("read() past the end returns only the bytes that exist", () => {
 });
 
 test("a read never asks for more in one call than Node takes", () => {
-  // Bun takes more, so a real file would show nothing here: scripts/node-smoke.mjs opens one of 2 GiB under Node. The
-  // array costs no memory, since nothing is written to it.
+  // Bun takes more, so a real file would show nothing here. The array costs no memory, since nothing is written to it.
   const calls: number[][] = [];
   const bytes = readAt(3, 5, 2 ** 31, (...[, , filled, length, offset]) => {
     calls.push([filled, length, offset]);

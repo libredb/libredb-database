@@ -13,6 +13,6 @@
   {
     "name": "browser entry (min+brotli)",
     "path": "dist/browser.js",
-    "limit": "5 kB"
+    "limit": "5.5 kB"
   }
 ]

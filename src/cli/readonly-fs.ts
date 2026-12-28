@@ -8,7 +8,8 @@
  * crash-interrupted file is recovered correctly IN MEMORY (the torn tail is
  * dropped from the returned entries) while the bytes on disk are left exactly as
  * found. `size` and `read` are the obvious read syscalls, on the one descriptor:
- * a compaction may put another file at the path at any time.
+ * a compaction may put another file at the path at any time. The size is the one the
+ * file had when it was opened, because a live writer may go on appending.
  */
 import { closeSync, fstatSync, openSync } from "node:fs";
 
@@ -20,9 +21,10 @@ export function readonlyFileSystem(): FileSystem {
   return {
     open(path) {
       const fd = openSync(path, "r"); // read-only; throws if the file is absent
+      const { size } = fstatSync(fd);
       return {
         size() {
-          return fstatSync(fd).size;
+          return size;
         },
         read(offset, length) {
           return readAt(fd, offset, length);

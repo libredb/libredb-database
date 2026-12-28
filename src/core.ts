@@ -37,7 +37,7 @@ export const version = "0.3.1";
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
- *   - INCOMPLETE_READ      the filesystem returned fewer bytes than it holds
+ *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
  *   - LOCKED               another writer holds the database open
  *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
  */
@@ -218,11 +218,15 @@ export interface FileSystem {
  * truncate a torn tail.
  */
 export interface WalFile {
-  /** The number of bytes currently in the file. */
+  /** The number of bytes currently in the file. Recovery asks when it begins, and
+   * again before it cuts off a torn tail. A file system that only reads, beside a
+   * program that writes, returns what the file held when it was opened. */
   size(): number;
-  /** Read `length` bytes starting at `offset`. May return fewer only when the
-   * file itself ends early; the kernel treats a short read of bytes the file
-   * claims to hold as an IO fault, never as missing data. */
+  /** Read `length` bytes starting at `offset`. Recovery calls this once for every
+   * piece of the log. May return fewer only when the file itself ends early, and
+   * never more; the kernel treats anything else as an IO fault, never as missing
+   * data. The array may be used again for the next call: the kernel has copied
+   * what it keeps by then. */
   read(offset: number, length: number): Uint8Array;
   /** Append `bytes` to the end of the file. */
   append(bytes: Uint8Array): void;
@@ -494,6 +498,9 @@ const MAGIC = Uint8Array.of(0x4c, 0x52, 0x44, 0x42);
 const FORMAT_VERSION = 1;
 /** Bytes in the file header: magic, u16 version, u16 reserved. */
 const FILE_HEADER = 8;
+/** How much of the log recovery reads at a time. Only a longer record is read in
+ * one piece whatever its length, because it counts as a whole or not at all. */
+const READ_SIZE = 2 ** 22;
 
 /** Write `value` as a big-endian u32 at `offset`. */
 function writeU32(out: Uint8Array, offset: number, value: number): void {
@@ -620,6 +627,53 @@ function replayPayload(entries: StoredEntry[], payload: Uint8Array): void {
   }
 }
 
+/** The log as recovery reads it, a piece at a time. */
+interface LogReader {
+  /** The bytes the file held when recovery began. */
+  readonly size: number;
+  /** The `length` bytes at `offset`, which must lie within `size`. They are good
+   * until the next call: whatever outlives it has to be copied. */
+  bytes(offset: number, length: number): Uint8Array;
+  /** Whether there is nothing but zeros from `offset` to the end. */
+  onlyZerosFrom(offset: number): boolean;
+}
+
+/** Read the log behind `file` through a window of `readSize` bytes that moves along
+ * with the replay, so that opening takes memory for the live data, not for the log. */
+function readLog(file: WalFile, readSize: number): LogReader {
+  const size = file.size();
+  let start = 0;
+  let window: Uint8Array = new Uint8Array();
+  const bytes = (offset: number, length: number): Uint8Array => {
+    if (offset < start || offset + length > start + window.length) {
+      const wanted = Math.min(Math.max(length, readSize), size - offset);
+      // A plain view of what came back, because a replay keeps what it slices out of
+      // it: a Buffer's slice() shares the memory where a Uint8Array's copies it.
+      const read = file.read(offset, wanted);
+      window = new Uint8Array(read.buffer, read.byteOffset, read.length);
+      start = offset;
+      if (window.length !== wanted) {
+        // The file held these bytes a moment ago. Treating the cut as a torn tail
+        // would truncate committed data over a transient IO fault, so it is an
+        // error, never a recovery. So is a read of too many, which would pass for
+        // the log that follows.
+        throw new LibreDbError(
+          "INCOMPLETE_READ",
+          `WAL read returned ${window.length} of ${wanted} bytes at offset ${offset}`,
+        );
+      }
+    }
+    return window.subarray(offset - start, offset - start + length);
+  };
+  const onlyZerosFrom = (offset: number): boolean => {
+    for (let at = offset; at < size; at += readSize) {
+      if (bytes(at, Math.min(readSize, size - at)).some((byte) => byte !== 0)) return false;
+    }
+    return true;
+  };
+  return { size, bytes, onlyZerosFrom };
+}
+
 /** What {@link recover} learned about the log. */
 interface Recovery {
   entries: StoredEntry[];
@@ -661,29 +715,26 @@ interface Recovery {
  *     the file untouched rather than destroy the committed records behind the
  *     damage.
  */
-function replayLog(
-  log: Uint8Array,
-  base: number,
-  legacy: boolean,
-): { entries: StoredEntry[]; tail: number; replayed: number } {
-  const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
+function replayLog(log: LogReader, base: number, legacy: boolean): { entries: StoredEntry[]; tail: number } {
+  const headerLength = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
   const entries: StoredEntry[] = [];
   let offset = base;
-  let replayed = 0;
-  while (offset + header <= log.length) {
-    const size = readU32(log, offset);
-    const start = offset + header;
-    if (!legacy && crc32(log.subarray(offset, offset + 4)) !== readU32(log, offset + 4)) {
-      if (log.subarray(start).some((byte) => byte !== 0)) {
+  while (offset + headerLength <= log.size) {
+    const header = log.bytes(offset, headerLength);
+    const size = readU32(header, 0);
+    const checksum = readU32(header, legacy ? 4 : 8);
+    const start = offset + headerLength;
+    if (!legacy && crc32(header.subarray(0, 4)) !== readU32(header, 4)) {
+      if (!log.onlyZerosFrom(start)) {
         throw new LibreDbError("CORRUPT_WAL", `corrupt WAL record header at offset ${offset}; refusing to open`);
       }
       break; // torn tail: the size got there, the bytes did not
     }
     const end = start + size;
-    if (end > log.length) break; // torn tail: fewer bytes than the header promised
-    const payload = log.subarray(start, end);
-    if (crc32(payload) !== readU32(log, offset + (legacy ? 4 : 8))) {
-      if (end < log.length) {
+    if (end > log.size) break; // torn tail: fewer bytes than the header promised
+    const payload = log.bytes(start, size);
+    if (crc32(payload) !== checksum) {
+      if (end < log.size) {
         throw new LibreDbError(
           "CORRUPT_WAL",
           `corrupt WAL record at offset ${offset} with intact data after it; refusing to open`,
@@ -693,9 +744,8 @@ function replayLog(
     }
     replayPayload(entries, payload);
     offset = end;
-    replayed++;
   }
-  return { entries, tail: offset, replayed };
+  return { entries, tail: offset };
 }
 
 /**
@@ -711,17 +761,12 @@ function replayLog(
  *   - Anything else is NOT a LibreDB database: open() throws and the file is
  *     left byte-for-byte untouched. This is what makes a typo'd path an error
  *     instead of a destroyed file.
+ *
+ * Exported, like the read size, for the tests: neither entry point passes it on.
  */
-function recover(file: WalFile): Recovery {
-  const size = file.size();
-  const log = file.read(0, size);
-  if (log.length < size) {
-    // The file claims `size` bytes but the read returned fewer. Treating that
-    // as a torn tail would truncate committed data over a transient IO fault,
-    // so it is an error, never a recovery.
-    throw new LibreDbError("INCOMPLETE_READ", `WAL read returned ${log.length} of ${size} bytes`);
-  }
-  if (size === 0) return { entries: [], needsHeader: true, legacy: false, truncatedBytes: 0 };
+export function recover(file: WalFile, readSize: number = READ_SIZE): Recovery {
+  const log = readLog(file, readSize);
+  if (log.size === 0) return { entries: [], needsHeader: true, legacy: false, truncatedBytes: 0 };
 
   // A file shorter than the 8-byte header cannot be identified: it might be
   // the prefix a torn first-ever append left ("LR..."), or it might be a tiny
@@ -730,7 +775,7 @@ function recover(file: WalFile): Recovery {
   // is that a crash inside the first 8 bytes of a database's first-ever
   // commit, or one that left zeros in their place (see isLegacyLog), needs the
   // user to delete the file by hand; nothing in it was ever acknowledged.)
-  if (log.length < FILE_HEADER) {
+  if (log.size < FILE_HEADER) {
     throw new LibreDbError("NOT_A_DATABASE", "file is too short to be a libredb database; refusing to touch it");
   }
   // The 4-byte magic selects the v1 path. The version bytes then gate it
@@ -739,9 +784,10 @@ function recover(file: WalFile): Recovery {
   // (A foreign file matching the ENTIRE 8-byte header is byte-for-byte
   // indistinguishable from a real empty database; no recognizer can separate
   // identical bytes.)
-  const hasMagic = MAGIC.every((byte, i) => byte === log[i]);
+  const header = log.bytes(0, FILE_HEADER);
+  const hasMagic = MAGIC.every((byte, i) => byte === header[i]);
   if (hasMagic) {
-    const fileVersion = ((log[4] as number) << 8) | (log[5] as number);
+    const fileVersion = ((header[4] as number) << 8) | (header[5] as number);
     if (fileVersion !== FORMAT_VERSION) {
       throw new LibreDbError(
         "UNSUPPORTED_VERSION",
@@ -770,14 +816,14 @@ function recover(file: WalFile): Recovery {
  * all-zeros file would otherwise parse as an "empty record" (size 0 and
  * crc32("") is 0), and a zero-filled foreign file — a preallocated image, a
  * zeroed-out disk region — would be adopted and written into. */
-function isLegacyLog(log: Uint8Array): boolean {
-  if (log.length < LEGACY_RECORD_HEADER) return false;
-  const size = readU32(log, 0);
+function isLegacyLog(log: LogReader): boolean {
+  const header = log.bytes(0, LEGACY_RECORD_HEADER);
+  const size = readU32(header, 0);
+  const checksum = readU32(header, 4);
   if (size === 0) return false; // v0.1.x never wrote an empty record
-  const end = LEGACY_RECORD_HEADER + size;
-  if (end > log.length) return false;
-  const payload = log.subarray(LEGACY_RECORD_HEADER, end);
-  if (crc32(payload) !== readU32(log, 4)) return false;
+  if (LEGACY_RECORD_HEADER + size > log.size) return false;
+  const payload = log.bytes(LEGACY_RECORD_HEADER, size);
+  if (crc32(payload) !== checksum) return false;
   try {
     replayPayload([], payload); // throwaway replay: structural validation only
   } catch {
@@ -790,13 +836,19 @@ function isLegacyLog(log: Uint8Array): boolean {
  * boundary itself survives a crash) — shared by the headered and legacy paths. */
 function finishReplay(
   file: WalFile,
-  log: Uint8Array,
+  log: LogReader,
   base: number,
   legacy: boolean,
 ): { entries: StoredEntry[]; truncatedBytes: number } {
   const { entries, tail } = replayLog(log, base, legacy);
-  const truncatedBytes = log.length - tail;
+  const truncatedBytes = log.size - tail;
   if (truncatedBytes > 0) {
+    // A tail that a crash tore holds still. One that does not is being written, by
+    // something that heeds no lock (a backup being copied back), and is not ours to cut.
+    const size = file.size();
+    if (size !== log.size) {
+      throw new LibreDbError("INCOMPLETE_READ", `the file went from ${log.size} to ${size} bytes while it was read`);
+    }
     file.truncate(tail);
     file.fsync();
   }

@@ -61,7 +61,7 @@ try {
     execFileSync(process.execPath, ["dist/cli/main.js", "get", path, "greeting"], { encoding: "utf8" }).trim();
   assert.equal(get(), "hello from node");
 
-  // Node reads less than 2 GiB in one call and Bun more, so the gate cannot see this one either. The file grows by the
+  // A file longer than Node reads in one call must open. Bun reads more, so the gate cannot see this. It grows by the
   // start of a commit that a crash cut short: its length, the checksum of that, and a hole, which takes no disk space.
   const cut = Buffer.alloc(8, 0xff);
   cut.writeUInt32BE(crc32(cut.subarray(0, 4)), 4);

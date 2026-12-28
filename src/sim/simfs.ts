@@ -51,8 +51,9 @@ interface SimFile {
 export class SimFS implements FileSystem {
   private readonly random: () => number;
   private readonly files = new Map<string, SimFile>();
-  /** When set, the NEXT read returns a seeded-short prefix, then disarms. */
-  private shortReadArmed = false;
+  /** Reads left before one returns a seeded-short prefix; see
+   * {@link SimFS.armShortRead}. */
+  private readsUntilShort = Infinity;
   /** When set, the NEXT append persists only a seeded STRICT prefix of its
    * bytes — possibly EMPTY (the write failed before anything reached disk),
    * never the full record — then throws, modelling ENOSPC/EIO cutting a write
@@ -196,11 +197,11 @@ export class SimFS implements FileSystem {
     f.durable[offset] = original ^ 0xff;
   }
 
-  /** Arm a one-shot short read: the next {@link WalFile.read} returns a
-   * seeded-short prefix of what was asked for, then normal reads resume. Models
-   * a read() syscall that returns fewer bytes than requested. */
-  armShortRead(): void {
-    this.shortReadArmed = true;
+  /** Arm a one-shot short read: the {@link WalFile.read} after `reads` others
+   * returns a seeded-short prefix of what was asked for, then normal reads resume.
+   * Models a read() syscall that returns fewer bytes than requested. */
+  armShortRead(reads = 0): void {
+    this.readsUntilShort = reads;
   }
 
   /** The durable (crash-surviving) bytes of `path`, for test inspection. */
@@ -211,8 +212,8 @@ export class SimFS implements FileSystem {
   private readFrom(f: SimFile, offset: number, length: number): Uint8Array {
     const content = f.durable.concat(f.pending);
     let end = Math.min(offset + length, content.length);
-    if (this.shortReadArmed) {
-      this.shortReadArmed = false;
+    if (this.readsUntilShort-- === 0) {
+      this.readsUntilShort = Infinity;
       // Return strictly fewer than the bytes available from `offset`.
       end = offset + Math.floor(this.random() * (end - offset));
     }

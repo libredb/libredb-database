@@ -81,9 +81,13 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   is gone, the header carries a mark that makes every other reader (Node, the CLI, earlier versions
   from 0.2 on) refuse the file with `code: "UNSUPPORTED_VERSION"` instead of misreading it. If a step
   fails, it ends as above: with the old log and an error, or latched until the next open.
-- **A short read is an IO fault, not missing data.** If the filesystem returns fewer bytes than the
-  file holds, recovery throws (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail
-  and truncating committed transactions.
+- **A short read is an IO fault, not missing data.** Recovery reads the log a piece at a time. If the
+  filesystem returns fewer bytes for one of them than the file held when recovery began, it throws
+  (`code: "INCOMPLETE_READ"`) instead of mistaking the cut for a torn tail and truncating committed
+  transactions. A filesystem of your own that returns more than it was asked for is refused the same
+  way: the bytes on top would pass for the log that follows. And so is a file that has another length
+  when an incomplete record is to be cut off its end: something that heeds no lock is writing to it,
+  for example a backup being copied back.
 - **Opening a database fsyncs the parent directory** (POSIX does not make a new directory entry
   durable until then, and whoever created the file or compacted it may have been killed before doing
   so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),
@@ -114,6 +118,10 @@ database latches instead of appending past damage. A separate seeded fuzz drives
 and values (the full byte alphabet, empty and multi-KB payloads) through commit/crash/recovery and
 asserts the recovered store is exactly the model and strictly sorted.
 
+Recovery reads 4 MiB at a time, more than a simulated log holds. So a profile of its own recovers every
+seed's log again with reads of one byte up to a few hundred, damages it, lets each read in turn come
+back short, and requires the same result as from a single read.
+
 Compaction is the one operation that replaces the log instead of appending to it, so it is tortured
 exhaustively rather than at one seeded point: for every seed, power is lost in the middle of each
 write the rewrite does, one run per write, and what reopens must be exactly the committed state.
@@ -139,6 +147,7 @@ LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test src/sim/dst.test.ts
 LIBREDB_DST_SEEDS=5000 bun test src/sim/compact.test.ts   # the same for compaction
 LIBREDB_DST_SEEDS=5000 bun test src/sim/opfs.test.ts      # and for compaction on OPFS
+LIBREDB_DST_SEEDS=5000 bun test src/sim/recovery.test.ts  # the same for recovery in pieces
 ```
 
 ## Replaying a failure

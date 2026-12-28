@@ -164,7 +164,7 @@ test("a short read during recovery is an IO fault, not license to truncate commi
   const db = open({ path: WAL, fs });
   runWorkload(db, steps);
 
-  // The next read (recovery's single read of the whole log) returns a seeded
+  // The next read (recovery's first read) returns a seeded
   // short prefix of bytes the file actually holds. Treating that as a torn
   // tail would truncate fsync'd commits over a transient fault, so recovery
   // must fail loudly instead — and leave the file untouched for a retry.

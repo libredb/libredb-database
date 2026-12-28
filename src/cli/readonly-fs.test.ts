@@ -8,13 +8,13 @@
  * truncate is a deliberate no-op so recovery can drop a torn tail in memory
  * while the file on disk is left exactly as it was found.
  */
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 
-import { open } from "../index.ts";
+import { open, type FileSystem } from "../index.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 const dirs: string[] = [];
@@ -93,4 +93,44 @@ test("compact() is refused: a database opened for inspection is never replaced",
   expect(() => reader.compact()).toThrow(/replace a file/);
   reader.close();
   expect(readFileSync(path)).toEqual(original);
+});
+
+test("a file that grows while it is read opens with what it held at first", () => {
+  // A live writer goes on appending beside a reader, which takes no lock. The end of the file as it was when it was
+  // opened may then lie in the middle of a commit: that is dropped in memory, and nobody cuts anything.
+  const path = tempFile(new Uint8Array());
+  const writer = open({ path });
+  const sizes: number[] = [];
+  for (const key of [1, 2, 3]) {
+    writer.transact((tx) => tx.set(new Uint8Array([key]), new Uint8Array([key * 10])));
+    sizes.push(statSync(path).size);
+  }
+  writer.close();
+  const whole = readFileSync(path);
+  const [, second = 0, third = 0] = sizes;
+  const half = Math.floor((third - second) / 2);
+  writeFileSync(path, whole.subarray(0, second + half));
+
+  const inner = readonlyFileSystem();
+  let written = false;
+  const fs: FileSystem = {
+    open(name) {
+      const file = inner.open(name);
+      return {
+        ...file,
+        read(offset, length) {
+          if (!written) appendFileSync(path, whole.subarray(second + half));
+          written = true;
+          return file.read(offset, length);
+        },
+      };
+    },
+  };
+  const dropped: number[] = [];
+  const reader = open({ path, fs, onRecovery: ({ truncatedBytes }) => dropped.push(truncatedBytes) });
+  const values = [1, 2, 3].map((key) => reader.transact((tx) => tx.get(new Uint8Array([key]))));
+  reader.close();
+  expect(values).toEqual([new Uint8Array([10]), new Uint8Array([20]), undefined]);
+  expect(dropped).toEqual([half]);
+  expect(readFileSync(path)).toEqual(whole);
 });
