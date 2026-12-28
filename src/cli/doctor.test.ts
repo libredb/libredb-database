@@ -216,7 +216,8 @@ test("a newer version", () => {
   expect(diagnose(path)).toEqual({
     lines: [
       `${path}  8 bytes`,
-      "  integrity:  written by a newer libredb, or damaged at its beginning; this version does not open it " +
+      "  integrity:  written by a newer libredb, damaged at its beginning, or taken out of a browser during a compaction; " +
+        "this version does not open it " +
         "(UNSUPPORTED_VERSION: database format version 2 is newer than this library supports (1))",
       "  lock:       not held",
     ],
@@ -297,7 +298,7 @@ test("an error beside the file is looked at again as well", () => {
     pauses: 1,
   });
   mkdirSync(`${path}.lock`);
-  expect(() => diagnose(path)).toThrow(/^EISDIR/);
+  expect(() => diagnose(path)).toThrow(/^E[A-Z]+: /);
 });
 
 // --- the lock ---

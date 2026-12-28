@@ -48,7 +48,9 @@ interface Surroundings {
  * it, because they say where. */
 const REFUSALS: Partial<Record<ErrorCode, string>> = {
   NOT_A_DATABASE: "not a libredb database, or one whose beginning is damaged; every open leaves it as it is",
-  UNSUPPORTED_VERSION: "written by a newer libredb, or damaged at its beginning; this version does not open it",
+  UNSUPPORTED_VERSION:
+    "written by a newer libredb, damaged at its beginning, or taken out of a browser during a compaction; " +
+    "this version does not open it",
   CORRUPT_WAL: "damaged; every open refuses it and leaves it as it is, so restore a backup or work on a copy",
   INCOMPLETE_READ: "could not be read to its end, which says nothing about the data; look at the disk and try again",
 };
