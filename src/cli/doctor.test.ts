@@ -216,7 +216,7 @@ test("whoever does what the line of an index says, and nothing else, loses nothi
 
   // A tail is cut off by the first open that can write. So the copy comes first.
   const torn = indexed(change);
-  const half = Uint8Array.of(0, 0, 0, 30, 1, 2, 3);
+  const half = Buffer.of(0, 0, 0, 30, 1, 2, 3);
   appendFileSync(torn, half);
   expect(indexLines(diagnose(torn))).toEqual([[`copy the file first; ${STALE_C}`], 1]);
   copyFileSync(torn, `${torn}-copy`);
