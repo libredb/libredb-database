@@ -22,7 +22,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { LibreDbError, open, type FileSystem, type Transaction, type WalFile } from "./core.ts";
 import { doc, open as openNode, readonlyFileSystem, table } from "./index.ts";
@@ -184,6 +184,7 @@ test("a thenable (non-Promise) return value is rejected the same way", () => {
   const db = open();
   const thenable = { then: () => {} };
   expect(errorFrom(() => db.transact(() => thenable)).code).toBe("ASYNC_TRANSACTION");
+  expect(errorFrom(() => db.transact(() => Object.assign(() => {}, thenable))).code).toBe("ASYNC_TRANSACTION");
   db.close();
 });
 
@@ -192,6 +193,8 @@ test("returning a plain object or function from transact() still works", () => {
   expect(db.transact(() => ({ answer: 42 }))).toEqual({ answer: 42 });
   const fn = (): number => 7;
   expect(db.transact(() => fn)).toBe(fn);
+  expect(db.transact(() => null)).toBeNull();
+  expect(db.transact(() => ({ then: 1 }))).toEqual({ then: 1 });
   db.close();
 });
 
@@ -333,7 +336,34 @@ test("a transaction that is over still reads: getRange() can be returned and wal
   ]);
   const kept = db.transact((tx) => tx);
   expect(kept.get(bytes(2))).toEqual(bytes(20));
+  // A write to it is refused, though there is no file that could miss it.
+  expect(errorFrom(() => kept.set(bytes(3), bytes(30))).code).toBe("ASYNC_TRANSACTION");
   db.close();
+});
+
+test("a write that fails half way is in neither memory nor the file, when the body goes on without it", () => {
+  // The stack can run out inside set() or delete(), and a body may catch that and commit the rest.
+  const { fs } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  db.transact((tx) => {
+    const splice = spyOn(Array.prototype, "splice").mockImplementation(() => {
+      throw new RangeError("Maximum call stack size exceeded");
+    });
+    try {
+      expect(() => tx.set(bytes(2), bytes(20))).toThrow(RangeError);
+      expect(() => tx.delete(bytes(1))).toThrow(RangeError);
+    } finally {
+      splice.mockRestore();
+    }
+    tx.set(bytes(3), bytes(30));
+  });
+  const stored = [1, 3].map((b) => ({ key: bytes(b), value: bytes(b * 10) }));
+  expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+  db.close();
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+  reopened.close();
 });
 
 // --- issue #31: close() during a transaction is a named error ---

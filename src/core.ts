@@ -113,8 +113,9 @@ export interface Entry {
  * A `tx` is good for writing until its body returns. Once the transaction has
  * committed, set() and delete() throw with code ASYNC_TRANSACTION and change
  * nothing: a callback that went on after an `await` would otherwise write into
- * memory and never into the log. Reads still answer from the transaction's own
- * snapshot.
+ * memory and never into the log. A write to a transaction that was aborted is
+ * dropped without an error, since its caller has had one. Reads still answer from
+ * the transaction's own snapshot.
  *
  * Buffer ownership: the kernel COPIES every key and value that crosses this
  * boundary, in both directions. A caller may freely reuse a scratch buffer
@@ -407,32 +408,37 @@ function ownCopy(bytes: Uint8Array): Uint8Array {
  * A transaction backed by `working`, a mutable snapshot of the committed store.
  * Reads and writes hit the snapshot directly, which is what gives
  * read-your-writes; the caller commits or discards the snapshot as a whole.
- * Every mutation is first handed to `record`, which keeps it for the log, or
- * throws once the transaction has committed and so leaves the snapshot as it is.
+ * Every mutation is also appended to `journal`, the redo record a durable
+ * database writes to its log on commit (and ignores when purely in-memory). It
+ * gets there last: the stack can run out in the change itself, and when the body
+ * catches that and goes on, the write that failed is in neither of the two.
+ * `assertOpen` throws once the transaction has committed.
  *
  * Every buffer is copied at this boundary — caller buffers on the way in,
  * kernel buffers on the way out — so no caller mutation can ever reach the
  * committed store or desynchronize memory from disk. What is stored is always a
  * plain Uint8Array, so on the way out slice() is a copy.
  */
-function makeTransaction(working: StoredEntry[], record: (op: Op) => void): Transaction {
+function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () => void): Transaction {
   return {
     get(key) {
       const { found, index } = locate(working, key);
       return found ? (working[index] as StoredEntry).value.slice() : undefined;
     },
     set(key, value) {
+      assertOpen();
       // One copy each, shared by the store and the journal: both treat entries
       // as immutable, so sharing the copy is safe and halves the allocations.
       const ownedKey = ownCopy(key);
       const ownedValue = ownCopy(value);
-      record({ kind: "set", key: ownedKey, value: ownedValue });
       applySet(working, ownedKey, ownedValue);
+      journal.push({ kind: "set", key: ownedKey, value: ownedValue });
     },
     delete(key) {
+      assertOpen();
       const ownedKey = ownCopy(key);
-      record({ kind: "delete", key: ownedKey });
       applyDelete(working, ownedKey);
+      journal.push({ kind: "delete", key: ownedKey });
     },
     *getRange(start, end) {
       // Snapshot REFERENCES to the matching entries when iteration starts (a
@@ -1097,14 +1103,13 @@ export const open: Open = (options) => {
         const journal: Op[] = [];
         let over = false;
         const result = run(
-          makeTransaction(working, (op) => {
+          makeTransaction(working, journal, () => {
             if (over) {
               throw new LibreDbError(
                 "ASYNC_TRANSACTION",
                 "transact() body must be synchronous; an async callback cannot commit correctly",
               );
             }
-            journal.push(op);
           }),
         );
         // An async body returns a pending Promise: any write after its first
