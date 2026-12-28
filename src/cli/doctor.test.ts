@@ -143,10 +143,11 @@ test("a healthy headerless v0.1.x database", () => {
   const path = legacy();
   expect(diagnose(path)).toEqual({
     lines: [
-      `${path}  148 bytes  format v0.1.x, which db.compact() turns into v1`,
+      `${path}  148 bytes  format v0.1.x; db.compact() turns it into v1, ` +
+        "which libredb 0.1.3 and older cut to nothing when they open it",
       "  integrity:  ok, 1 keys",
       "  torn tail:  none",
-      "  dead bytes: 50, which db.compact() frees",
+      "  dead bytes: 50",
       "  lock:       not held",
     ],
     code: 0,
@@ -431,10 +432,16 @@ const withLeftover = (path: string, lock?: string): [text: string | undefined, c
 };
 
 test("the file of a compaction beside a whole database", () => {
-  const deletable = "  leftover:   <beside>, 10 bytes, of a compaction that a crash cut short; you can delete it";
+  // An open that cut a damaged end off leaves a whole file too, with fewer commits.
+  const keep =
+    "if something is missing from the database it may be in there, " +
+    "so copy it elsewhere before the next db.compact(), which deletes it, and run doctor on the copy";
+  const deletable =
+    "  leftover:   <beside>, 10 bytes, of a compaction that a crash cut short; " +
+    `${keep}; if nothing is missing, you can delete it`;
   const underWay =
     "  leftover:   <beside>, 10 bytes, of a compaction that is under way, or that a crash cut short; " +
-    "leave it while the lock is held";
+    `leave it while the lock is held; ${keep}`;
   expect(withLeftover(healthy())).toEqual([deletable, 1]);
   expect(withLeftover(healthy(), lockOf(DEAD_PID))).toEqual([deletable, 1]);
   expect(withLeftover(healthy(), "somebody's own text")).toEqual([deletable, 1]);
@@ -468,7 +475,8 @@ test("dead bytes are what a real compact() frees", () => {
   });
   db.close();
   const none = "  dead bytes: none that db.compact() could free";
-  for (const path of [healthy(), legacy(), thousand]) {
+  const old = legacy();
+  for (const path of [healthy(), old, thousand]) {
     const said = diagnose(path).lines[3];
     const before = statSync(path).size;
     const real = open({ path });
@@ -477,7 +485,7 @@ test("dead bytes are what a real compact() frees", () => {
     const freed = before - statSync(path).size;
     // In one transaction the thousand share a header. compact() gives each its own, so the file grows.
     expect(freed > 0).toBe(path !== thousand);
-    expect(said).toBe(freed > 0 ? `  dead bytes: ${freed}, which db.compact() frees` : none);
+    expect(said).toBe(freed > 0 ? `  dead bytes: ${freed}${path === old ? "" : ", which db.compact() frees"}` : none);
     expect(diagnose(path).lines[3]).toBe(none);
   }
 });
@@ -590,10 +598,12 @@ test("a tail that begins at the same byte at every look is reported: damage behi
   }
 });
 
-test("with something wrong no line is unsafe to follow alone: the copy comes first", () => {
+test("--force, db.compact() and a backup are named with the copy, or with when not to", () => {
   const { path: torn, half } = halfWritten();
   const old = Buffer.concat([legacyRecord("k", "a"), legacyRecord("k", "b").subarray(0, 9)]); // nothing dead
-  const wrong: [what: string, contents: Uint8Array, step: (path: string, nth: number) => void][] = [
+  const files: [what: string, contents: Uint8Array, step: (path: string, nth: number) => void][] = [
+    ["healthy", readFileSync(healthy()), () => {}],
+    ["healthy, v0.1.x", readFileSync(legacy()), () => {}],
     ["refusal", readFileSync(damaged()), () => {}],
     ["empty", new Uint8Array(), () => {}],
     ["settled tail", Buffer.concat([readFileSync(torn), half]), () => {}],
@@ -606,20 +616,26 @@ test("with something wrong no line is unsafe to follow alone: the copy comes fir
   ];
   const locks = [undefined, held(), lockOf(DEAD_PID), lockOf(7, "some-other-host"), "", "somebody's own text"];
   const unsafe = new Set<string>();
-  for (const [what, contents, step] of wrong) {
+  for (const [what, contents, step] of files) {
+    const isHealthy = what.startsWith("healthy");
     for (const lock of locks) {
       for (const leftover of [false, true]) {
+        if (what === "healthy" && !leftover) continue; // nothing to copy, so the hints are said
         const path = tempPath();
         writeFileSync(path, contents);
         if (lock !== undefined) writeFileSync(`${path}.lock`, lock);
         if (leftover) writeFileSync(`${path}.libredb-compact`, "half of it");
         for (const line of during(path, (nth) => step(path, nth)).lines) {
           const copy = line.search(/copy (the file and any leftover|it) elsewhere/);
-          const asks = line.search(/--force|call db\.compact\(\)/);
+          // On a healthy file --force costs nothing: there is no tail to cut off.
+          const asks = line.search(isHealthy ? /call db\.compact\(\)/ : /--force|call db\.compact\(\)/);
           const isSafe =
             (asks === -1 || (copy !== -1 && copy < asks)) &&
             (!line.includes("backup") || line.includes("only when no running application still has")) &&
-            (!line.includes("db.compact()") || asks !== -1 || line.includes("db.compact() deletes it, so copy it"));
+            (!line.includes("db.compact()") ||
+              asks !== -1 ||
+              /^ {2}leftover: .*copy it elsewhere/.test(line) ||
+              (isHealthy && !leftover && line.includes("which libredb 0.1.3 and older cut to nothing")));
           if (!isSafe) unsafe.add(`${what}: ${line.replaceAll(path, "<path>")}`);
         }
       }

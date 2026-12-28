@@ -236,7 +236,8 @@ function describeTail({ seen: { torn, size }, settled }: Settled<Finding>, wrong
 }
 
 /** What to do with the file of a compaction. The only whole copy may be the one that
- * looks like rubbish. */
+ * looks like rubbish, also beside a database that reads whole: an open that cut a damaged
+ * end off left it so, or a backup. Whether commits are missing, only its reader knows. */
 function describeLeftover(wrong: boolean, lock: LockState): string {
   if (wrong) {
     return (
@@ -244,18 +245,24 @@ function describeLeftover(wrong: boolean, lock: LockState): string {
       "so copy it elsewhere first, and run doctor on the copy"
     );
   }
+  const ask =
+    "if something is missing from the database it may be in there, so copy it elsewhere before the next " +
+    "db.compact(), which deletes it, and run doctor on the copy";
   if (mayBeInUse(lock)) {
-    return "of a compaction that is under way, or that a crash cut short; leave it while the lock is held";
+    return `of a compaction that is under way, or that a crash cut short; leave it while the lock is held; ${ask}`;
   }
-  return "of a compaction that a crash cut short; you can delete it";
+  return `of a compaction that a crash cut short; ${ask}; if nothing is missing, you can delete it`;
 }
 
 function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, rewrite }: Surroundings): string[] {
   const { size, refusal, headed, torn, keys, compacted } = file.seen;
   const dead = size - torn - compacted;
   const line = (what: string, text: string): string => `  ${`${what}:`.padEnd(11)} ${text}`;
-  /** What db.compact() is good for, as long as it is not to wait for a copy. */
-  const hint = (text: string): string => (wrong ? "" : text);
+  // What db.compact() is good for is said only where nothing has to be copied before it. For
+  // a v0.1.x file the first line says it, with what it does to an application of that time.
+  const mayCompact = !wrong && rewrite === undefined;
+  const upgrade = "; db.compact() turns it into v1, which libredb 0.1.3 and older cut to nothing when they open it";
+  const hint = (text: string): string => (mayCompact && headed ? text : "");
   const lines: string[] = [];
   if (refusal !== undefined) {
     const { code, message } = refusal;
@@ -274,7 +281,7 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
     );
   } else {
     lines.push(
-      `${path}  ${size} bytes  format ${headed ? "v1" : `v0.1.x${hint(", which db.compact() turns into v1")}`}`,
+      `${path}  ${size} bytes  format ${headed ? "v1" : `v0.1.x${mayCompact ? upgrade : ""}`}`,
       line("integrity", `ok, ${keys} keys`),
       line("torn tail", describeTail(file, wrong)),
       line(
