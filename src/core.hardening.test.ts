@@ -545,6 +545,103 @@ test("a failed commit that cannot be taken back either is reported with the erro
   expect(errorFrom(() => db.transact((tx) => tx.get(bytes(1)))).code).toBe("FAILED");
 });
 
+// --- a commit whose record cannot be made never gets near the disk ---
+
+/** Put `make` in the place of the constructor Uint8Array while `body` runs. */
+function withArraysFrom(make: (from: Uint8Array | number) => unknown, body: () => void): void {
+  const real = globalThis.Uint8Array;
+  // A constructor that returns an object gives that one to its caller.
+  globalThis.Uint8Array = function (from: Uint8Array | number) {
+    return make(from);
+  } as unknown as Uint8ArrayConstructor;
+  try {
+    body();
+  } finally {
+    globalThis.Uint8Array = real;
+  }
+}
+
+const noMemory = new RangeError("no memory for that array");
+
+test("a transaction too long for one record is refused, and the database goes on", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(8), bytes(80)));
+  const before = [...file.data];
+
+  /** Commit one key for each of `lengths`, with a value that claims to be that long. It takes no memory, and an array
+   * that would is not made: whatever the kernel does, nothing here allocates gigabytes. */
+  const commit = (...lengths: number[]): void => {
+    const real = Uint8Array;
+    const entries = lengths.map((_, i) => ({ key: bytes(i + 1), value: new Uint8Array(100 + i) }));
+    withArraysFrom(
+      (from) => {
+        if (typeof from !== "number")
+          return from.length < 100 ? new real(from) : { length: lengths[from.length - 100] };
+        if (from > 2 ** 20) throw noMemory;
+        return new real(from);
+      },
+      () =>
+        db.transact((tx) => {
+          for (const { key, value } of entries) tx.set(key, value);
+        }),
+    );
+  };
+
+  // The length of a payload has 32 bits, and a set takes ten bytes of it beside the value: a tag, two lengths, the key.
+  for (const lengths of [[2 ** 31, 2 ** 31], [2 ** 32 - 10]]) {
+    const error = errorFrom(() => commit(...lengths));
+    expect(error.code).toBe("INVALID_ARGUMENT");
+    expect(error.message).toMatch(/4 GiB/);
+    expect(file.data).toEqual(before);
+    expect(db.transact((tx) => tx.get(bytes(1)))).toBeUndefined();
+  }
+  expect(() => commit(2 ** 32 - 11)).toThrow(noMemory); // a byte less fits, if there is memory for it
+
+  db.transact((tx) => tx.set(bytes(9), bytes(90)));
+  db.close();
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual([
+    { key: bytes(8), value: bytes(80) },
+    { key: bytes(9), value: bytes(90) },
+  ]);
+  reopened.close();
+});
+
+test("a commit whose record cannot be made leaves the database as it was", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  const real = Uint8Array;
+  // Once for the first commit, which makes the file's header as well, and once for a later one.
+  for (const key of [1, 2]) {
+    const before = [...file.data];
+    const [ownKey, ownValue] = [bytes(key), bytes(10)];
+    let error: unknown;
+    try {
+      withArraysFrom(
+        (from) => {
+          if (typeof from === "number") throw noMemory; // the kernel's own arrays; the copies of what is set are made
+          return new real(from);
+        },
+        () => db.transact((tx) => tx.set(ownKey, ownValue)),
+      );
+    } catch (thrown) {
+      error = thrown;
+    }
+    expect(error).toBe(noMemory); // as it is: nothing has failed on the disk
+    expect(file.data).toEqual(before);
+    expect(db.transact((tx) => tx.get(bytes(key)))).toBeUndefined();
+    db.transact((tx) => tx.set(bytes(key), bytes(20)));
+  }
+  db.close();
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))].map((entry) => entry.value))).toEqual([
+    bytes(20),
+    bytes(20),
+  ]);
+  reopened.close();
+});
+
 // --- issue #14: keys and values are copied at the API boundary ---
 
 // A Buffer is a Uint8Array too, and the usual one under Node, but its slice() is a view of the same memory.

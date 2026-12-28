@@ -39,7 +39,7 @@ export const version = "0.3.1";
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
  *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
  *   - LOCKED               another writer holds the database open
- *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
+ *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of 4 GiB or more
  */
 export type ErrorCode =
   | "CLOSED"
@@ -570,7 +570,14 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     if (op.kind === "set") size += 4 + op.value.length;
   }
 
-  const payload = new Uint8Array(size);
+  if (size > 0xffffffff) {
+    // Its length does not fit the header, which would then promise a short record.
+    throw new LibreDbError("INVALID_ARGUMENT", `a transaction of ${size} bytes is over the limit of 4 GiB; split it`);
+  }
+
+  const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
+  const record = new Uint8Array(header + size);
+  const payload = record.subarray(header);
   let off = 0;
   for (const op of ops) {
     payload[off++] = op.kind === "set" ? OP_SET : OP_DELETE;
@@ -586,8 +593,6 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     }
   }
 
-  const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
-  const record = new Uint8Array(header + size);
   writeU32(record, 0, size);
   if (legacy) {
     writeU32(record, 4, crc32(payload));
@@ -598,7 +603,6 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     writeU32(record, 4, crc32(record.subarray(0, 4)));
     writeU32(record, 8, crc32(payload));
   }
-  record.set(payload, header);
   return record;
 }
 
@@ -867,9 +871,12 @@ function finishReplay(
 
 /** A durable backing store: append committed records, then release the file. */
 interface Log {
-  /** Append one transaction's ops and fsync before returning, so a successful
+  /** One transaction's ops as the bytes to append. Fails without having touched
+   * the file. */
+  encode(ops: readonly Op[]): Uint8Array;
+  /** Append what {@link encode} made and fsync before returning, so a successful
    * call means the commit is on disk. */
-  append(ops: readonly Op[]): void;
+  append(record: Uint8Array): void;
   /** Write a second log that sets just `entries`, whole and on disk. This one is
    * untouched, so failing here costs nothing. */
   rewrite(entries: readonly StoredEntry[]): RewriteFile;
@@ -905,17 +912,18 @@ function openLog(
   return {
     entries: recovery.entries,
     log: {
-      append(ops) {
-        let record = encodeRecord(ops, legacy);
-        if (needsHeader) {
-          // First commit of a new database: header and record go down in ONE
-          // append, so a crash can only ever leave a recognizable prefix
-          // (handled by recover()) — never a headerless fragment.
-          const first = new Uint8Array(FILE_HEADER + record.length);
-          first.set(encodeFileHeader(), 0);
-          first.set(record, FILE_HEADER);
-          record = first;
-        }
+      encode(ops) {
+        const record = encodeRecord(ops, legacy);
+        if (!needsHeader) return record;
+        // First commit of a new database: header and record go down in ONE
+        // append, so a crash can only ever leave a recognizable prefix
+        // (handled by recover()) — never a headerless fragment.
+        const first = new Uint8Array(FILE_HEADER + record.length);
+        first.set(encodeFileHeader(), 0);
+        first.set(record, FILE_HEADER);
+        return first;
+      },
+      append(record) {
         const end = file.size();
         try {
           file.append(record);
@@ -1088,8 +1096,12 @@ export const open: Open = (options) => {
         // Reached only if run() did not throw. Make the commit DURABLE before
         // exposing it in memory. If the append or fsync fails, the log is cut
         // back to where it was, memory keeps the prior state, and the database
-        // latches (see `failed`).
-        if (log !== null && journal.length > 0) persist("commit", () => log.append(journal));
+        // latches (see `failed`). Failing to make the record (it is too long, or
+        // there is no memory for it) only aborts: the disk had no part in it.
+        if (log !== null && journal.length > 0) {
+          const record = log.encode(journal);
+          persist("commit", () => log.append(record));
+        }
         committed = working;
         return result;
       } finally {
