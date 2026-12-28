@@ -18,7 +18,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1194 | 569 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1201 | 572 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
 | `src/cli/run.ts` | CLI command implementations | 395 | 281 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
@@ -33,7 +33,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4007** | **1986** |
+| **Subtotal** | | **4014** | **1989** |
 
 ## Simulation / test-running harness (DST)
 
@@ -53,9 +53,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4007 | 1986 |
+| Shipped engine | 4014 | 1989 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **4966** | **2521** |
+| **All production source** | **4973** | **2524** |
 
 ## Shipped size
 
@@ -64,9 +64,9 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.135 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~67 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~211 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Public entry, bundled | **6.164 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| npm tarball | ~68 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~212 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6.5 kB** budget (and the browser entry under **5.5 kB**) as part of
@@ -76,7 +76,7 @@ byte-level analog of the core line-count discipline.
 
 ## Notes
 
-- The entire durability core lives in a single file (`src/core.ts`, 569 lines of
+- The entire durability core lives in a single file (`src/core.ts`, 572 lines of
   code), with everything else being thin lenses, adapters, and tooling layered
   on top — consistent with the FoundationDB-style architecture described in
   `DESIGN.md`.

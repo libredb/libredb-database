@@ -123,8 +123,9 @@ Keys are bytes, not strings, on purpose:
 ### The data structure
 
 The committed store is a list of **blocks**. A block is a sorted array of 1 to 128
-`{ key, value }` entries, and the blocks follow one another in key order. No block is
-ever changed: a write puts a changed copy in its place. That is the whole structure.
+`{ key, value }` entries, and the blocks follow one another in key order. No block that
+a transaction can see is ever changed: a write puts a changed copy in its place. That is
+the whole structure.
 Three operations work on it:
 
 ```
@@ -137,7 +138,8 @@ locate(blocks, k)   two binary searches: the last block that begins at or before
 
 applySet / applyDelete   insert/overwrite or remove, in a copy of that one block. A
                     block of 129 is cut in two halves; one with nothing left
-                    is taken out of the list.
+                    is taken out of the list. Recovery, whose blocks nobody
+                    has seen yet, changes them in place.
 ```
 
 `locate` doing double duty (where it is, or where it would go) is what makes a range
@@ -161,8 +163,8 @@ that trade is accepted on purpose: the budget is comprehension, not throughput
 
 Why blocks and not one sorted array? It was one until 2026-12-28. In one array an
 insert moves everything behind it, in its transaction and again in every replay of
-the log: 300,000 records whose keys were written in random order (UUIDs) took 52
-seconds to open on Node, and take 1.2 in blocks. And every transaction, a mere read
+the log: 300,000 records whose keys were written in random order (UUIDs) took between
+11 and 55 seconds to open on Node, and take 1.2 in blocks. And every transaction, a mere read
 included, copied the whole array. Now an insert moves the entries of one block, and
 a transaction copies a list that is, in a large store, at least 64 times shorter, as
 long as nothing was deleted.
@@ -230,7 +232,7 @@ transact(run):
 Three ideas are folded together here:
 
 1. **Copy-on-write.** Each transaction works on a copy of the list of blocks and
-   shares the blocks, which never change.
+   shares the blocks, which no write changes.
    Success is `committed = working` -- a single reference assignment. An abort is
    simply never reaching that line, so there is *no rollback code*: the discarded
    copy is just garbage-collected. Read-your-writes is free, because the body
