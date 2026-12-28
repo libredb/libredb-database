@@ -203,7 +203,7 @@ test(
           ...[1, 2, 3, 4].map((behind) => ({ faults: [fault, fault + behind], tries: 1 })),
           // The clean-up fails in its flush, and so does the next compaction, before it did anything.
           { faults: [fault, fault + 2, fault + 4], tries: 2 },
-        ].flatMap((faults) => hows.map((quiet) => ({ ...faults, quiet })))) {
+        ].flatMap(({ faults, tries }) => hows.map((quiet) => ({ faults, tries, quiet })))) {
           for (let cutAfter = 0, over = false; !over; cutAfter++) {
             const run = `seed ${seed}, ${how.quiet ? "quiet" : "loud"}, ${how.tries} tries, faults after ${how.faults.join(", ")}, power gone after ${cutAfter}`;
             const result = named(run, () => compactWithFaults(seed, from, how, cutAfter));

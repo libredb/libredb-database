@@ -184,11 +184,11 @@ const unreadableFrom = (
   };
 };
 
-const CLAIMS = [
-  (_came: number, asked: number): number => asked,
-  (_came: number, asked: number): number => asked + 30_698,
-  (came: number): number => came + 1,
-];
+const CLAIMS = {
+  all: (_came: number, asked: number): number => asked,
+  more: (_came: number, asked: number): number => asked + 30_698,
+  "one byte more than came": (came: number): number => came + 1,
+};
 
 /** The file of a few small commits, to key 0 and up. */
 const small = (commits: number): Uint8Array => {
@@ -201,11 +201,11 @@ const small = (commits: number): Uint8Array => {
 
 test("a read that fails is never the end of the log, though the browser says that all of it came", () => {
   const file = small(5);
-  for (const claim of CLAIMS) {
+  for (const [says, claim] of Object.entries(CLAIMS)) {
     for (let end = 0; end < file.length; end++) {
       const backing: { bytes: Uint8Array } = { bytes: file.slice() };
       const fs = opfsFileSystem(unreadableFrom(backing, end, claim));
-      expect(() => open({ path: "db", fs }), `${claim}, nothing from ${end} on`).toThrow(
+      expect(() => open({ path: "db", fs }), `it says ${says}, nothing from ${end} on`).toThrow(
         expect.objectContaining({ code: "INCOMPLETE_READ" }),
       );
       expect(backing.bytes).toEqual(file);
@@ -215,12 +215,12 @@ test("a read that fails is never the end of the log, though the browser says tha
 
 test("a read that fails once is made again, and everything is there", () => {
   const file = small(5);
-  for (const claim of CLAIMS) {
+  for (const [says, claim] of Object.entries(CLAIMS)) {
     for (let end = 0; end < file.length; end++) {
       const backing: { bytes: Uint8Array } = { bytes: file.slice() };
       const db = open({ path: "db", fs: opfsFileSystem(unreadableFrom(backing, end, claim, 1)) });
       const found = db.transact((tx) => [0, 1, 2, 3, 4].map((i) => tx.get(bytes(i))));
-      expect(found, `${claim}, nothing from ${end} on`).toEqual([0, 1, 2, 3, 4].map((i) => bytes(i, 0)));
+      expect(found, `it says ${says}, nothing from ${end} on`).toEqual([0, 1, 2, 3, 4].map((i) => bytes(i, 0)));
       expect(backing.bytes).toEqual(file);
       db.close();
     }
@@ -713,13 +713,13 @@ test("a write that takes nothing is an error, also where it goes over the log an
         const run = `write ${failing} claims ${claim}`;
         const backing = { bytes: file.slice() };
         const real = fakeHandle(backing);
-        let noticeable = false;
+        let noticeable = 0;
         writes = 0;
         const write: SyncAccessHandle["write"] = (buffer, options) => {
           if (writes++ !== failing) return real.write(buffer, options);
           const at = options?.at ?? 0;
           // The header is written once more as it is. If that takes nothing and says all, nothing is missing.
-          noticeable = onTop !== 0 || Buffer.compare(backing.bytes.subarray(at, at + buffer.length), buffer) !== 0;
+          if (onTop !== 0 || Buffer.compare(backing.bytes.subarray(at, at + buffer.length), buffer) !== 0) noticeable++;
           return buffer.length + onTop;
         };
         let failure: unknown;
@@ -728,7 +728,7 @@ test("a write that takes nothing is an error, also where it goes over the log an
         } catch (error) {
           failure = error;
         }
-        if (noticeable) expect(String(failure), run).toMatch(/OPFS write of \d+ bytes at offset \d+ is incomplete/);
+        if (noticeable > 0) expect(String(failure), run).toMatch(/OPFS write of \d+ bytes at offset \d+ is incomplete/);
         else expect(failure, run).toBeUndefined();
         expectAllOfWorn(backing, run);
       }
