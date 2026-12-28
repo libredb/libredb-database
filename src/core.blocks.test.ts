@@ -255,6 +255,17 @@ test("a range gives the entries from before the writes that split its blocks", (
   });
 });
 
+test("a range that ends early does not look into the blocks behind it", () => {
+  const db = open();
+  db.transact((tx) => span(0, 10_000).forEach((n) => tx.set(key(n), key(n)))); // more than 100 blocks
+  // A comparison with the end asks for its length, once or twice, so this counts them.
+  const end = key(20);
+  let asked = 0;
+  Object.defineProperty(end, "length", { get: () => (asked++, 2) });
+  expect(db.transact((tx) => rows(tx, key(10), end))).toBe(asRows(span(10, 20)));
+  expect(asked).toBeLessThan(20); // the block where it ends takes 8 comparisons at most, all blocks would take 1,000
+});
+
 // --- a write that stops half way ---
 
 /** Run `write` with call number `n` (from 0) of slice() or splice() on an array throwing, as it does when the stack

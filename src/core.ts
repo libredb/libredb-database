@@ -472,7 +472,7 @@ function makeTransaction(working: Blocks, journal: Op[], assertOpen: () => void)
     },
     *getRange(start, end) {
       // Snapshot REFERENCES to the matching entries when iteration starts (a
-      // generator body runs at the first next()). Walking the live array by
+      // generator body runs at the first next()). Walking the live blocks by
       // index instead would let a delete-during-scan shift entries under the
       // cursor and silently skip them — the classic delete-while-scanning bug.
       // Entries are immutable once stored, so holding references is safe.
