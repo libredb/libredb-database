@@ -76,6 +76,9 @@ const REACH = 2 ** 32;
 /** How much is written or copied at once. A call can cost a browser more than the
  * writing itself, so a compaction does not make one for every key. */
 const PIECE = 1 << 16;
+/** The most that one call is asked to read or write. Browsers refuse 2 GiB, so a
+ * database that had grown past that took every commit and never opened again. */
+const MOST = 2 ** 30;
 
 /** Is this the header of a log, with exactly this `mark`? */
 function isHeader(bytes: Uint8Array, mark: number): boolean {
@@ -98,7 +101,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     // would have recovery truncate committed data. Mirrors write().
     const buffer = new Uint8Array(length);
     for (let filled = 0; filled < length;) {
-      const count = handle.read(buffer.subarray(filled), { at: offset + filled });
+      const count = handle.read(buffer.subarray(filled, filled + MOST), { at: offset + filled });
       if (count === 0) {
         throw new LibreDbError("INCOMPLETE_READ", `OPFS read returned ${filled} of ${length} bytes`);
       }
@@ -113,7 +116,7 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     // write would persist a torn record while fsync reports success. This
     // mirrors the node-fs adapter's writeSync loop.
     for (let written = 0; written < data.length;) {
-      written += handle.write(data.subarray(written), { at: offset + written });
+      written += handle.write(data.subarray(written, written + MOST), { at: offset + written });
     }
   };
 
