@@ -252,7 +252,8 @@ export interface RewriteFile extends WalFile {
  * {@link OpenOptions.onRecovery} so a torn-tail truncation is never silent. */
 export interface RecoveryInfo {
   /** Bytes discarded from the tail of the log: the remains of a commit a crash
-   * interrupted mid-append. Always > 0 when the callback fires. */
+   * interrupted mid-append or, on OPFS, of a compaction, which lost nothing.
+   * Always > 0 when the callback fires. */
   readonly truncatedBytes: number;
 }
 
@@ -459,6 +460,9 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
 // length that would misclassify the damage as a torn tail. Files written by
 // v0.1.x predate the file header and use 8-byte record headers with no header
 // checksum; recovery still reads them (see recover()).
+//
+// The top bit of the version is taken: adapter/opfs.ts sets it in a file in which
+// it has a compacted log to put in the old one's place.
 //
 // The payload is the transaction's mutations back to back. Each op is:
 //   set:    [u8 1][u32 keyLength][key][u32 valueLength][value]

@@ -199,8 +199,18 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   state and nothing else, as a second file renamed over the first, and the DST loses power in the
   middle of every write it does. "The WAL is the database" stands: there is still no separate data
   file and no checkpoint. Decided along with it: the trigger is manual, because the rewrite is
-  synchronous and only the application knows when a pause is welcome; and OPFS does not have it,
+  synchronous and only the application knows when a pause is welcome; and OPFS did not get it then,
   because a sync access handle cannot take another file's place.
+  **Update (2026-12-28, compaction on OPFS):** the adapter now does it inside the one file it has: it
+  writes the new log behind the old one, marks it as the one that counts, copies it to the front and
+  cuts the rest off (`src/adapter/opfs.ts` lists the states). The kernel does not change, and neither
+  does the way an application opens a database. The price is the top bit of the format version: it is
+  that mark, so a file that is interrupted from there on is a newer format to every reader but this
+  adapter, and refused. Decided against: a second handle that the application would have to open and
+  pass in (more API, and still no rename); an asynchronous helper around `move()` (not in the standard,
+  and it needs the handle closed); swapping the file inside the kernel (the platform's limits belong in
+  its adapter); and holding the new log in memory (as much again as the live data, on the devices that
+  have the least).
 
 ## 8. Lineage of the idea
 

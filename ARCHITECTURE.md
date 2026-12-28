@@ -452,6 +452,25 @@ record: recovery drops a damaged *last* record as a torn append, which is right 
 a commit a crash cut short, but this log was whole before anything could read it, so
 no data may sit where damage would be taken for a tear.
 
+A browser has no such rename. The handle it gives a Worker stands for one file, so
+the OPFS adapter does all of it inside that file, with a flush after every step:
+
+```
+  old log | fence                             the fence is where recovery stops reading
+  old log | fence | new log | its start       so the old log still counts
+  OLD LOG | fence | new log | its start       marked in the header: now the new one does
+  NEW LOG | fence                             copied to the front, then the rest cut off
+  new log | fence                             the mark taken back
+  new log
+```
+
+The fence is the beginning of a record that promises more than the file can hold, in
+other words a torn append, so the kernel needs to know nothing about any of this. A
+file with the mark is refused by the kernel as a newer format; the adapter sees it
+first, when it opens the file, and finishes the job. It can start over as often as it
+is interrupted, because the new log stays where it was written until its copy is
+complete.
+
 It is a call you make, not something the kernel does by itself. The rewrite holds
 everything up while it runs, and only the application knows when that is welcome.
 
@@ -822,7 +841,7 @@ by staying small and correct, not by absorbing every feature.
 | `lens/relational.ts`  | lens         | schema-validated tables, where/select/join           |
 | `lens/catalog.ts`     | edge         | reserved namespace, registry, validate-on-reopen     |
 | `adapter/node-fs.ts`  | edge         | the real `node:fs` WAL adapter (fd reads, directory fsync, lock file) |
-| `adapter/opfs.ts`     | edge         | the browser OPFS WAL adapter                         |
+| `adapter/opfs.ts`     | edge         | the browser OPFS WAL adapter, which compacts inside its one file |
 | `cli/`                | tooling      | the libredb CLI (inspect, stats, get, scan, export, set, delete, import) and the read-only filesystem |
 | `index.ts`            | public       | the Node npm export surface                          |
 | `browser.ts`          | public       | the browser export surface (no Node built-ins)       |
