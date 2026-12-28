@@ -5,8 +5,8 @@
 // JSR manifest, which carries its own version), and every version that a reader can
 // copy from the documents: an esm.sh address (`libredb@1.2.3`) or an image tag
 // (`libredb:1.2.3`). Those must never drift behind a release, because 0.1.3 empties
-// a file of today when it writes to it. The tests in core.test.ts are the backstop
-// if this ever fails to run.
+// a file of today, the library when it opens it and the CLI with its first write.
+// The tests in core.test.ts are the backstop if this ever fails to run.
 //
 // Kept OUT of src/core.ts (no runtime package.json read in the guarded core)
 // and out of the gate; it runs only in the release flow (changeset:version).
