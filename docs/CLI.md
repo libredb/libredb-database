@@ -100,7 +100,8 @@ app.libredb  175 bytes  format v1
   damaged. As a rule that is one commit that a crash cut short; behind damage it can
   be many. The next writable open cuts it off.
 - **dead bytes**: overwritten values and deleted keys. They cost time at every
-  open, and `db.compact()` removes them.
+  open, and `db.compact()` removes them. It also turns a v0.1.x file into v1, which
+  libredb 0.1.3 and older cut to nothing when they open it, without an error.
 - **lock**: who has the database open for writing, or why the lock can go. An
   application that had the file open before something went wrong with it still has
   the data in memory, and a restart loses that. So do not stop it. Copy the file
@@ -111,7 +112,9 @@ app.libredb  175 bytes  format v1
   has taken the place of the one it has open: the running application then holds the
   only copy, so read it out there before it ends.
 - **leftover**: only there when a compaction was cut short, or is running. Its file
-  may be the last whole copy when something is wrong with the database.
+  may be the last whole copy when something is wrong with the database, or was: an open
+  that cuts a damaged end off leaves a file that reads `ok` and has fewer commits.
+  `db.compact()` deletes it, so copy it elsewhere first when something is missing.
 
 The exit code is for scripts: `0` nothing to do, `1` the database opens and there
 is something to look at, `2` it does not open or could not be examined. A

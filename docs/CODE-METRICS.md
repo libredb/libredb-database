@@ -24,7 +24,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/lens/document.ts` | Document lens | 314 | 137 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 566 | 318 |
 | `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
-| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 325 | 240 |
+| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 332 | 245 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
@@ -34,7 +34,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4420** | **2278** |
+| **Subtotal** | | **4427** | **2283** |
 
 ## Simulation / test-running harness (DST)
 
@@ -54,9 +54,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4420 | 2278 |
+| Shipped engine | 4427 | 2283 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5379** | **2813** |
+| **All production source** | **5386** | **2818** |
 
 ## Shipped size
 
