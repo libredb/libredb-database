@@ -107,6 +107,28 @@ export function injectTornTail(fs: SimFS): void {
   fs.open(WAL_PATH).append(scratch.durableBytes(WAL_PATH).subarray(start, -1));
 }
 
+/** A log as a crash left it, and the state that recovery has to find in it. */
+interface CrashedSeed {
+  readonly fs: SimFS;
+  readonly expected: Map<string, string>;
+}
+
+/**
+ * The first half of {@link runSeed}, up to the crash: run the seeded workload,
+ * leave a torn append behind it and cut the power. Nothing has recovered the log
+ * yet, so a test can do that in a way of its own. Deterministic, like the whole.
+ */
+export function crashedSeed(seed: number, options?: WorkloadOptions): CrashedSeed {
+  const fs = new SimFS(seed);
+  const steps = generateWorkload(seed, options);
+
+  // Run the workload, then simulate a crash WITHOUT a graceful close.
+  runWorkload(open({ path: WAL_PATH, fs }), steps);
+  injectTornTail(fs);
+  fs.crash();
+  return { fs, expected: modelAfter(steps) };
+}
+
 /**
  * Run one seed end-to-end and return the result. Deterministic: the same seed
  * (and options) always produces the identical run, so this doubles as the
@@ -124,16 +146,7 @@ export function injectTornTail(fs: SimFS): void {
  * {@link isCommittedPrefix}, which the test suite asserts on every seed.
  */
 export function runSeed(seed: number, options?: WorkloadOptions): SeedResult {
-  const fs = new SimFS(seed);
-  const steps = generateWorkload(seed, options);
-
-  // Run the workload, then simulate a crash WITHOUT a graceful close.
-  runWorkload(open({ path: WAL_PATH, fs }), steps);
-  const expected = modelAfter(steps);
-
-  injectTornTail(fs);
-  fs.crash();
-
+  const { fs, expected } = crashedSeed(seed, options);
   const recovered = dump(open({ path: WAL_PATH, fs }));
   return { seed, recovered, expected, passed: mapEqual(recovered, expected) };
 }

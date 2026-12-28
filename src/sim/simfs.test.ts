@@ -136,6 +136,20 @@ test("a short read returns fewer bytes than requested, once, then reads recover"
   expect(arr(file.read(0, 5))).toEqual([1, 2, 3, 4, 5]);
 });
 
+test("armShortRead(n) lets n reads pass first", () => {
+  const sim = new SimFS(55);
+  const file = sim.open("db");
+  file.append(bytes(1, 2, 3, 4, 5));
+  file.fsync();
+
+  sim.armShortRead(2);
+  expect(arr(file.read(0, 5))).toEqual([1, 2, 3, 4, 5]);
+  expect(arr(file.read(1, 3))).toEqual([2, 3, 4]);
+  expect(file.read(0, 5).length).toBeLessThan(5);
+  // One-shot, like the one that comes at once.
+  expect(arr(file.read(0, 5))).toEqual([1, 2, 3, 4, 5]);
+});
+
 test("corrupt rejects an out-of-range offset and an unknown path", () => {
   const sim = new SimFS(1);
   const file = sim.open("db");
