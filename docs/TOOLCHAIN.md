@@ -155,10 +155,10 @@ import-time side effects, so this lets consumer bundlers tree-shake unused expor
 
 The runtime analog of the line-count discipline: a checked-in byte ceiling on the shipped public entry.
 size-limit bundles + treeshakes + minifies + brotli-compresses exactly as a consumer's bundler would and
-exits non-zero on regression. As implemented, the public entry measures **6.201 kB** (min+brotli, all
-deps) against an **8.75 kB** budget, and the browser entry measures **5.477 kB** against an **8 kB** budget -
-room for the features named below, not for an accidental heavy dep or a non-treeshakeable import. Raising the limit must be a conscious edit, the same discipline as
-the core LOC budget. The public entry's went from 6 to 6.5 kB on 2026-12-28: the lock, `compact()`,
+exits non-zero on regression. As implemented, the public entry measures **6.643 kB** (min+brotli, all
+deps) against an **8.75 kB** budget, and the browser entry measures **5.938 kB** against an **8 kB** budget -
+room for the features named below, not for an accidental heavy dep or a non-treeshakeable import.
+Raising the limit must be a conscious edit, the same discipline as the core LOC budget. The public entry's went from 6 to 6.5 kB on 2026-12-28: the lock, `compact()`,
 recovery in pieces and the checks on a transaction had filled it to 5.996 kB, and the next fix did not
 fit. The browser entry's went from 5 to 5.5 kB on 2026-12-28: `compact()` on OPFS had
 filled it to 4.98 kB, reading the log in pieces took another 0.16, what a transaction checks and
@@ -439,7 +439,7 @@ Each phase ended green through the gate, committed individually.
 1. **Lint + format (done):** Oxlint + Biome (formatter only), ESLint reduced to type-aware, `@eslint/js` removed.
 2. **Build (done):** `isolatedDeclarations` in `tsconfig.build.json`, `catalog.ts` annotation added.
 3. **Packaging (done):** attw + publint + `prepublishOnly` + `sideEffects: false` (no knip entries needed - scripts suffice).
-4. **Size budget (done):** size-limit, measured budget 8.75 kB public entry (6.201 kB actual) and 8 kB browser entry (5.477 kB actual), gate reordered (build before size).
+4. **Size budget (done):** size-limit, measured budget 8.75 kB public entry (6.643 kB actual) and 8 kB browser entry (5.938 kB actual), gate reordered (build before size).
 5. **Environment (done):** `.editorconfig`, `.bun-version`, `bunfig.toml [install] exact`, CI reads `.bun-version` (preinstall guard dropped; `.npmrc` token remediation advised).
 6. **Security + hooks (done):** `bun audit` + secretlint + `.githooks` + `core.hooksPath` (secrets + audit also in CI).
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.

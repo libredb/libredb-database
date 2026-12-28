@@ -71,7 +71,7 @@ cache.get("user:1"); // "Ada"
 // 2. Document: a collection of JSON documents under string ids.
 const logs = doc(db, "logs");
 logs.put("l1", { level: "info", message: "started", at: 1 });
-logs.find({ level: "info" }).toArray(); // [{ id: "l1", doc: { ... } }]
+logs.find({ level: "info", at: { $gte: 1 } }).toArray(); // [{ id: "l1", doc: { ... } }]
 
 // 3. Relational: a schema-validated, typed table with where / select / join.
 const users = table(db, "users", {
@@ -337,7 +337,7 @@ the recommended home is still test/dev data.
   the key-value, document, and relational lenses; the self-describing catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** secondary indexes and a richer query surface; more query operators; additional lenses;
+- **Next:** secondary indexes; additional lenses;
   real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
 
 ## The LibreDB family

@@ -19,22 +19,23 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
 | `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1203 | 572 |
-| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
+| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 371 | 158 |
 | `src/cli/run.ts` | CLI command implementations | 411 | 294 |
-| `src/lens/document.ts` | Document lens | 314 | 137 |
+| `src/lens/document.ts` | Document lens | 267 | 116 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 566 | 318 |
-| `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
-| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 332 | 245 |
-| `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
+| `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 295 | 117 |
+| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 329 | 244 |
+| `src/lens/kv.ts` | KV lens (the proof layer) | 133 | 63 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
+| `src/query/match.ts` | What a predicate means: paths, equality, order, operators | 173 | 87 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
 | `src/lens/types.ts` | Shared types | 70 | 16 |
-| `src/browser.ts` | Browser entry / export surface | 175 | 81 |
-| `src/index.ts` | Public entry / export surface | 67 | 33 |
+| `src/browser.ts` | Browser entry / export surface | 180 | 84 |
+| `src/index.ts` | Public entry / export surface | 68 | 34 |
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4429** | **2283** |
+| **Subtotal** | | **4560** | **2350** |
 
 ## Simulation / test-running harness (DST)
 
@@ -54,9 +55,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4429 | 2283 |
+| Shipped engine | 4560 | 2350 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5388** | **2818** |
+| **All production source** | **5519** | **2885** |
 
 ## Shipped size
 
@@ -65,9 +66,9 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.201 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~73 kB | The download (`bun pm pack`): 35 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~230 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Public entry, bundled | **6.643 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| npm tarball | ~76 kB | The download (`bun pm pack`): 37 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~238 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **8.75 kB** budget (and the browser entry under **8 kB**) as part of
