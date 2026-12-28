@@ -589,8 +589,8 @@ function crc32(data: Uint8Array): number {
   for (let i = 0; i < data.length; i++) {
     crc ^= data[i] as number;
     for (let bit = 0; bit < 8; bit++) {
-      // 0 minus it and not -(crc & 1): that is -0 for every even value, which no integer can hold, and the code
-      // that V8's middle compiler (Maglev) makes of this loop is then about four times slower.
+      // 0 minus it and not -(crc & 1): that is -0 for every even value, which no integer can hold, and the loop is
+      // then four to six times slower, in Firefox always and in V8 once its middle compiler (Maglev) has it.
       crc = (crc >>> 1) ^ (0xedb88320 & (0 - (crc & 1)));
     }
   }
