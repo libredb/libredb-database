@@ -234,10 +234,10 @@ transact(run) {
   const result = run(makeTransaction(working, journal, () => {
     if (over) throw new LibreDbError("ASYNC_TRANSACTION", "...");
   }));
-  //   inside, each tx.set calls the function above and then does two things:
+  //   inside, each tx.set calls the function above, makes the op, and then:
   //     applySet(working, key, value)   // (A) update the in-memory COPY   L434
-  //     journal.push({kind:"set",...})  // records the op in a list        L435
-  //   in this order: a change that throws half way must not reach the list
+  //     journal.push(op)                // records the op in a list        L435
+  //   in this order: a write that throws half way must be in neither of the two
   if (log !== null && journal.length > 0) {
     const record = log.encode(journal);       // the bytes; failing here only aborts L1129
     log.append(record);                       // (B) write to DISK (append + fsync)  L1130
@@ -422,14 +422,14 @@ artifact, and truncating there would silently destroy committed records.
 **Hot read -- queries.** Once in memory, reads never touch disk:
 
 - `get(key)` is a **binary search** over the sorted array (`locate`,
-  [`core.ts`](../src/core.ts) L355; `get` at L424) -- O(log n), like finding a
+  [`core.ts`](../src/core.ts) L355; `get` at L425) -- O(log n), like finding a
   word in a dictionary by halving.
 - `getRange(start, end)` is "find the start, walk until the end"
   ([`core.ts`](../src/core.ts) L443-465). Because the array is sorted, all keys in
   a range are contiguous -- which is why `prefix("users:")` (scanning a table) is
   cheap even though `users:1` and `users:2` were far apart on disk.
 - **Read-your-writes**: a transaction reads from its `working` copy, so it sees
-  its own not-yet-committed writes ([`core.ts`](../src/core.ts) L422-427).
+  its own not-yet-committed writes ([`core.ts`](../src/core.ts) L423-428).
 
 The resolution to the "reading is hard" worry: all the hard work is concentrated
 into a *single moment* (open), which produces a clean sorted structure that makes
@@ -674,7 +674,7 @@ correct, not by absorbing every feature.
   (L130-146), `FileSystem`/`WalFile` (L212-267), `RecoveryInfo` (L271-276),
   `OpenOptions` (L285-306).
 - Ordered store: `compareKeys` (L341), `locate` (L355), `applySet` (L371),
-  `applyDelete` (L379), `makeTransaction` (L422).
+  `applyDelete` (L379), `makeTransaction` (L423).
 - Record codec: format comment (L469-508), `writeU32` (L531), `readU32` (L540),
   `crc32` (L555), `encodeFileHeader` (L567), `encodeRecord` (L581),
   `replayPayload` (L634).

@@ -409,9 +409,10 @@ function ownCopy(bytes: Uint8Array): Uint8Array {
  * Reads and writes hit the snapshot directly, which is what gives
  * read-your-writes; the caller commits or discards the snapshot as a whole.
  * Every mutation is also appended to `journal`, the redo record a durable
- * database writes to its log on commit (and ignores when purely in-memory). It
- * gets there last: the stack can run out in the change itself, and when the body
- * catches that and goes on, the write that failed is in neither of the two.
+ * database writes to its log on commit (and ignores when purely in-memory). The
+ * stack can run out half way, and a body may catch that and go on: then the write
+ * must be in neither of the two. So its operation is made first, because that can
+ * take Node more stack than the change, and only push() comes after the change.
  * `assertOpen` throws once the transaction has committed.
  *
  * Every buffer is copied at this boundary — caller buffers on the way in,
@@ -429,16 +430,15 @@ function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () =
       assertOpen();
       // One copy each, shared by the store and the journal: both treat entries
       // as immutable, so sharing the copy is safe and halves the allocations.
-      const ownedKey = ownCopy(key);
-      const ownedValue = ownCopy(value);
-      applySet(working, ownedKey, ownedValue);
-      journal.push({ kind: "set", key: ownedKey, value: ownedValue });
+      const op = { kind: "set", key: ownCopy(key), value: ownCopy(value) } as const;
+      applySet(working, op.key, op.value);
+      journal.push(op);
     },
     delete(key) {
       assertOpen();
-      const ownedKey = ownCopy(key);
-      applyDelete(working, ownedKey);
-      journal.push({ kind: "delete", key: ownedKey });
+      const op = { kind: "delete", key: ownCopy(key) } as const;
+      applyDelete(working, op.key);
+      journal.push(op);
     },
     *getRange(start, end) {
       // Snapshot REFERENCES to the matching entries when iteration starts (a
