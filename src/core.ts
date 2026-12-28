@@ -31,7 +31,7 @@ export const version = "0.3.1";
  *
  *   - CLOSED               the database was closed; open a new one
  *   - NESTED_TRANSACTION   transact() or compact() called inside a transaction body
- *   - ASYNC_TRANSACTION    the transaction body returned a Promise/thenable
+ *   - ASYNC_TRANSACTION    the transaction body returned a Promise/thenable, or wrote after its transaction committed
  *   - CLOSE_IN_TRANSACTION close() called inside a transaction body
  *   - FAILED               a commit or compaction hit an IO error; reopen to recover
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
@@ -109,6 +109,13 @@ export interface Entry {
  * completion before the next begins, so the schedule is always serial. The
  * kernel forbids re-entrant transactions (the only way to overlap two) to keep
  * that guarantee real — see {@link Database.transact}.
+ *
+ * A `tx` is good for writing until its body returns. Once the transaction has
+ * committed, set() and delete() throw with code ASYNC_TRANSACTION and change
+ * nothing: a callback that went on after an `await` would otherwise write into
+ * memory and never into the log. A write to a transaction that was aborted is
+ * dropped without an error, since its caller has had one. Reads still answer from
+ * the transaction's own snapshot.
  *
  * Buffer ownership: the kernel COPIES every key and value that crosses this
  * boundary, in both directions. A caller may freely reuse a scratch buffer
@@ -385,11 +392,7 @@ type Op =
 /** Is `value` a thenable — the duck-typed shape `await` would latch onto?
  * Used to reject async transaction bodies (see {@link Database.transact}). */
 function isThenable(value: unknown): boolean {
-  return (
-    (typeof value === "object" || typeof value === "function") &&
-    value !== null &&
-    typeof (value as { then?: unknown }).then === "function"
-  );
+  return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
 }
 
 /** A plain copy of what a caller hands over. Not `bytes.slice()`, which on a Buffer
@@ -406,31 +409,36 @@ function ownCopy(bytes: Uint8Array): Uint8Array {
  * Reads and writes hit the snapshot directly, which is what gives
  * read-your-writes; the caller commits or discards the snapshot as a whole.
  * Every mutation is also appended to `journal`, the redo record a durable
- * database writes to its log on commit (and ignores when purely in-memory).
+ * database writes to its log on commit (and ignores when purely in-memory). The
+ * stack can run out half way, and a body may catch that and go on: then the write
+ * must be in neither of the two. So its operation is made first, because that can
+ * take Node more stack than the change, and only push() comes after the change.
+ * `assertOpen` throws once the transaction has committed.
  *
  * Every buffer is copied at this boundary — caller buffers on the way in,
  * kernel buffers on the way out — so no caller mutation can ever reach the
  * committed store or desynchronize memory from disk. What is stored is always a
  * plain Uint8Array, so on the way out slice() is a copy.
  */
-function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
+function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () => void): Transaction {
   return {
     get(key) {
       const { found, index } = locate(working, key);
       return found ? (working[index] as StoredEntry).value.slice() : undefined;
     },
     set(key, value) {
+      assertOpen();
       // One copy each, shared by the store and the journal: both treat entries
       // as immutable, so sharing the copy is safe and halves the allocations.
-      const ownedKey = ownCopy(key);
-      const ownedValue = ownCopy(value);
-      applySet(working, ownedKey, ownedValue);
-      journal.push({ kind: "set", key: ownedKey, value: ownedValue });
+      const op = { kind: "set", key: ownCopy(key), value: ownCopy(value) } as const;
+      applySet(working, op.key, op.value);
+      journal.push(op);
     },
     delete(key) {
-      const ownedKey = ownCopy(key);
-      applyDelete(working, ownedKey);
-      journal.push({ kind: "delete", key: ownedKey });
+      assertOpen();
+      const op = { kind: "delete", key: ownCopy(key) } as const;
+      applyDelete(working, op.key);
+      journal.push(op);
     },
     *getRange(start, end) {
       // Snapshot REFERENCES to the matching entries when iteration starts (a
@@ -1093,10 +1101,19 @@ export const open: Open = (options) => {
       try {
         const working = committed.slice();
         const journal: Op[] = [];
-        const result = run(makeTransaction(working, journal));
+        let over = false;
+        const result = run(
+          makeTransaction(working, journal, () => {
+            if (over) {
+              throw new LibreDbError(
+                "ASYNC_TRANSACTION",
+                "transact() body must be synchronous; an async callback cannot commit correctly",
+              );
+            }
+          }),
+        );
         // An async body returns a pending Promise: any write after its first
-        // await would land in memory but never in the journal already written
-        // below — silent data loss on reopen. Refuse before committing.
+        // await would miss the commit below. Refuse before committing.
         if (isThenable(result)) {
           throw new LibreDbError(
             "ASYNC_TRANSACTION",
@@ -1112,6 +1129,11 @@ export const open: Open = (options) => {
           const record = log.encode(journal);
           persist("commit", () => log.append(record));
         }
+        // From here on the copy is the store, so a late write to it is refused. Not
+        // earlier: a transaction that did not commit has given its error, and its
+        // copy is thrown away. A second error, in a callback that went on, would be
+        // a rejection nobody can catch.
+        over = true;
         committed = working;
         return result;
       } finally {

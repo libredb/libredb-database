@@ -203,6 +203,7 @@ transact(run):
     if file-backed and journal not empty:
         record = log.encode(journal)       # no room for it: abort, nothing written
         log.append(record); fsync()        # durability point (see section 5)
+    over      = true                       # from here on tx.set and tx.delete throw
     committed = working                    # commit == one atomic reference swap
     return result
 ```
@@ -225,6 +226,15 @@ Three ideas are folded together here:
    the outer's pending writes, and the outer's later commit clobber the inner's --
    a silent lost update. So nested `transact` throws. With that guard, the
    serializable guarantee is real.
+
+The body has to be synchronous for all of this. One that returns a promise is
+refused with `ASYNC_TRANSACTION` before anything is committed. One that only starts
+async work, `ids.forEach(async (id) => ...)`, returns `undefined` and commits; when
+its callbacks go on and write, the working copy has become the store, and the log
+would never hear of it. So once a transaction has committed, `set` and `delete` on
+its `tx` throw the same error and change nothing. Reads go on answering from the
+snapshot. A late write to a transaction that did not commit throws nothing: its
+caller has had the error, and its copy is garbage.
 
 Contrast with what you know: in Postgres or Oracle, SERIALIZABLE is a large
 machine (MVCC + snapshots + serialization-failure retries). Here the same
