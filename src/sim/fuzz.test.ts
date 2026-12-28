@@ -10,6 +10,9 @@
  * through commit, crash, and recovery, and checks the recovered store against
  * an independent model — plus the SORTED invariant the kernel's binary search
  * stands on, asserted directly on the recovered entries.
+ *
+ * Every key and value is handed over in one of two Buffers that are used again for
+ * the next one, as a caller may. The kernel has to have copied it by then.
  */
 import { expect, test } from "bun:test";
 
@@ -56,6 +59,13 @@ function dumpSorted(db: Database): [Uint8Array, Uint8Array][] {
   });
 }
 
+/** Hand `bytes` to `use` in `scratch`, which is overwritten right after the call. */
+function through(scratch: Buffer, bytes: Uint8Array, use: (lent: Uint8Array) => void): void {
+  scratch.set(bytes);
+  use(scratch.subarray(0, bytes.length));
+  scratch.fill(0xa5);
+}
+
 test("seeded binary workloads round-trip through commit, crash, and recovery, sorted", () => {
   for (let seed = 0; seed < 20; seed++) {
     const rng = mulberry32(seed ^ 0x9e3779b9);
@@ -70,6 +80,9 @@ test("seeded binary workloads round-trip through commit, crash, and recovery, so
       return out;
     };
 
+    const scratchKey = Buffer.alloc(24);
+    const scratchValue = Buffer.alloc(4096);
+
     let db = open({ path: WAL, fs });
     for (let cycle = 0; cycle < 3; cycle++) {
       for (let step = 0; step < 15; step++) {
@@ -81,10 +94,12 @@ test("seeded binary workloads round-trip through commit, crash, and recovery, so
               // Values span empty to multi-KB (the large tail crosses any
               // accidental 256/1024-byte assumption in the codec).
               const value = rng() < 0.1 ? randomBytes(4096) : randomBytes(64);
-              tx.set(key, value);
+              through(scratchKey, key, (lentKey) =>
+                through(scratchValue, value, (lentValue) => tx.set(lentKey, lentValue)),
+              );
               model.set(encodeKey(key), value.slice());
             } else {
-              tx.delete(key);
+              through(scratchKey, key, (lentKey) => tx.delete(lentKey));
               model.delete(encodeKey(key));
             }
           }

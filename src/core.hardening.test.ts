@@ -545,60 +545,237 @@ test("a failed commit that cannot be taken back either is reported with the erro
   expect(errorFrom(() => db.transact((tx) => tx.get(bytes(1)))).code).toBe("FAILED");
 });
 
-// --- issue #14: keys and values are copied at the API boundary ---
+// --- a commit whose record cannot be made never gets near the disk ---
 
-test("mutating a caller buffer after set() cannot corrupt the committed store", () => {
-  const path = tempPath("aliasing");
-  const db = openNode({ path });
-  const key = bytes(1);
-  const value = bytes(10);
-  db.transact((tx) => tx.set(key, value));
+/** Put `make` in the place of the constructor Uint8Array while `body` runs. */
+function withArraysFrom(make: (from: Uint8Array | number) => unknown, body: () => void): void {
+  const real = globalThis.Uint8Array;
+  // A constructor that returns an object gives that one to its caller.
+  globalThis.Uint8Array = function (from: Uint8Array | number) {
+    return make(from);
+  } as unknown as Uint8ArrayConstructor;
+  try {
+    body();
+  } finally {
+    globalThis.Uint8Array = real;
+  }
+}
 
-  key[0] = 99; // the scratch-buffer-reuse pattern
-  value[0] = 88;
+const noMemory = new RangeError("no memory for that array");
 
-  expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
-  expect(db.transact((tx) => tx.get(bytes(99)))).toBeUndefined();
+test("a transaction too long for one record is refused, and the database goes on", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+
+  /** Commit one key for each of `lengths`, with a value that claims to be that long. It takes no memory, and an array
+   * that would is not made: whatever the kernel does, nothing here allocates gigabytes. */
+  const commit = (...lengths: number[]): void => {
+    const real = Uint8Array;
+    const entries = lengths.map((_, i) => ({ key: bytes(i + 1), value: new Uint8Array(100 + i) }));
+    withArraysFrom(
+      (from) => {
+        if (typeof from !== "number")
+          return from.length < 100 ? new real(from) : { length: lengths[from.length - 100] };
+        if (from > 2 ** 20) throw noMemory;
+        return new real(from);
+      },
+      () =>
+        db.transact((tx) => {
+          for (const { key, value } of entries) tx.set(key, value);
+        }),
+    );
+  };
+
+  // Beside its value a set takes ten bytes (a tag, two lengths, the key), its record twelve more for the header, and the
+  // file's own header eight. The file has that one from its first commit on, but the limit is the same before and after.
+  for (const next of [8, 9]) {
+    const before = [...file.data];
+    // The last length is one that the record's header cannot count.
+    for (const lengths of [[2 ** 30, 2 ** 30], [2 ** 31 - 30], [2 ** 32]]) {
+      const error = errorFrom(() => commit(...lengths));
+      expect(error.code).toBe("INVALID_ARGUMENT");
+      expect(error.message).toMatch(/limit of 2 GiB/);
+      if (lengths.length === 2) expect(error.message).toContain("2147483668 bytes");
+      expect(file.data).toEqual(before);
+      expect(db.transact((tx) => tx.get(bytes(1)))).toBeUndefined();
+    }
+    expect(() => commit(2 ** 31 - 31)).toThrow(noMemory); // a byte less fits, if there is memory for it
+    db.transact((tx) => tx.set(bytes(next), bytes(next * 10)));
+  }
   db.close();
-  // Disk agrees with memory: the journal held copies too.
-  const reopened = openNode({ path });
-  expect(reopened.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual([
+    { key: bytes(8), value: bytes(80) },
+    { key: bytes(9), value: bytes(90) },
+  ]);
   reopened.close();
 });
 
-test("mutating a value returned by get() cannot corrupt the committed store", () => {
+test("a commit whose record cannot be made leaves the database as it was", () => {
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  const real = Uint8Array;
+  // Once for the first commit, which makes the file's header as well, and once for a later one.
+  for (const key of [1, 2]) {
+    const before = [...file.data];
+    const [ownKey, ownValue] = [bytes(key), bytes(10)];
+    let error: unknown;
+    try {
+      withArraysFrom(
+        (from) => {
+          if (typeof from === "number") throw noMemory; // the kernel's own arrays; the copies of what is set are made
+          return new real(from);
+        },
+        () => db.transact((tx) => tx.set(ownKey, ownValue)),
+      );
+    } catch (thrown) {
+      error = thrown;
+    }
+    expect(error).toBe(noMemory); // as it is: nothing has failed on the disk
+    expect(file.data).toEqual(before);
+    expect(db.transact((tx) => tx.get(bytes(key)))).toBeUndefined();
+    db.transact((tx) => tx.set(bytes(key), bytes(20)));
+  }
+  db.close();
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))].map((entry) => entry.value))).toEqual([
+    bytes(20),
+    bytes(20),
+  ]);
+  reopened.close();
+});
+
+// --- issue #14: keys and values are copied at the API boundary ---
+
+// A Buffer is a Uint8Array too, and the usual one under Node, but its slice() is a view of the same memory.
+for (const [kind, array] of [
+  ["Uint8Array", bytes],
+  ["Buffer", (...b: number[]): Uint8Array => Buffer.from(b)],
+] as const) {
+  test(`mutating a caller's ${kind} after set() cannot corrupt the committed store`, () => {
+    const path = tempPath("aliasing");
+    const db = openNode({ path });
+    const key = array(1);
+    const value = array(10);
+    db.transact((tx) => tx.set(key, value));
+
+    key[0] = 99; // the scratch-buffer-reuse pattern
+    value[0] = 88;
+
+    expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+    expect(db.transact((tx) => tx.get(bytes(99)))).toBeUndefined();
+    db.close();
+    // Disk agrees with memory: the journal held copies too.
+    const reopened = openNode({ path });
+    expect(reopened.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+    reopened.close();
+  });
+
+  test(`mutating a value returned by get() cannot corrupt the committed store (${kind})`, () => {
+    const db = open();
+    db.transact((tx) => tx.set(array(1), array(10)));
+    const returned = db.transact((tx) => tx.get(array(1))) as Uint8Array;
+    returned[0] = 77;
+    expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+    db.close();
+  });
+
+  test(`mutating entries yielded by getRange() cannot corrupt the committed store (${kind})`, () => {
+    const db = open();
+    db.transact((tx) => tx.set(array(1), array(10)));
+    db.transact((tx) => {
+      for (const entry of tx.getRange(array(0), array(255))) {
+        (entry.key as Uint8Array)[0] = 66;
+        (entry.value as Uint8Array)[0] = 66;
+      }
+    });
+    expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+    db.close();
+  });
+
+  test(`a ${kind} reused across a whole loop leaves every key and value intact, sorted, and on disk`, () => {
+    const path = tempPath("reused-set");
+    const db = openNode({ path });
+    const key = array(0);
+    const value = array(0);
+    db.transact((tx) => {
+      for (const b of [5, 3, 9, 1]) {
+        key[0] = b;
+        value[0] = b * 10;
+        tx.set(key, value);
+      }
+    });
+    const stored = [1, 3, 5, 9].map((b) => ({ key: bytes(b), value: bytes(b * 10) }));
+    expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+    db.close();
+    const reopened = openNode({ path });
+    expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+    reopened.close();
+  });
+
+  test(`keys deleted through one reused ${kind} are gone, they alone, in memory and on disk`, () => {
+    const path = tempPath("reused-delete");
+    const db = openNode({ path });
+    db.transact((tx) => {
+      for (const b of [1, 2, 3, 4]) tx.set(bytes(b), bytes(b));
+    });
+    const key = array(0);
+    db.transact((tx) => {
+      for (const b of [1, 3]) {
+        key[0] = b;
+        tx.delete(key);
+      }
+    });
+    const left = [2, 4].map((b) => ({ key: bytes(b), value: bytes(b) }));
+    expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(left);
+    db.close();
+    const reopened = openNode({ path });
+    expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(left);
+    reopened.close();
+  });
+
+  test(`what comes out is a plain Uint8Array when a ${kind} went in`, () => {
+    const db = open();
+    db.transact((tx) => tx.set(array(1), array(10)));
+    const out = db.transact((tx) =>
+      [tx.get(array(1)), ...tx.getRange(array(0), array(255))].flatMap((found) =>
+        found === undefined || found instanceof Uint8Array ? [found] : [found.key, found.value],
+      ),
+    );
+    expect(out.map((found) => found?.constructor)).toEqual([Uint8Array, Uint8Array, Uint8Array]);
+    db.close();
+  });
+}
+
+test("a view that no longer fits its buffer is refused, not taken for an empty one", () => {
   const db = open();
-  db.transact((tx) => tx.set(bytes(1), bytes(10)));
-  const returned = db.transact((tx) => tx.get(bytes(1))) as Uint8Array;
-  returned[0] = 77;
-  expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  db.transact((tx) => {
+    tx.set(bytes(), bytes(1)); // what an empty key would overwrite or delete
+    tx.set(bytes(1), bytes(10));
+  });
+  const all = () => db.transact((tx) => [...tx.getRange(bytes(), bytes(255))]);
+  const before = all();
+  const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+  const view = new Uint8Array(buffer, 0, 4);
+  buffer.resize(2);
+  expect(() => db.transact((tx) => tx.set(bytes(1), view))).toThrow(TypeError);
+  expect(() => db.transact((tx) => tx.set(view, bytes(2)))).toThrow(TypeError);
+  expect(() => db.transact((tx) => tx.delete(view))).toThrow(TypeError);
+  expect(all()).toEqual(before);
   db.close();
 });
 
-test("mutating entries yielded by getRange() cannot corrupt the committed store", () => {
+test("a key or value that is no array of bytes is refused, stores nothing, and the database goes on", () => {
+  // What an untyped caller can hand over. Taken for a length or for nothing, it would be stored as zeros or as empty.
   const db = open();
+  for (const wrong of [undefined, null, 5, "text"] as unknown as Uint8Array[]) {
+    expect(() => db.transact((tx) => tx.set(bytes(1), wrong))).toThrow(TypeError);
+    expect(() => db.transact((tx) => tx.set(wrong, bytes(1)))).toThrow(TypeError);
+    expect(() => db.transact((tx) => tx.delete(wrong))).toThrow(TypeError);
+  }
+  expect(db.transact((tx) => [...tx.getRange(bytes(), bytes(255))])).toEqual([]);
   db.transact((tx) => tx.set(bytes(1), bytes(10)));
-  db.transact((tx) => {
-    for (const entry of tx.getRange(bytes(0), bytes(255))) {
-      (entry.key as Uint8Array)[0] = 66;
-      (entry.value as Uint8Array)[0] = 66;
-    }
-  });
   expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
-  db.close();
-});
-
-test("a buffer reused across a whole loop leaves every committed key intact and sorted", () => {
-  const db = open();
-  const scratch = new Uint8Array(1);
-  db.transact((tx) => {
-    for (const b of [5, 3, 9, 1]) {
-      scratch[0] = b;
-      tx.set(scratch, scratch);
-    }
-  });
-  const keys = db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))].map((e) => e.key[0]));
-  expect(keys).toEqual([1, 3, 5, 9]); // sorted invariant survived the reuse
   db.close();
 });
 

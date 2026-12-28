@@ -531,11 +531,13 @@ sorted array (the file is only the log that rebuilds it). So:
   however long it is: after one that wrote 500 MB, `open()` needs that much beside
   the store. Split a load of that size over several.
 
-Above that sit two harder caps, neither of them LibreDB's:
+Above that sit two harder caps, both of them the browser's:
 
 - **The longest single buffer.** Every engine limits the length of a typed array
   (Firefox documents 2^33 on 64-bit builds and 2 GiB - 1 on 32-bit ones). That
-  limits one transaction, which is read whole, but not the file.
+  limits one transaction, which is written and read whole, but not the file.
+  LibreDB itself refuses a transaction of 2 GiB or more (`INVALID_ARGUMENT`); where
+  the browser's arrays are shorter still, the browser's limit comes first.
 - **The tab or Worker's memory budget**, which is much lower on mobile, in
   embedded WebViews, and in headless/CI browsers than the engine cap suggests.
 

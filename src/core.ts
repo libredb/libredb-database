@@ -39,7 +39,7 @@ export const version = "0.3.1";
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
  *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
  *   - LOCKED               another writer holds the database open
- *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs)
+ *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of 2 GiB or more
  */
 export type ErrorCode =
   | "CLOSED"
@@ -111,7 +111,8 @@ export interface Entry {
  * Buffer ownership: the kernel COPIES every key and value that crosses this
  * boundary, in both directions. A caller may freely reuse a scratch buffer
  * after set()/delete(), and may freely mutate anything get()/getRange()
- * returned — neither can corrupt the committed store.
+ * returned — neither can corrupt the committed store. A Node Buffer may be handed
+ * over like any Uint8Array; what comes back is always a plain Uint8Array.
  *
  * Keys are ordered by unsigned byte-lexicographic comparison. That ordering is
  * the kernel's defining property: it is what makes `getRange` meaningful and
@@ -175,8 +176,11 @@ export interface Database {
    * A crash leaves the old log or the new one, each complete. Failing to write
    * the new log (a full disk) surfaces the filesystem's own error, and the
    * database goes on with the old one; failing to put it in the old one's place
-   * latches with code FAILED, as a failed commit does. A no-op for an in-memory
-   * database, which has no log. Throws if called from inside a transaction body.
+   * latches with code FAILED, as a failed commit does. A value of 2 GiB or more,
+   * which only a file system of the caller's own can have written, is refused with
+   * code INVALID_ARGUMENT and the database goes on: delete its key first. A no-op
+   * for an in-memory database, which has no log. Throws if called from inside a
+   * transaction body.
    */
   compact(): void;
   /** Flush pending state and release resources. Safe to call once. Throws if
@@ -219,7 +223,8 @@ export interface FileSystem {
  */
 export interface WalFile {
   /** The number of bytes currently in the file. Recovery asks when it begins, and
-   * again before it cuts off a torn tail. A file system that only reads, beside a
+   * again before it cuts off a torn tail. A commit asks before its append, so that
+   * it can be taken back if it fails. A file system that only reads, beside a
    * program that writes, returns what the file held when it was opened. */
   size(): number;
   /** Read `length` bytes starting at `offset`. Recovery calls this once for every
@@ -385,6 +390,15 @@ function isThenable(value: unknown): boolean {
   );
 }
 
+/** A plain copy of what a caller hands over. Not `bytes.slice()`, which on a Buffer
+ * is a view of the same memory, and not `new Uint8Array(bytes)` alone, which takes a
+ * number for so many zeros and undefined for none. Only an array has findIndex(), so
+ * those throw here, and so does a view that no longer fits its buffer. */
+function ownCopy(bytes: Uint8Array): Uint8Array {
+  bytes.findIndex(() => true);
+  return new Uint8Array(bytes);
+}
+
 /**
  * A transaction backed by `working`, a mutable snapshot of the committed store.
  * Reads and writes hit the snapshot directly, which is what gives
@@ -394,7 +408,8 @@ function isThenable(value: unknown): boolean {
  *
  * Every buffer is copied at this boundary — caller buffers on the way in,
  * kernel buffers on the way out — so no caller mutation can ever reach the
- * committed store or desynchronize memory from disk.
+ * committed store or desynchronize memory from disk. What is stored is always a
+ * plain Uint8Array, so on the way out slice() is a copy.
  */
 function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
   return {
@@ -405,13 +420,13 @@ function makeTransaction(working: StoredEntry[], journal: Op[]): Transaction {
     set(key, value) {
       // One copy each, shared by the store and the journal: both treat entries
       // as immutable, so sharing the copy is safe and halves the allocations.
-      const ownedKey = key.slice();
-      const ownedValue = value.slice();
+      const ownedKey = ownCopy(key);
+      const ownedValue = ownCopy(value);
       applySet(working, ownedKey, ownedValue);
       journal.push({ kind: "set", key: ownedKey, value: ownedValue });
     },
     delete(key) {
-      const ownedKey = key.slice();
+      const ownedKey = ownCopy(key);
       applyDelete(working, ownedKey);
       journal.push({ kind: "delete", key: ownedKey });
     },
@@ -560,7 +575,17 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     if (op.kind === "set") size += 4 + op.value.length;
   }
 
-  const payload = new Uint8Array(size);
+  const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
+  if (FILE_HEADER + RECORD_HEADER + size >= 2 ** 31) {
+    // The header can count up to 4 GiB, and recovery reads a record that long. But Node
+    // and Bun write less than 2 GiB in one call, Bun needs minutes for the checksum of a
+    // longer array, and a 32-bit browser has none. Both headers count, needed or not: a
+    // first commit, a later one, a v0.1.x file and compact() have the same limit.
+    throw new LibreDbError("INVALID_ARGUMENT", `a transaction of ${size} bytes is over the limit of 2 GiB; split it`);
+  }
+
+  const record = new Uint8Array(header + size);
+  const payload = record.subarray(header);
   let off = 0;
   for (const op of ops) {
     payload[off++] = op.kind === "set" ? OP_SET : OP_DELETE;
@@ -576,8 +601,6 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     }
   }
 
-  const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
-  const record = new Uint8Array(header + size);
   writeU32(record, 0, size);
   if (legacy) {
     writeU32(record, 4, crc32(payload));
@@ -588,7 +611,6 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     writeU32(record, 4, crc32(record.subarray(0, 4)));
     writeU32(record, 8, crc32(payload));
   }
-  record.set(payload, header);
   return record;
 }
 
@@ -857,9 +879,12 @@ function finishReplay(
 
 /** A durable backing store: append committed records, then release the file. */
 interface Log {
-  /** Append one transaction's ops and fsync before returning, so a successful
+  /** One transaction's ops as the bytes to append. Fails without having touched
+   * the file. */
+  encode(ops: readonly Op[]): Uint8Array;
+  /** Append what {@link encode} made and fsync before returning, so a successful
    * call means the commit is on disk. */
-  append(ops: readonly Op[]): void;
+  append(record: Uint8Array): void;
   /** Write a second log that sets just `entries`, whole and on disk. This one is
    * untouched, so failing here costs nothing. */
   rewrite(entries: readonly StoredEntry[]): RewriteFile;
@@ -895,17 +920,18 @@ function openLog(
   return {
     entries: recovery.entries,
     log: {
-      append(ops) {
-        let record = encodeRecord(ops, legacy);
-        if (needsHeader) {
-          // First commit of a new database: header and record go down in ONE
-          // append, so a crash can only ever leave a recognizable prefix
-          // (handled by recover()) — never a headerless fragment.
-          const first = new Uint8Array(FILE_HEADER + record.length);
-          first.set(encodeFileHeader(), 0);
-          first.set(record, FILE_HEADER);
-          record = first;
-        }
+      encode(ops) {
+        const record = encodeRecord(ops, legacy);
+        if (!needsHeader) return record;
+        // First commit of a new database: header and record go down in ONE
+        // append, so a crash can only ever leave a recognizable prefix
+        // (handled by recover()) — never a headerless fragment.
+        const first = new Uint8Array(FILE_HEADER + record.length);
+        first.set(encodeFileHeader(), 0);
+        first.set(record, FILE_HEADER);
+        return first;
+      },
+      append(record) {
         const end = file.size();
         try {
           file.append(record);
@@ -1078,8 +1104,12 @@ export const open: Open = (options) => {
         // Reached only if run() did not throw. Make the commit DURABLE before
         // exposing it in memory. If the append or fsync fails, the log is cut
         // back to where it was, memory keeps the prior state, and the database
-        // latches (see `failed`).
-        if (log !== null && journal.length > 0) persist("commit", () => log.append(journal));
+        // latches (see `failed`). Failing to make the record (it is too long, or
+        // there is no memory for it) only aborts: the disk had no part in it.
+        if (log !== null && journal.length > 0) {
+          const record = log.encode(journal);
+          persist("commit", () => log.append(record));
+        }
         committed = working;
         return result;
       } finally {
