@@ -294,9 +294,10 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 
 - **The whole store lives in memory** as one sorted array; the file on disk is the append-only log
   that rebuilds it on open. The practical ceiling is data that comfortably fits in RAM — the test/dev
-  beachhead, not a server working set. Count the data plus about 500 bytes for each record, and the whole
-  file once more while it opens. With 1 KB records under Node 24, 100 MB open in about 1 second, 500 MB
-  in 6 and 1 GB in 16, and nothing else runs in the process meanwhile.
+  beachhead, not a server working set. Count the data plus about 500 bytes for each record. The file is
+  read a piece at a time, so its length costs time and not memory; only a single transaction is read
+  whole, however long it is. With 1 KB records under Node 24, 100 MB open in about 1 second, 500 MB in
+  6 and 1 GB in 16, and nothing else runs in the process meanwhile.
 - **Each `transact()` copies the store** before applying writes, so a per-row auto-commit loop is
   quadratic in store size and will look hung on large seeds. **Wrap bulk loads in one `transact()`**
   (or use `libredb import`, which already does): one copy, one fsync, one record for the whole batch.

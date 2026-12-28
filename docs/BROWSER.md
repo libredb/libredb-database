@@ -521,22 +521,21 @@ front, and the rest is cut off.
 ### 7.6 The ceiling that actually stops you: memory
 
 Quota is rarely the first wall. LibreDB keeps the **whole store in memory** as one
-sorted array (the file is only the log that rebuilds it), and `open()` currently
-reads the **entire log into a single `Uint8Array`** before replaying it. So:
+sorted array (the file is only the log that rebuilds it). So:
 
 - **steady state** costs your live data set plus an overhead for every record, in
   RAM, in the Worker. Large values cost about their size, small ones a multiple:
   200,000 records with values of 100 bytes, 23 MB of data, took 116 MB in V8;
-- **peak at open** is the log's bytes *plus* the live set they replay into: about
-  twice the file size when most of the log is still live and the values are large,
-  more when they are small.
+- **peak at open** is little more. The log is read 4 MiB at a time, so superseded
+  versions and tombstones cost time, not memory. A single transaction is read whole,
+  however long it is: after one that wrote 500 MB, `open()` needs that much beside
+  the store. Split a load of that size over several.
 
 Above that sit two harder caps, neither of them LibreDB's:
 
-- **The engine's maximum typed-array length.** Firefox documents 2^33 (8 GiB) on
-  64-bit builds and 2 GiB - 1 on 32-bit ones; other engines set their own limits.
-  Once the log exceeds that cap, `open()` cannot allocate its buffer at all,
-  however much quota is free.
+- **The longest single read.** Every engine limits the length of a typed array
+  (Firefox documents 2^33 on 64-bit builds and 2 GiB - 1 on 32-bit ones). That
+  limits one transaction, not the file.
 - **The tab or Worker's memory budget**, which is much lower on mobile, in
   embedded WebViews, and in headless/CI browsers than the engine cap suggests.
 
@@ -552,8 +551,6 @@ values of a kilobyte or more; many small records reach each row sooner:
 
 Memory limits LibreDB on Node in the same way: it comes from the in-memory store
 (see [`ARCHITECTURE.md`](../ARCHITECTURE.md) section 5), not from the browser.
-Bounding `open()`'s memory by streaming recovery record-by-record is tracked in
-[#64](https://github.com/libredb/libredb-database/issues/64).
 
 **So a reported 60 GB of free quota does not mean a usable 60 GB database.** Size
 against memory first, then check the quota can hold the log that memory implies.
@@ -565,8 +562,9 @@ edits later it holds **450 MB live in a 2.2 GB file**; the other 1.8 GB is
 superseded versions and tombstones, not data.
 
 - **Quota** is not the problem: `estimate()` reports 2.2 GB used out of tens of GB.
-- **Memory** is: opening allocates the 2.2 GB in one buffer before replaying it into
-  a 450 MB store. That fails on a phone long before the quota runs out.
+- **Memory** is closer: the 450 MB that are live have to fit, which a phone may
+  refuse. The other 1.8 GB are replayed and dropped again, which costs time, about
+  12 seconds for each GB on a desktop under Node.
 - **Eviction** is the risk nobody sees coming: the origin goes as a whole, and in a
   Safari tab seven days of browser use without interaction are enough.
 

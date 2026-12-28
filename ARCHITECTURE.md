@@ -407,7 +407,8 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 
 ```
   recover(file):
-      replay each intact record in order, rebuilding the sorted array
+      read the log a piece at a time (4 MiB, or one whole record if that is
+      longer) and replay each intact record in order, rebuilding the sorted array
       a TORN TAIL -- a header promising more bytes than exist, the FINAL
       record's payload failing its crc32, or a v1 header failing its own
       checksum with nothing but zeros after it (the file's new size reached
@@ -425,6 +426,11 @@ Because the log is append-only and fsynced, a crash can only ever damage the
                                        |
                               replay stops here, tail is truncated away
 ```
+
+The log is never in memory as a whole. Keys and values are copied out of the piece
+they were read in, which is then dropped, so opening a file costs what is live in it
+plus its longest record, not its length. Where one piece ends has no influence on any
+of these decisions.
 
 The CRC-32 is computed without a lookup table, on purpose: the mechanism stays in
 plain sight in the source rather than hiding behind a precomputed table.
