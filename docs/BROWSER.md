@@ -425,13 +425,16 @@ and [Updates to Storage Policy](https://webkit.org/blog/14403/updates-to-storage
 ### 7.4 What happens when the quota runs out
 
 Quota exhaustion is the browser's `ENOSPC`, and it travels LibreDB's existing
-IO-failure path — there is no browser-specific error handling, by design:
+IO-failure path. The adapter adds one thing to it, for Firefox, whose handle
+reports no error: it checks that what a call claims to have read or written is
+there.
 
 ```
   OPFS write() exceeds the origin's quota
         |  throws QuotaExceededError (Chromium, Safari)
         v
-  opfsFileSystem(handle).append()      adapter/opfs.ts - passes it through
+  opfsFileSystem(handle).append()      adapter/opfs.ts - passes it through,
+        |                              or finds it out (Firefox)
         |
         v
   kernel commit path: append -> fsync  core.ts - takes the commit back, latches
@@ -444,9 +447,11 @@ Concretely:
 
 - the `transact()` that hit the wall throws `code: "FAILED"`, carrying the
   browser's `QuotaExceededError` as `cause` in Chromium and Safari. Firefox throws
-  nothing and only reports how much it wrote, for a full quota as for a disk that
-  fails, so there the `cause` is a `LibreDbError` with `code: "INCOMPLETE_WRITE"`
-  (seen with Firefox 162);
+  nothing, neither for a full quota nor for a disk that is full or fails, and the
+  count it returns can be wrong. The adapter finds out, and there the `cause` is a
+  `LibreDbError` with `code: "INCOMPLETE_WRITE"` (seen with Firefox 162). When the
+  disk rather than the quota is full, WebKit throws an `InvalidStateError` (seen
+  with Playwright's build on Linux);
 - its writes are **not** applied: memory keeps the last good state, and the log is
   cut back to where it was before the commit;
 - the database **latches**. Every later `transact()` throws `FAILED` too,

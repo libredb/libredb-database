@@ -90,8 +90,11 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   transactions. A filesystem of your own that returns more than it was asked for is refused the same
   way: the bytes on top would pass for the log that follows. And so is a file that has another length
   when an incomplete record is to be cut off its end: something that heeds no lock is writing to it,
-  for example a backup being copied back. A write on OPFS that takes nothing is an IO fault too
-  (`code: "INCOMPLETE_WRITE"`): it is all that Firefox says when its storage is full or the disk fails.
+  for example a backup being copied back. In Firefox nothing throws when the disk refuses, and the
+  count that a read or a write on OPFS returns can be wrong. So the adapter goes by what is there: a
+  write has to show in the file's length or read back, and the last byte of a read has to have come.
+  What does not is an IO fault, `INCOMPLETE_WRITE` or `INCOMPLETE_READ`, from `open()` and `compact()`
+  as well.
 - **Opening a database fsyncs the parent directory** (POSIX does not make a new directory entry
   durable until then, and whoever created the file or compacted it may have been killed before doing
   so), and a recovery truncation is itself fsync'd. On platforms without directory fsync (Windows),
