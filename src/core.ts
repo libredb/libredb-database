@@ -39,7 +39,7 @@ export const version = "0.3.1";
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
  *   - INCOMPLETE_READ      a read did not return the bytes asked for, or the file's length changed meanwhile
  *   - LOCKED               another writer holds the database open
- *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of 4 GiB or more
+ *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of more than 2 GB
  */
 export type ErrorCode =
   | "CLOSED"
@@ -512,6 +512,11 @@ const FILE_HEADER = 8;
 /** How much of the log recovery reads at a time. Only a longer record is read in
  * one piece whatever its length, because it counts as a whole or not at all. */
 const READ_SIZE = 2 ** 22;
+/** The most bytes that a transaction may put into its record. The header could count
+ * up to 4 GiB, but Node and Bun write less than 2 GiB in one call, Bun needs minutes
+ * for the checksum of more, and some browsers have no array that long. Recovery reads
+ * a longer record all the same. */
+const MAX_PAYLOAD = 2e9;
 
 /** Write `value` as a big-endian u32 at `offset`. */
 function writeU32(out: Uint8Array, offset: number, value: number): void {
@@ -571,9 +576,8 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
     if (op.kind === "set") size += 4 + op.value.length;
   }
 
-  if (size > 0xffffffff) {
-    // Its length does not fit the header, which would then promise a short record.
-    throw new LibreDbError("INVALID_ARGUMENT", `a transaction of ${size} bytes is over the limit of 4 GiB; split it`);
+  if (size > MAX_PAYLOAD) {
+    throw new LibreDbError("INVALID_ARGUMENT", `a transaction of ${size} bytes is over the limit of 2 GB; split it`);
   }
 
   const header = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;

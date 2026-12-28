@@ -588,15 +588,15 @@ test("a transaction too long for one record is refused, and the database goes on
     );
   };
 
-  // The length of a payload has 32 bits, and a set takes ten bytes of it beside the value: a tag, two lengths, the key.
-  for (const lengths of [[2 ** 31, 2 ** 31], [2 ** 32 - 10]]) {
+  // A set takes ten bytes beside its value: a tag, two lengths, the key. The last one is past what the header can count.
+  for (const lengths of [[1e9, 1e9], [2e9 - 9], [2 ** 32]]) {
     const error = errorFrom(() => commit(...lengths));
     expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toMatch(/4 GiB/);
+    expect(error.message).toMatch(/2 GB/);
     expect(file.data).toEqual(before);
     expect(db.transact((tx) => tx.get(bytes(1)))).toBeUndefined();
   }
-  expect(() => commit(2 ** 32 - 11)).toThrow(noMemory); // a byte less fits, if there is memory for it
+  expect(() => commit(2e9 - 10)).toThrow(noMemory); // a byte less fits, if there is memory for it
 
   db.transact((tx) => tx.set(bytes(9), bytes(90)));
   db.close();
