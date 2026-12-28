@@ -18,7 +18,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1147 | 545 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1164 | 553 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
 | `src/cli/run.ts` | CLI command implementations | 395 | 281 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
@@ -33,7 +33,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **3960** | **1962** |
+| **Subtotal** | | **3977** | **1970** |
 
 ## Simulation / test-running harness (DST)
 
@@ -53,9 +53,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 3960 | 1962 |
+| Shipped engine | 3977 | 1970 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **4919** | **2497** |
+| **All production source** | **4936** | **2505** |
 
 ## Shipped size
 
@@ -64,7 +64,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **5.996 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| Public entry, bundled | **6.006 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~67 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
 | Unpacked `dist/` | ~209 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
@@ -76,7 +76,7 @@ byte-level analog of the core line-count discipline.
 
 ## Notes
 
-- The entire durability core lives in a single file (`src/core.ts`, 545 lines of
+- The entire durability core lives in a single file (`src/core.ts`, 553 lines of
   code), with everything else being thin lenses, adapters, and tooling layered
   on top — consistent with the FoundationDB-style architecture described in
   `DESIGN.md`.

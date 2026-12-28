@@ -8,6 +8,7 @@
  *   - a foreign file is refused, never truncated (the WAL magic header)
  *   - mid-log corruption refuses to open instead of silently truncating
  *   - an async transact() body is rejected before it can half-commit
+ *   - a write to a transaction that has committed is refused
  *   - a failed append/fsync latches the database (fsyncgate)
  *   - keys and values are copied at the API boundary (no aliasing)
  *   - getRange snapshots, so delete-while-scanning visits every entry
@@ -23,7 +24,7 @@ import { join } from "node:path";
 
 import { afterEach, expect, test } from "bun:test";
 
-import { LibreDbError, open, type FileSystem, type WalFile } from "./core.ts";
+import { LibreDbError, open, type FileSystem, type Transaction, type WalFile } from "./core.ts";
 import { doc, open as openNode, readonlyFileSystem, table } from "./index.ts";
 
 const bytes = (...b: number[]): Uint8Array => new Uint8Array(b);
@@ -191,6 +192,147 @@ test("returning a plain object or function from transact() still works", () => {
   expect(db.transact(() => ({ answer: 42 }))).toEqual({ answer: 42 });
   const fn = (): number => 7;
   expect(db.transact(() => fn)).toBe(fn);
+  db.close();
+});
+
+// --- the same mistake a step later: a write to a transaction that is over ---
+
+test("a write after the commit is refused, and memory and file agree", async () => {
+  const path = tempPath("late-set");
+  const db = openNode({ path });
+  const late: Promise<void>[] = [];
+  // The body returns undefined, so nothing about it looks async. Its callbacks go on once it has committed.
+  db.transact((tx) => {
+    for (const b of [1, 2, 3]) {
+      late.push(
+        (async () => {
+          await Promise.resolve();
+          tx.set(bytes(b), bytes(b * 10));
+        })(),
+      );
+    }
+  });
+  const outcomes = await Promise.allSettled(late);
+  expect(outcomes.map((o) => (o.status === "rejected" ? (o.reason as LibreDbError).code : o.status))).toEqual([
+    "ASYNC_TRANSACTION",
+    "ASYNC_TRANSACTION",
+    "ASYNC_TRANSACTION",
+  ]);
+  expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual([]);
+  db.close();
+  const reopened = openNode({ path });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual([]);
+  reopened.close();
+});
+
+test("a delete after the commit is refused, and the key is still there, in memory and on disk", async () => {
+  const path = tempPath("late-delete");
+  const db = openNode({ path });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  const late: Promise<void>[] = [];
+  db.transact((tx) => {
+    late.push(
+      (async () => {
+        await Promise.resolve();
+        tx.delete(bytes(1));
+      })(),
+    );
+  });
+  const [outcome] = await Promise.allSettled(late);
+  expect(outcome).toMatchObject({ status: "rejected", reason: { code: "ASYNC_TRANSACTION" } });
+  expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  db.close();
+  const reopened = openNode({ path });
+  expect(reopened.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  reopened.close();
+});
+
+test("a tx kept from one transaction is refused inside the next, which commits exactly its own writes", () => {
+  const path = tempPath("late-in-next");
+  const db = openNode({ path });
+  const kept = db.transact((tx) => {
+    tx.set(bytes(1), bytes(10));
+    return tx;
+  });
+  db.transact((tx) => {
+    tx.set(bytes(2), bytes(20));
+    expect(errorFrom(() => kept.set(bytes(3), bytes(30))).code).toBe("ASYNC_TRANSACTION");
+    expect(errorFrom(() => kept.delete(bytes(1))).code).toBe("ASYNC_TRANSACTION");
+    tx.set(bytes(4), bytes(40));
+  });
+  const stored = [1, 2, 4].map((b) => ({ key: bytes(b), value: bytes(b * 10) }));
+  expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+  db.close();
+  const reopened = openNode({ path });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+  reopened.close();
+});
+
+test("a late write to a transaction that never committed throws nothing and changes nothing", () => {
+  // Its caller has had the error. A second one, in callbacks that went on, would be a rejection nobody can catch.
+  const { fs, file } = faultFs();
+  const db = open({ path: "wal", fs });
+  db.transact((tx) => tx.set(bytes(1), bytes(10)));
+  const stored = [{ key: bytes(1), value: bytes(10) }];
+  const kept: Transaction[] = [];
+  const writeLate = (): void => {
+    const tx = kept.pop() as Transaction;
+    tx.set(bytes(2), bytes(20));
+    tx.delete(bytes(1));
+  };
+
+  // The body threw.
+  expect(() =>
+    db.transact((tx) => {
+      kept.push(tx);
+      throw new Error("the body gave up");
+    }),
+  ).toThrow("the body gave up");
+  writeLate();
+  expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+
+  // The body was async.
+  const asyncBody = async (tx: Transaction): Promise<void> => {
+    kept.push(tx);
+    await Promise.resolve();
+  };
+  expect(errorFrom(() => db.transact(asyncBody as unknown as () => void)).code).toBe("ASYNC_TRANSACTION");
+  writeLate();
+  expect(db.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+
+  // The disk refused the commit. The database is latched now, so only the next open can tell what it holds.
+  const before = [...file.data];
+  file.failAppendAfter = 0;
+  const failed = errorFrom(() =>
+    db.transact((tx) => {
+      kept.push(tx);
+      tx.set(bytes(3), bytes(30));
+    }),
+  );
+  expect(failed.code).toBe("FAILED");
+  writeLate();
+  expect(file.data).toEqual(before);
+  db.close();
+  const reopened = open({ path: "wal", fs });
+  expect(reopened.transact((tx) => [...tx.getRange(bytes(0), bytes(255))])).toEqual(stored);
+  reopened.close();
+});
+
+test("a transaction that is over still reads: getRange() can be returned and walked afterwards", () => {
+  const db = open();
+  const range = db.transact((tx) => {
+    tx.set(bytes(1), bytes(10));
+    tx.set(bytes(2), bytes(20));
+    return tx.getRange(bytes(0), bytes(255));
+  });
+  // It answers from the snapshot of its own transaction, whatever has been committed since.
+  db.transact((tx) => tx.delete(bytes(1)));
+  expect([...range]).toEqual([
+    { key: bytes(1), value: bytes(10) },
+    { key: bytes(2), value: bytes(20) },
+  ]);
+  const kept = db.transact((tx) => tx);
+  expect(kept.get(bytes(2))).toEqual(bytes(20));
   db.close();
 });
 
@@ -565,7 +707,7 @@ const noMemory = new RangeError("no memory for that array");
 
 test("a transaction too long for one record is refused, and the database goes on", () => {
   const { fs, file } = faultFs();
-  const db = open({ path: "wal", fs });
+  let db = open({ path: "wal", fs });
 
   /** Commit one key for each of `lengths`, with a value that claims to be that long. It takes no memory, and an array
    * that would is not made: whatever the kernel does, nothing here allocates gigabytes. */
@@ -609,6 +751,13 @@ test("a transaction too long for one record is refused, and the database goes on
     { key: bytes(9), value: bytes(90) },
   ]);
   reopened.close();
+
+  // A v0.1.x file has shorter headers and the same limit.
+  file.data = legacyRecord([7], [70]);
+  db = open({ path: "wal", fs });
+  expect(errorFrom(() => commit(2 ** 31 - 30)).code).toBe("INVALID_ARGUMENT");
+  expect(() => commit(2 ** 31 - 31)).toThrow(noMemory);
+  db.close();
 });
 
 test("a commit whose record cannot be made leaves the database as it was", () => {
@@ -768,14 +917,15 @@ test("a view that no longer fits its buffer is refused, not taken for an empty o
 test("a key or value that is no array of bytes is refused, stores nothing, and the database goes on", () => {
   // What an untyped caller can hand over. Taken for a length or for nothing, it would be stored as zeros or as empty.
   const db = open();
-  for (const wrong of [undefined, null, 5, "text"] as unknown as Uint8Array[]) {
+  for (const wrong of [undefined, null, 5, "text", new Map([[1, 2]]), [1].values()] as unknown as Uint8Array[]) {
     expect(() => db.transact((tx) => tx.set(bytes(1), wrong))).toThrow(TypeError);
     expect(() => db.transact((tx) => tx.set(wrong, bytes(1)))).toThrow(TypeError);
     expect(() => db.transact((tx) => tx.delete(wrong))).toThrow(TypeError);
   }
   expect(db.transact((tx) => [...tx.getRange(bytes(), bytes(255))])).toEqual([]);
-  db.transact((tx) => tx.set(bytes(1), bytes(10)));
-  expect(db.transact((tx) => tx.get(bytes(1)))).toEqual(bytes(10));
+  // A plain array of numbers is one, whatever its type says, and is stored as the bytes it lists.
+  db.transact((tx) => tx.set([1, 2] as unknown as Uint8Array, [10, 20] as unknown as Uint8Array));
+  expect(db.transact((tx) => tx.get(bytes(1, 2)))).toEqual(bytes(10, 20));
   db.close();
 });
 

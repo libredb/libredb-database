@@ -87,4 +87,19 @@ db.transact((tx) => {
 }); // both writes commit together, or neither does
 ```
 
+The body must be synchronous. Load what you need first, then write it in one transaction. A callback
+that goes on after an `await` finds the transaction over, and its `tx.set()` or `tx.delete()` throws
+`ASYNC_TRANSACTION`:
+
+```ts
+// Wrong: transact() returns before the first load() does.
+db.transact((tx) => ids.forEach(async (id) => tx.set(key(id), await load(id))));
+
+// Right:
+const rows = await Promise.all(ids.map(async (id) => ({ id, value: await load(id) })));
+db.transact((tx) => {
+  for (const { id, value } of rows) tx.set(key(id), value);
+});
+```
+
 The kernel speaks raw bytes on purpose; the `kv` lens is the string-ergonomic face over it.
