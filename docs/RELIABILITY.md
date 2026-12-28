@@ -28,6 +28,9 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   silently destroyed by the next recovery. What no reopen can see is a failed commit that reads back
   whole. After an error of the disk itself, call `compact()` once the database is open again: it
   writes everything anew, and on Node to another file.
+- **A transaction of 4 GiB or more is refused** (`code: "INVALID_ARGUMENT"`) before anything is written,
+  because a record gives its length in 32 bits. The database goes on; split the load into several
+  transactions.
 - **A second writer is refused.** `open({ path })` takes an exclusive lock (`<path>.lock`, holder
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic

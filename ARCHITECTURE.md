@@ -201,7 +201,8 @@ transact(run):
 
     # reached only if the body did NOT throw:
     if file-backed and journal not empty:
-        log.append(journal); fsync()       # durability point (see section 5)
+        record = log.encode(journal)       # no room for it: abort, nothing written
+        log.append(record); fsync()        # durability point (see section 5)
     committed = working                    # commit == one atomic reference swap
     return result
 ```
@@ -397,7 +398,9 @@ fails, the log is cut back to where it was and `transact()` throws a typed error
 every later `transact()` throws FAILED until it is closed and reopened, because
 the cut can fail as well. Appending past a possibly-torn tail could let
 the next recovery silently discard later, acknowledged commits; refusing
-further writes is what keeps "a returned transact() is durable" true. A
+further writes is what keeps "a returned transact() is durable" true. The record
+itself is made before any of this, so one that cannot be made (4 GiB or more, or no
+memory for it) aborts the transaction like a body that threw, and latches nothing. A
 read-only transaction writes nothing to the log.
 
 ### Recovery and torn writes
