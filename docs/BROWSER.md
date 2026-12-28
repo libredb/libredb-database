@@ -429,7 +429,7 @@ IO-failure path — there is no browser-specific error handling, by design:
 
 ```
   OPFS write() exceeds the origin's quota
-        |  throws QuotaExceededError
+        |  throws QuotaExceededError (Chromium, Safari)
         v
   opfsFileSystem(handle).append()      adapter/opfs.ts - passes it through
         |
@@ -443,7 +443,10 @@ IO-failure path — there is no browser-specific error handling, by design:
 Concretely:
 
 - the `transact()` that hit the wall throws `code: "FAILED"`, carrying the
-  browser's `QuotaExceededError` as `cause`;
+  browser's `QuotaExceededError` as `cause` in Chromium and Safari. Firefox throws
+  nothing and only reports how much it wrote, for a full quota as for a disk that
+  fails, so there the `cause` is a `LibreDbError` with `code: "INCOMPLETE_WRITE"`
+  (seen with Firefox 162);
 - its writes are **not** applied: memory keeps the last good state, and the log is
   cut back to where it was before the commit;
 - the database **latches**. Every later `transact()` throws `FAILED` too,
@@ -461,11 +464,11 @@ try {
   kv(db).set("user:1", "Ada");
 } catch (error) {
   if (error instanceof LibreDbError && error.code === "FAILED") {
-    const cause = error.cause as { name?: string } | undefined;
-    if (cause?.name === "QuotaExceededError") {
-      // Out of quota. This instance is done: close() it, create a new sync
-      // access handle and open again. Reads work then; writes keep failing
-      // until the origin has room.
+    const cause = error.cause as { name?: string; code?: unknown } | undefined;
+    if (cause?.name === "QuotaExceededError" || cause?.code === "INCOMPLETE_WRITE") {
+      // Out of quota (in Firefox perhaps a disk that is full or fails). This
+      // instance is done: close() it, create a new sync access handle and open
+      // again. Reads work then; writes keep failing until the origin has room.
     }
   }
 }
@@ -504,9 +507,9 @@ front, and the rest is cut off.
   has doubled since the last time is a fair sign, and `handle.getSize()` tells you
   how long it is.
 - **It needs room for a second copy of the live data** while it runs. If the quota
-  does not have it, `compact()` throws the browser's `QuotaExceededError`, and the
-  database goes on with the file as it was. So compact while there is room, not after
-  a write has failed.
+  does not have it, `compact()` throws the browser's `QuotaExceededError`, in Firefox
+  a `LibreDbError` with `code: "INCOMPLETE_WRITE"`, and the database goes on with the
+  file as it was. So compact while there is room, not after a write has failed.
 - **A crash in the middle costs nothing.** Whether the user closes the tab or the
   browser dies, the file has the old log or the new one complete, and the next
   `open()` finishes what was begun. It may call `onRecovery` with what it cleared

@@ -18,14 +18,14 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1145 | 544 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1147 | 545 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
 | `src/cli/run.ts` | CLI command implementations | 395 | 281 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 501 | 282 |
 | `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
-| `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 293 | 171 |
+| `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 300 | 175 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
 | `src/lens/types.ts` | Shared types | 70 | 16 |
 | `src/browser.ts` | Browser entry / export surface | 175 | 81 |
@@ -33,7 +33,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **3929** | **1943** |
+| **Subtotal** | | **3938** | **1948** |
 
 ## Simulation / test-running harness (DST)
 
@@ -53,9 +53,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 3929 | 1943 |
+| Shipped engine | 3938 | 1948 |
 | Simulation harness | 921 | 511 |
-| **All production source** | **4850** | **2454** |
+| **All production source** | **4859** | **2459** |
 
 ## Shipped size
 
@@ -66,7 +66,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 |---|---:|---|
 | Public entry, bundled | **5.996 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~66 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~206 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Unpacked `dist/` | ~207 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6 kB** budget (and the browser entry under **5.5 kB**) as part of
@@ -76,7 +76,7 @@ byte-level analog of the core line-count discipline.
 
 ## Notes
 
-- The entire durability core lives in a single file (`src/core.ts`, 544 lines of
+- The entire durability core lives in a single file (`src/core.ts`, 545 lines of
   code), with everything else being thin lenses, adapters, and tooling layered
   on top — consistent with the FoundationDB-style architecture described in
   `DESIGN.md`.
