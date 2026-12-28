@@ -1,0 +1,766 @@
+/**
+ * index-store.test.ts: secondary indexes, seen through doc(), table() and the raw keys.
+ *
+ * The keys are compared with literals from DESIGN.md's layout and never with what the
+ * code computes, because the bytes are a promise to every file that has an index.
+ */
+import { describe, expect, test } from "bun:test";
+
+import {
+  catalog,
+  type Database,
+  kv,
+  LibreDbError,
+  open,
+  type Row,
+  type Store,
+  table,
+  type TableSchema,
+  type Transaction,
+} from "../index.ts";
+import { SimFS } from "../sim/simfs.ts";
+import { doc, type Doc, type DocCollection } from "./document.ts";
+
+const INDEX = "\x00libredb:index:";
+
+/** The entries of all indexes, without what every key of theirs begins with. */
+const entries = (store: Store): string[] =>
+  kv(store)
+    .prefix(INDEX)
+    .toArray()
+    .map(({ key, value }) => {
+      expect(value).toBe("");
+      return key.slice(INDEX.length);
+    });
+
+/** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
+function refusal(action: () => unknown): string {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof LibreDbError) return `${error.code}: ${error.message}`;
+    throw error;
+  }
+  throw new Error("nothing was refused");
+}
+
+/** The ids of the documents that `find` gives for a predicate. */
+const ids = (from: DocCollection, predicate: Parameters<DocCollection["find"]>[0]): string[] =>
+  from
+    .find(predicate)
+    .toArray()
+    .map(({ id }) => id);
+
+/** A collection `c` in memory with these documents under these ids. */
+function filled(documents: { [id: string]: unknown }): { db: Database; c: DocCollection } {
+  const db = open();
+  const c = doc(db, "c");
+  for (const [id, document] of Object.entries(documents)) c.put(id, document as Doc);
+  return { db, c };
+}
+
+// --- 1. createIndex() and the bytes ---
+
+describe("createIndex", () => {
+  test("on an empty collection records the index and the collection", () => {
+    const { db, c } = filled({});
+    expect(c.createIndex("e")).toEqual({ changed: 0 });
+    expect(entries(db)).toEqual([]);
+    expect(kv(db).get("\x00libredb:catalog:c")).toBe('{"kind":"document","indexes":[{"field":"e","unique":false}]}');
+  });
+
+  test("on a filled collection writes one entry for each document that has a value", () => {
+    const db = open();
+    const u = doc(db, "u");
+    u.put("1", { e: "é" });
+    u.put("2", { e: 7 });
+    u.put("3", { other: 1 });
+    u.put("a:7", { e: "a:b" });
+    expect(u.createIndex("e", { unique: true })).toEqual({ changed: 3 });
+    expect(entries(db)).toEqual(["u:e:1:7:2", 'u:e:4:"é":1', 'u:e:5:"a:b":a:7']);
+    expect(catalog(db).get("u")).toEqual({ kind: "document", indexes: [{ field: "e", unique: true }] });
+  });
+});
+
+// --- 2. every write keeps the entries right ---
+
+describe("a write through the lens", () => {
+  test("an insert, an update, a delete", () => {
+    const { db, c } = filled({ 1: { v: "a" }, 2: { v: "a" } });
+    c.createIndex("v");
+    c.put("3", { v: "a" });
+    expect(entries(db)).toEqual(['c:v:3:"a":1', 'c:v:3:"a":2', 'c:v:3:"a":3']);
+    c.put("2", { v: "b" });
+    expect(entries(db)).toEqual(['c:v:3:"a":1', 'c:v:3:"a":3', 'c:v:3:"b":2']);
+    c.put("2", { v: "b", more: true });
+    c.put("1", { w: "a" });
+    expect(entries(db)).toEqual(['c:v:3:"a":3', 'c:v:3:"b":2']);
+    expect(c.delete("3")).toEqual({ changed: 1 });
+    expect(c.delete("3")).toEqual({ changed: 0 });
+    expect(entries(db)).toEqual(['c:v:3:"b":2']);
+  });
+
+  test("the entry is that of the stored document, not of the one handed in", () => {
+    const { db, c } = filled({});
+    c.createIndex("v");
+    c.put("1", { v: new Date(0) } as unknown as Doc);
+    c.put("2", { v: undefined } as unknown as Doc);
+    c.put("3", { toJSON: () => ({ v: "from toJSON" }) } as unknown as Doc);
+    expect(entries(db)).toEqual(['c:v:13:"from toJSON":3', 'c:v:26:"1970-01-01T00:00:00.000Z":1']);
+    expect(ids(c, { v: "1970-01-01T00:00:00.000Z" })).toEqual(["1"]);
+  });
+
+  test("a handle built before the index maintains it, and so does one built beside it", () => {
+    const { db, c } = filled({ 1: { v: 1 } });
+    const other = doc(db, "c");
+    other.get("1");
+    c.createIndex("v");
+    other.put("2", { v: 1 });
+    expect(entries(db)).toEqual(["c:v:1:1:1", "c:v:1:1:2"]);
+  });
+});
+
+// --- 3. the one rule, and 10. the comparison ---
+
+/** A store over `db` that counts the documents of collection `c` that its scans read. */
+function counting(db: Database, within?: Store): { store: Store; documents: () => number } {
+  let read = 0;
+  const watch = (tx: Transaction): Transaction => ({
+    get: (key) => tx.get(key),
+    set: (key, value) => tx.set(key, value),
+    delete: (key) => tx.delete(key),
+    *getRange(start, end) {
+      for (const entry of tx.getRange(start, end)) {
+        if (new TextDecoder().decode(entry.key).startsWith("c:")) read++;
+        yield entry;
+      }
+    },
+  });
+  return {
+    store: { transact: (run) => db.transact((tx) => run(watch(tx)) as never), ...(within && { within }) },
+    /** How many since the last time it was asked. */
+    documents: () => {
+      const count = read;
+      read = 0;
+      return count;
+    },
+  };
+}
+
+const THREE = { 1: { v: "a", n: { v: 1 } }, 2: { v: "b", n: { v: 1 } }, 3: { v: "a", w: [1] } };
+
+describe("find", () => {
+  test("uses the index for one field and a bare value, and for nothing else", () => {
+    const { db } = filled(THREE);
+    const { store, documents } = counting(db);
+    const c = doc(store, "c");
+    c.createIndex("v");
+    c.createIndex("n.v");
+    c.createIndex("w");
+    for (const field of ["v", "n.v", "w"]) c.find({ [field]: null }).toArray();
+    documents();
+
+    const cost = (predicate: Parameters<DocCollection["find"]>[0]): [string[], number] => [
+      ids(c, predicate),
+      documents(),
+    ];
+    expect(cost({ v: "a" })).toEqual([["1", "3"], 0]);
+    expect(cost({ "n.v": 1 })).toEqual([["1", "2"], 0]);
+    expect(cost({ v: null })).toEqual([[], 0]);
+    expect(cost({ v: true })).toEqual([[], 0]);
+
+    expect(cost({})).toEqual([["1", "2", "3"], 3]);
+    expect(cost({ v: { $eq: "a" } })).toEqual([["1", "3"], 3]);
+    expect(cost({ v: "a", "n.v": 1 })).toEqual([["1"], 3]);
+    expect(cost({ w: [1] })).toEqual([["3"], 3]);
+    expect(cost({ n: { v: 1 } })).toEqual([["1", "2"], 3]);
+    expect(cost({ other: 1 })).toEqual([[], 3]);
+  });
+
+  test("the predicate is read at the call, the index at the iteration", () => {
+    const { db } = filled(THREE);
+    const { store, documents } = counting(db);
+    const c = doc(store, "c");
+    const predicate: { v: string } = { v: "a" };
+    const found = c.find(predicate);
+    predicate.v = "b";
+    expect(found.toArray().map(({ id }) => id)).toEqual(["1", "3"]);
+    c.createIndex("v");
+    found.toArray();
+    documents();
+    expect(found.toArray().map(({ id }) => id)).toEqual(["1", "3"]);
+    expect(documents()).toBe(0);
+    c.dropIndex("v");
+    expect(found.toArray().map(({ id }) => id)).toEqual(["1", "3"]);
+    expect(documents()).toBe(3);
+  });
+
+  test("the documents are compared once for each open database", () => {
+    const { db } = filled(THREE);
+    doc(db, "c").createIndex("v");
+    const { store, documents } = counting(db);
+    const c = doc(store, "c");
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["2"], 3]);
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["2"], 0]);
+    expect([ids(doc(store, "c"), { v: "b" }), documents()]).toEqual([["2"], 0]);
+    // Through a lens nothing has to be looked at again.
+    c.put("4", { v: "b" });
+    c.delete("2");
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["4"], 0]);
+    // What kv writes elsewhere says nothing about this collection.
+    kv(db).set("d:1", "{}");
+    kv(db).set("counter", "1");
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["4"], 0]);
+    kv(db).set("c:4", '{"v":"b","n":2}');
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["4"], 3]);
+    kv(db).delete("c:nobody");
+    expect([ids(c, { v: "b" }), documents()]).toEqual([["4"], 3]);
+  });
+});
+
+// --- 4. the order of a scan ---
+
+test("a lookup answers in the order of a scan, whatever the ids look like", () => {
+  const documents = ["\u{10000}", "\ue000", "1:", "", "\ufeff1", "é", ":", "1"];
+  const { c } = filled(Object.fromEntries(documents.map((id) => [id, { v: "a:7" }])));
+  c.createIndex("v");
+  const byBytes = ["", "1", "1:", ":", "é", "\ue000", "\ufeff1", "\u{10000}"];
+  expect(ids(c, { v: "a:7" })).toEqual(byBytes);
+  expect(c.find({ v: "a:7" }).toArray()).toEqual(c.all().toArray());
+});
+
+// --- 5. what an index holds ---
+
+/** Each value of a field, as its JSON, with the entry it gives and what a unique index says of a second one. */
+const HELD: [json: string, entry: string | undefined, second: "refused" | "free" | "no value"][] = [
+  ['"a"', '3:"a"', "refused"],
+  ['""', '2:""', "refused"],
+  ['"1"', '3:"1"', "refused"],
+  ["1", "1:1", "refused"],
+  ["-0", "1:0", "refused"],
+  ["1e21", "5:1e+21", "refused"],
+  ["true", "4:true", "refused"],
+  ["null", "4:null", "free"],
+  ["{}", undefined, "no value"],
+  ['{"a":1}', undefined, "no value"],
+  ["[]", undefined, "no value"],
+  ["1e999", undefined, "no value"], // reads as an infinity, and only a raw writer can store it
+];
+
+describe("what an index holds", () => {
+  test.each(HELD)("%s", (json, entry, second) => {
+    const db = open();
+    for (const id of ["1", "2"]) kv(db).set(`c:${id}`, `{"v":${json}}`);
+    kv(db).set("c:3", "{}");
+    const c = doc(db, "c");
+    expect(c.createIndex("v")).toEqual({ changed: entry === undefined ? 0 : 2 });
+    expect(entries(db)).toEqual(entry === undefined ? [] : [`c:v:${entry}:1`, `c:v:${entry}:2`]);
+    if (json !== "1e999") expect(ids(c, { v: JSON.parse(json) })).toEqual(["1", "2"]);
+    expect(ids(c, { v: { $ne: "nothing" } })).toEqual(["1", "2", "3"]);
+
+    c.dropIndex("v");
+    const unique = (): unknown => c.createIndex("v", { unique: true });
+    if (second === "free") {
+      expect(unique()).toEqual({ changed: 2 });
+      return;
+    }
+    expect(refusal(unique)).toBe(
+      second === "refused"
+        ? `NOT_UNIQUE: libredb: "v" is unique in "c": "2" cannot have ${JSON.stringify(JSON.parse(json))}, which "1" has`
+        : 'INVALID_ARGUMENT: libredb: "v" is unique in "c", and its value in "1" is no string, number, boolean or null',
+    );
+    expect(entries(db)).toEqual([]);
+    expect(catalog(db).get("c")).toEqual({ kind: "document", indexes: [] });
+  });
+
+  test("1 and its text are two values", () => {
+    const { c } = filled({ 1: { v: 1 }, 2: { v: "1" } });
+    c.createIndex("v", { unique: true });
+    expect([ids(c, { v: 1 }), ids(c, { v: "1" })]).toEqual([["1"], ["2"]]);
+  });
+
+  test("a value and an id that contain the delimiter are kept apart", () => {
+    const { c } = filled({ "7": { v: "a:b" }, "b:7": { v: "a" }, 'b":7': { v: "a" } });
+    c.createIndex("v");
+    expect([ids(c, { v: "a" }), ids(c, { v: "a:b" })]).toEqual([['b":7', "b:7"], ["7"]]);
+  });
+});
+
+// --- 6. unique ---
+
+describe("a unique index", () => {
+  test("refuses a second document with the value, and leaves everything as it was", () => {
+    const { db, c } = filled({ 1: { e: "x" } });
+    c.createIndex("e", { unique: true });
+    expect(refusal(() => c.put("9", { e: "x" }))).toBe(
+      'NOT_UNIQUE: libredb: "e" is unique in "c": "9" cannot have "x", which "1" has',
+    );
+    expect(c.get("9")).toBeUndefined();
+    expect(refusal(() => c.put("9", { e: { a: 1 } }))).toBe(
+      'INVALID_ARGUMENT: libredb: "e" is unique in "c", and its value in "9" is no string, number, boolean or null',
+    );
+    expect(refusal(() => c.put("9", { e: [] }))).toStartWith("INVALID_ARGUMENT");
+    expect(c.get("9")).toBeUndefined();
+    expect(entries(db)).toEqual(['c:e:3:"x":1']);
+  });
+
+  test("lets the same document be written again, and gives a value free", () => {
+    const { db, c } = filled({ 1: { e: "x" } });
+    c.createIndex("e", { unique: true });
+    c.put("1", { e: "x", more: 1 });
+    c.delete("1");
+    c.put("2", { e: "x" });
+    c.put("2", { e: "y" });
+    c.put("3", { e: "x" });
+    expect(entries(db)).toEqual(['c:e:3:"x":3', 'c:e:3:"y":2']);
+  });
+
+  test("null and a missing value are no duplicates", () => {
+    const { c } = filled({ 1: { e: null }, 2: {} });
+    c.createIndex("e", { unique: true });
+    c.put("3", { e: null });
+    c.put("4", {});
+    expect(ids(c, { e: null })).toEqual(["1", "3"]);
+  });
+
+  test("over documents that have a value twice is not created", () => {
+    const { db, c } = filled({ 1: { e: "x" }, 2: { e: "y" }, 3: { e: "x" } });
+    c.createIndex("n");
+    const before = kv(db).prefix("\x00").toArray();
+    expect(refusal(() => c.createIndex("e", { unique: true }))).toBe(
+      'NOT_UNIQUE: libredb: "e" is unique in "c": "3" cannot have "x", which "1" has',
+    );
+    expect(kv(db).prefix("\x00").toArray()).toEqual(before);
+  });
+});
+
+// --- 7. createIndex() again, and names ---
+
+/** Carry out a call that a message names, word for word, on a collection called `c`. */
+const follow = (c: DocCollection, call: string): unknown => new Function("c", `return c.${call}`)(c);
+
+describe("createIndex again", () => {
+  test("changes nothing when the index is right", () => {
+    const { db, c } = filled(THREE);
+    c.createIndex("v");
+    c.createIndex("w");
+    const before = kv(db).prefix("\x00").toArray();
+    expect(c.createIndex("v")).toEqual({ changed: 0 });
+    expect(c.createIndex("v", { unique: false })).toEqual({ changed: 0 });
+    expect(kv(db).prefix("\x00").toArray()).toEqual(before);
+  });
+
+  test("with the other kind is refused, and each way out that it names is one", () => {
+    const { db, c } = filled({ 1: { e: "x" } });
+    const isUnique = (): boolean | undefined => catalog(db).get("c")?.indexes?.[0]?.unique;
+    c.createIndex("e", { unique: true });
+    expect(refusal(() => c.createIndex("e"))).toBe(
+      'INVALID_ARGUMENT: libredb: the index on "e" is unique: pass { unique: true } to keep it so, ' +
+        'or call dropIndex("e") first',
+    );
+    follow(c, 'createIndex("e", { unique: true })');
+    expect(isUnique()).toBe(true);
+    follow(c, 'dropIndex("e")');
+    c.createIndex("e");
+    expect(isUnique()).toBe(false);
+    expect(refusal(() => c.createIndex("e", { unique: true }))).toBe(
+      'INVALID_ARGUMENT: libredb: the index on "e" is not unique: leave out { unique: true } to keep it so, ' +
+        'or call dropIndex("e") first',
+    );
+    follow(c, 'createIndex("e")');
+    expect(isUnique()).toBe(false);
+    follow(c, 'dropIndex("e")');
+    c.createIndex("e", { unique: true });
+    expect(isUnique()).toBe(true);
+  });
+
+  test("a field that the key layout cannot hold is refused", () => {
+    const { db, c } = filled(THREE);
+    const said = (field: string): string => refusal(() => c.createIndex(field));
+    expect(said("")).toBe("INVALID_ARGUMENT: libredb: index field may not be empty");
+    expect(said("a:b")).toBe(
+      'INVALID_ARGUMENT: libredb: index field "a:b" may not contain ":" (it delimits the names in the key layout)',
+    );
+    expect(said("\x00a")).toStartWith("INVALID_ARGUMENT: libredb: index field");
+    expect(said("\ud800")).toStartWith("INVALID_ARGUMENT: libredb: index field");
+    expect(catalog(db).get("c")).toEqual({ kind: "document" });
+  });
+});
+
+// --- 8. dropIndex() ---
+
+test("dropIndex removes the definition and the entries of that index alone", () => {
+  const { db, c } = filled(THREE);
+  c.createIndex("v");
+  c.createIndex("n.v");
+  expect(c.dropIndex("v")).toEqual({ changed: 3 });
+  expect(entries(db)).toEqual(["c:n.v:1:1:1", "c:n.v:1:1:2"]);
+  expect(catalog(db).get("c")?.indexes).toEqual([{ field: "n.v", unique: false }]);
+  expect(c.dropIndex("v")).toEqual({ changed: 0 });
+  expect(doc(db, "nobody").dropIndex("v")).toEqual({ changed: 0 });
+  expect(catalog(db).has("nobody")).toBe(false);
+  expect(ids(c, { v: "a" })).toEqual(["1", "3"]);
+  c.put("4", { v: "a" });
+  expect(entries(db)).toEqual(["c:n.v:1:1:1", "c:n.v:1:1:2"]);
+});
+
+// --- 9. somebody else wrote ---
+
+const STALE =
+  'STALE_INDEX: libredb: the index on "v" of "c" does not agree with its documents: something that does not maintain ' +
+  "it has written to them (kv, transact(), the CLI, an older version); createIndex(";
+const STALE_PLAIN = `${STALE}"v") builds it again`;
+const STALE_UNIQUE = `${STALE}"v", { unique: true }) builds it again`;
+
+const put = (db: Database, key: string, value: string): void =>
+  db.transact((tx) => tx.set(new TextEncoder().encode(key), new TextEncoder().encode(value)));
+
+/** What a writer that knows nothing of indexes can do to documents 1 (v: "a") and 2 (v: "b"). */
+const FOREIGN: [what: string, write: (db: Database) => void, idsOfA: string[]][] = [
+  ["a new value", (db) => kv(db).set("c:1", '{"v":"c"}'), []],
+  ["a new document", (db) => kv(db).set("c:3", '{"v":"c"}'), ["1"]],
+  ["a document removed", (db) => kv(db).delete("c:1"), []],
+  ["an entry removed", (db) => kv(db).delete('\x00libredb:index:c:v:3:"a":1'), ["1"]],
+  ["all entries removed", (db) => ['"a":1', '"b":2'].map((of) => kv(db).delete(`${INDEX}c:v:3:${of}`)), ["1"]],
+  ["an entry added", (db) => kv(db).set('\x00libredb:index:c:v:3:"a":2', ""), ["1"]],
+];
+
+describe.each([false, true])("written by somebody else, unique: %p", (unique) => {
+  const expected = unique ? STALE_UNIQUE : STALE_PLAIN;
+
+  test.each(FOREIGN)("%s", (_, write, idsOfA) => {
+    for (const when of ["before the open", "in this process"]) {
+      const fs = new SimFS(1);
+      let db = open({ path: "db", fs });
+      let c = doc(db, "c");
+      c.put("1", { v: "a" });
+      c.put("2", { v: "b" });
+      c.createIndex("v", { unique });
+      expect(ids(c, { v: "a" })).toEqual(["1"]);
+      write(db);
+      if (when === "before the open") {
+        db.close();
+        db = open({ path: "db", fs });
+        c = doc(db, "c");
+      }
+      if (unique)
+        expect(
+          refusal(() => c.put("9", { v: "z" })),
+          when,
+        ).toBe(expected);
+      else c.put("9", { v: "z" });
+      expect(
+        refusal(() => ids(c, { v: "a" })),
+        when,
+      ).toBe(expected);
+      // What does not ask the index goes on.
+      expect(ids(c, { v: { $eq: "a" } })).toEqual(idsOfA);
+      c.delete("9");
+
+      // The way out is what the message says, word for word.
+      follow(c, expected.slice(expected.indexOf("createIndex"), -" builds it again".length));
+      expect(ids(c, { v: "a" }), when).toEqual(idsOfA);
+      expect(catalog(db).get("c")?.indexes).toEqual([{ field: "v", unique }]);
+    }
+  });
+});
+
+test("an object that somebody else brought into a unique field", () => {
+  const { db, c } = filled({ 1: { v: "a" } });
+  c.createIndex("v", { unique: true });
+  kv(db).set("c:3", '{"v":{}}');
+  expect(refusal(() => ids(c, { v: "a" }))).toBe(STALE_UNIQUE);
+  expect(refusal(() => c.createIndex("v", { unique: true }))).toBe(
+    'INVALID_ARGUMENT: libredb: "v" is unique in "c", and its value in "3" is no string, number, boolean or null',
+  );
+  c.delete("3");
+  c.createIndex("v", { unique: true });
+  expect(ids(c, { v: "a" })).toEqual(["1"]);
+});
+
+test("a value whose document kv deleted is not said to be taken", () => {
+  const { db, c } = filled({ 1: { v: "a" } });
+  c.createIndex("v", { unique: true });
+  c.put("2", { v: "b" });
+  kv(db).delete("c:1");
+  expect(refusal(() => c.put("3", { v: "a" }))).toBe(STALE_UNIQUE);
+});
+
+test("a raw transact() after the comparison is seen by a lookup that meets it", () => {
+  const { db, c } = filled({ 1: { v: "a" }, 2: { v: "b" } });
+  c.createIndex("v");
+  ids(c, { v: "a" });
+  put(db, "c:1", '{"v":"c"}');
+  expect(refusal(() => ids(c, { v: "a" }))).toBe(STALE_PLAIN);
+  // From then on nobody trusts it.
+  expect(refusal(() => ids(c, { v: "b" }))).toBe(STALE_PLAIN);
+  c.createIndex("v");
+  expect(ids(c, { v: "c" })).toEqual(["1"]);
+});
+
+// --- 11. and a repair that fails ---
+
+test("a createIndex() that finds duplicates leaves the index untrusted", () => {
+  const { db, c } = filled({ 1: { v: "a" }, 2: { v: "b" } });
+  c.createIndex("v", { unique: true });
+  c.createIndex("w");
+  ids(c, { v: "a" });
+  ids(c, { w: null });
+  put(db, "c:2", '{"v":"a","w":1}');
+  expect(refusal(() => c.createIndex("v", { unique: true }))).toBe(
+    'NOT_UNIQUE: libredb: "v" is unique in "c": "2" cannot have "a", which "1" has',
+  );
+  expect(refusal(() => ids(c, { v: "a" }))).toBe(STALE_UNIQUE);
+  // One wrong index means that somebody wrote to the documents, so the other one is asked again too.
+  expect(refusal(() => ids(c, { w: null }))).toStartWith('STALE_INDEX: libredb: the index on "w"');
+  c.delete("2");
+  c.createIndex("v", { unique: true });
+  c.createIndex("w");
+  expect([ids(c, { v: "a" }), ids(c, { w: 1 })]).toEqual([["1"], []]);
+});
+
+// --- 12. tables ---
+
+const PEOPLE: TableSchema = {
+  primaryKey: "id",
+  columns: { id: "string", age: "number", m: "object", "m.k": "string", "x.y": "object" },
+};
+const person = (id: string, age: number, city: string, k: string): Row => ({
+  id,
+  age,
+  m: { city, k: "hidden" },
+  "m.k": k,
+  "x.y": { z: age },
+});
+
+describe("table()", () => {
+  test.each(["age", "id", "m.city", "m.k", "x.y.z"])("has an index on %s", (column) => {
+    const { store, documents } = counting(open());
+    const people = table(store, "c", PEOPLE);
+    people.insert(person("1", 30, "Ankara", "a"));
+    people.insert(person("2", 40, "Izmir", "b"));
+    expect(people.createIndex(column, { unique: true })).toEqual({ changed: 2 });
+    expect(catalog(store).get("c")).toEqual({
+      kind: "relational",
+      schema: PEOPLE,
+      indexes: [{ field: column, unique: true }],
+    });
+    const wanted = { age: 40, id: "2", "m.city": "Izmir", "m.k": "b", "x.y.z": 40 }[column] as string;
+    people.where({ [column]: wanted }).toArray();
+    documents();
+    expect(people.where({ [column]: wanted }).toArray()).toEqual([person("2", 40, "Izmir", "b")]);
+    expect(documents()).toBe(0);
+    if (column !== "id") {
+      expect(refusal(() => people.insert(person("3", 40, "Izmir", "b")))).toStartWith("NOT_UNIQUE");
+    }
+    expect(people.dropIndex(column)).toEqual({ changed: 2 });
+    expect(catalog(store).get("c")).toEqual({ kind: "relational", schema: PEOPLE, indexes: [] });
+  });
+
+  test.each(["m", "x.y", "x", "nope", "nope.city", "toString", "age.x", ""])("refuses an index on %p", (column) => {
+    const db = open();
+    const people = table(db, "c", PEOPLE);
+    expect(refusal(() => people.createIndex(column))).toBe(
+      `INVALID_ARGUMENT: libredb: ${JSON.stringify(column)} cannot be indexed: ` +
+        "it is no string, number or boolean column and no path into an object column",
+    );
+    expect(catalog(db).get("c")).toEqual({ kind: "relational", schema: PEOPLE });
+  });
+
+  test("the first where() narrows through the index, and what follows sees only its rows", () => {
+    const db = open();
+    const { store, documents } = counting(db);
+    const people = table(store, "c", PEOPLE);
+    const orders = table(db, "orders", { primaryKey: "no", columns: { no: "string", by: "string" } });
+    people.insert(person("1", 30, "Ankara", "a"));
+    people.insert(person("2", 40, "Ankara", "b"));
+    people.insert(person("3", 50, "Izmir", "b"));
+    orders.insert({ no: "o1", by: "2" });
+    people.createIndex("m.city");
+    const inAnkara = people.where({ "m.city": "Ankara" });
+    inAnkara.toArray();
+    documents();
+    expect(inAnkara.where({ age: { $gt: 30 } }).toArray()).toEqual([person("2", 40, "Ankara", "b")]);
+    expect(inAnkara.where({ "m.city": "Izmir" }).toArray()).toEqual([]);
+    expect(people.all().where({ "m.city": "Izmir" }).select("id").toArray()).toEqual([{ id: "3" }]);
+    expect(inAnkara.join(orders, "id", "by").select("c.age", "orders.no").toArray()).toEqual([
+      { "c.age": 40, "orders.no": "o1" },
+    ]);
+    expect(documents()).toBe(0);
+    // Behind select() and join() the rows are others, and no index is about them.
+    expect(people.select("age").where({ "m.city": "Ankara" }).toArray()).toEqual([]);
+    expect(people.join(orders, "id", "by").where({ "m.city": "Ankara" }).toArray()).toEqual([]);
+  });
+});
+
+// --- 12a. a transaction of the caller, who catches what a write throws ---
+
+test.each([
+  ["name", "email"],
+  ["email", "name"],
+])("a refused put changes no entry (indexes on %s, then %s)", (first, second) => {
+  const { db, c } = filled({ 1: { name: "ada", email: "ada@x.io" }, 2: { name: "bob", email: "bob@x.io" } });
+  for (const field of [first, second]) c.createIndex(field, { unique: field === "email" });
+  db.transact((tx) => {
+    const inside = doc({ transact: (run) => run(tx), within: db }, "c");
+    expect(refusal(() => inside.put("2", { name: "carl", email: "ada@x.io" }))).toStartWith("NOT_UNIQUE");
+    inside.put("3", { name: "dora", email: "dora@x.io" });
+  });
+  expect(["bob", "carl", "dora"].map((name) => ids(c, { name }))).toEqual([["2"], [], ["3"]]);
+  expect(entries(db).length).toBe(6);
+});
+
+// --- 12a2. a write that ends half way, and a body that goes on ---
+
+/** `tx`, whose write number `n` (from 0) throws as it would when the stack runs out there. */
+function failing(tx: Transaction, n: number): Transaction {
+  const next = (): void => {
+    if (n-- === 0) throw new RangeError("Maximum call stack size exceeded");
+  };
+  return {
+    get: (key) => tx.get(key),
+    getRange: (start, end) => tx.getRange(start, end),
+    set(key, value) {
+      next();
+      tx.set(key, value);
+    },
+    delete(key) {
+      next();
+      tx.delete(key);
+    },
+  };
+}
+
+const HALF_WAY: [what: string, writes: number, act: (store: Store) => void][] = [
+  ["put, a new document", 3, (s) => doc(s, "c").put("9", { email: "new", n: 9 })],
+  ["put, the same values", 1, (s) => doc(s, "c").put("1", { email: "a", n: 1, more: true })],
+  ["put, other values", 5, (s) => doc(s, "c").put("1", { email: "new", n: 11 })],
+  ["put, no values", 3, (s) => doc(s, "c").put("1", { other: 1 })],
+  ["delete", 3, (s) => doc(s, "c").delete("1")],
+  ["dropIndex", 5, (s) => doc(s, "c").dropIndex("email")],
+  ["createIndex", 5, (s) => doc(s, "c").createIndex("tag")],
+  ["kv set", 1, (s) => kv(s).set("c:1", '{"email":"new","n":11}')],
+  ["kv delete", 1, (s) => kv(s).delete("c:1")],
+];
+
+test.each(HALF_WAY)("a write that ends half way gives no wrong answer: %s", (_, writes, act) => {
+  const wrong: string[] = [];
+  /** Compare every lookup with the scan. STALE_INDEX is an answer too. */
+  const ask = (c: DocCollection, when: string): void => {
+    const all = c.all().toArray();
+    for (const [field, values] of Object.entries({ email: ["a", "b", "new"], n: [1, 5, 9, 11], tag: ["a"] })) {
+      for (const value of values) {
+        try {
+          const right = all.filter((row) => row.doc[field] === value).map(({ id }) => id);
+          const found = ids(c, { [field]: value });
+          if (found.join() !== right.join())
+            wrong.push(`${when}: ${field} ${value} is [${right.join()}], found [${found.join()}]`);
+        } catch (error) {
+          expect((error as LibreDbError).code).toBe("STALE_INDEX");
+        }
+      }
+    }
+  };
+  for (let n = 0; n <= writes; n++) {
+    const fs = new SimFS(n);
+    let db = open({ path: "db", fs });
+    const c = doc(db, "c");
+    for (const [id, email] of Object.entries({ 1: "a", 2: "a", 3: "b", 4: "c" })) {
+      c.put(id, { email, n: Number(id), tag: email });
+    }
+    c.createIndex("email");
+    c.createIndex("n", { unique: true });
+    ids(c, { email: "a" });
+    ids(c, { n: 1 }); // from here on both are trusted
+    let stopped = false;
+    db.transact((tx) => {
+      const inside: Store = { transact: (run) => run(tx), within: db };
+      try {
+        act({ transact: (run) => run(failing(tx, n)), within: db });
+      } catch (error) {
+        expect(error).toBeInstanceOf(RangeError);
+        stopped = true;
+      }
+      ask(doc(inside, "c"), `write ${n}, inside`);
+      try {
+        doc(inside, "c").put("5", { email: "b", n: 5 });
+      } catch (error) {
+        expect((error as LibreDbError).code).toBe("STALE_INDEX");
+      }
+    });
+    expect(stopped).toBe(n < writes);
+    ask(c, `write ${n}, after the commit`);
+    db.close();
+    db = open({ path: "db", fs });
+    ask(doc(db, "c"), `write ${n}, opened again`);
+  }
+  expect(wrong).toEqual([]);
+});
+
+// --- 12b. within ---
+
+describe("a lens over a transaction", () => {
+  test("does not compare again what was compared for the database it names", () => {
+    const { db, c } = filled(THREE);
+    c.createIndex("id", { unique: true });
+    c.put("4", { id: 4 });
+    const cost = (within?: Store): number => {
+      const { store, documents } = counting(db, within);
+      doc(store, "c").put("5", { id: 5 });
+      return documents();
+    };
+    expect(cost(db)).toBe(0);
+    expect(cost()).toBeGreaterThanOrEqual(4);
+  });
+
+  test("that is given up has found out nothing", () => {
+    const { db, c } = filled({ 1: { v: "a" } });
+    c.createIndex("v");
+    kv(db).set("c:1", '{"v":"b"}');
+    const enough = new Error("given up");
+    expect(() =>
+      db.transact((tx) => {
+        const inside = doc({ transact: (run) => run(tx), within: db }, "c");
+        expect(inside.createIndex("v")).toEqual({ changed: 2 });
+        expect(ids(inside, { v: "b" })).toEqual(["1"]);
+        throw enough;
+      }),
+    ).toThrow(enough);
+    expect(refusal(() => ids(c, { v: "b" }))).toBe(STALE_PLAIN);
+  });
+});
+
+// --- 12c. and 12d. what kv does below the lenses ---
+
+test("what kv writes under the reserved marker makes every index be asked again", () => {
+  const { db, c } = filled({ 1: { v: "a" } });
+  c.createIndex("v");
+  const d = doc(db, "d");
+  d.put("1", { v: "a" });
+  d.createIndex("v");
+  expect([ids(c, { v: "a" }), ids(d, { v: "a" })]).toEqual([["1"], ["1"]]);
+  for (const name of ["c", "d"]) kv(db).delete(`${INDEX}${name}:v:3:"a":1`);
+  expect(refusal(() => ids(c, { v: "a" }))).toBe(STALE_PLAIN);
+  expect(refusal(() => ids(d, { v: "a" }))).toBe(STALE_PLAIN.replace('"c"', '"d"'));
+});
+
+test("a stored value that is no JSON stops what has to read it, until kv removes it", () => {
+  const { db, c } = filled({ 1: { v: "a" } });
+  kv(db).set("c:2", "no JSON");
+  c.put("2", { v: "b" }); // without an index nobody looks at what was there
+  c.createIndex("v");
+  kv(db).set("c:2", "no JSON");
+  const before = kv(db).prefix("\x00").toArray();
+  for (const action of [
+    () => c.put("2", { v: "c" }),
+    () => c.delete("2"),
+    () => ids(c, { v: "a" }),
+    () => c.createIndex("v"),
+  ]) {
+    expect(action).toThrow(SyntaxError);
+  }
+  expect(kv(db).prefix("\x00").toArray()).toEqual(before);
+  kv(db).delete("c:2");
+  expect(c.createIndex("v").changed).toBeGreaterThan(0);
+  expect(ids(c, { v: "a" })).toEqual(["1"]);
+});

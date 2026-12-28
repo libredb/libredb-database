@@ -24,6 +24,7 @@
 import { result, type Result, type WriteResult } from "./types.ts";
 import { prefixRange } from "../query/range.ts";
 import { assertWellFormedText, textFrom } from "./catalog.ts";
+import { distrust } from "./index-store.ts";
 import type { Store } from "../adapter/store.ts";
 
 /** One key/value pair from a range scan, decoded to strings. The kv-lens
@@ -71,6 +72,11 @@ const encode = (s: string, what: string): Uint8Array => {
   return utf8.encode(s);
 };
 
+/** This lens writes past the indexes of doc() and table(). So the namespace that `key`
+ * belongs to, the name before the first ":", has its indexes compared again. Said in
+ * front of the write, so that nothing can come between a write and the word about it. */
+const willWrite = (key: string): void => distrust(key.slice(0, key.indexOf(":")));
+
 /** Build a {@link Kv} lens over a {@link Store} (the kernel's `Database`
  * satisfies it, as does any object that can run a transaction). */
 export function kv(store: Store): Kv {
@@ -82,12 +88,14 @@ export function kv(store: Store): Kv {
       });
     },
     set(key, value) {
+      willWrite(key);
       store.transact((tx) => {
         tx.set(encode(key, "key"), encode(value, "value"));
       });
       return { changed: 1 };
     },
     delete(key) {
+      willWrite(key);
       const changed = store.transact((tx) => {
         const k = encode(key, "key");
         const existed = tx.get(k) !== undefined;

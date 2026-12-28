@@ -23,6 +23,17 @@ import {
   textFrom,
   writeEntry,
 } from "./catalog.ts";
+import {
+  assertAgrees,
+  assertUnique,
+  changing,
+  check,
+  clear,
+  idsUnder,
+  indexText,
+  maintain,
+  staleIndex,
+} from "./index-store.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError, type Transaction } from "../core.ts";
 
@@ -131,11 +142,23 @@ export interface DocCollection {
    * scoped to this collection. A predicate that cannot be asked throws here, not at
    * the first row, and changing it afterwards does not change the result.
    *
-   * Cost: O(n) in the collection size. `find` is a full collection scan with an
-   * in-engine predicate — there are no secondary indexes (DESIGN.md section 6.1,
-   * a deliberate v1 omission). Every document is decoded and tested on each
-   * pass. */
+   * Cost: a predicate that names one field, which has an index, with a bare string,
+   * number, boolean or null uses the index. Every other one is a full scan: each
+   * document is decoded and tested on each pass. The first use of an index after an
+   * open compares it with all documents, and throws STALE_INDEX if they disagree. */
   find(predicate: Predicate): Result<DocEntry>;
+  /** Index `field` (a top-level name, or a path like `address.city`), and from then on
+   * keep the index in step with every write through `doc()` and `table()`. With
+   * `unique`, no two documents may have the same value in the field: a `put` that
+   * would make it so is refused with code NOT_UNIQUE. A missing value and null are no
+   * duplicates.
+   *
+   * When it returns, the index is there and agrees with the documents, so it is also
+   * the way out of STALE_INDEX. Reports how many index entries it removed and wrote, 0
+   * when they were right. It reads every document, in one transaction. */
+  createIndex(field: string, options?: { readonly unique?: boolean }): WriteResult;
+  /** Remove the index on `field`. Reports how many entries it had. */
+  dropIndex(field: string): WriteResult;
 }
 
 /**
@@ -216,11 +239,22 @@ export function collectionHandle(
       assertWellFormedText(id, "document id");
       const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
       run((tx, indexes, entry) => {
-        // Register this collection in the catalog on its first write (DESIGN.md
-        // section 6.3), inside the write's own transaction, so the registration and
-        // the document are durable together.
-        if (entry === undefined) writeEntry(tx, collection, { kind: "document" });
-        tx.set(keyOf(collection, id), bytes);
+        for (const index of indexes) {
+          // A plain index can be wrong here and is only not made worse. A unique one
+          // would let a duplicate through.
+          if (index.unique) assertAgrees(store, tx, collection, index, rows(tx));
+          assertUnique(tx, collection, index, id, decodeDoc(bytes));
+        }
+        // Nothing is refused from here on. A stored document that cannot be read stops the
+        // first maintain(), in front of the first write.
+        changing(collection, () => {
+          for (const { field } of indexes) maintain(tx, collection, field, id, read(tx, id), decodeDoc(bytes));
+          // Register this collection in the catalog on its first write (DESIGN.md
+          // section 6.3), inside the write's own transaction, so the registration and
+          // the document are durable together.
+          if (entry === undefined) writeEntry(tx, collection, { kind: "document" });
+          tx.set(keyOf(collection, id), bytes);
+        });
       });
       return { changed: 1 };
     },
@@ -236,11 +270,14 @@ export function collectionHandle(
       // Read-before-delete in one transaction: the kernel's delete is a silent
       // no-op on a missing key, so this is how the lens tells 1 from 0 changes.
       assertWellFormedText(id, "document id"); // same aliasing hazard as get()
-      return run((tx) => {
+      return run((tx, indexes) => {
         const key = keyOf(collection, id);
         if (tx.get(key) === undefined) return { changed: 0 };
-        tx.delete(key);
-        return { changed: 1 };
+        return changing(collection, () => {
+          for (const { field } of indexes) maintain(tx, collection, field, id, read(tx, id), undefined);
+          tx.delete(key);
+          return { changed: 1 };
+        });
       });
     },
     all() {
@@ -250,7 +287,60 @@ export function collectionHandle(
       // Checked and copied here, outside the lazy scan, so a mistake fails at the
       // call site and not at the first row.
       const accepts = matcher(predicate);
-      return result(() => run((tx) => scan(tx, accepts)));
+      // The one rule for indexes: a predicate of one field and a bare value that an
+      // index can hold. Read off now as well, for the same reason.
+      const [[field, value] = [], ...more] = Object.entries(predicate);
+      const text = more.length === 0 ? indexText(value) : undefined;
+      return result(() =>
+        run((tx, indexes) => {
+          const index = indexes.find((candidate) => candidate.field === field);
+          if (index === undefined || text === undefined) return scan(tx, accepts);
+          assertAgrees(store, tx, collection, index, rows(tx));
+          return Array.from(idsUnder(tx, collection, index.field, text), (id) => {
+            const found = read(tx, id);
+            // Cheap to ask, and the one sign of a raw write since the comparison.
+            if (found === undefined || !accepts(found)) throw staleIndex(collection, index);
+            return { id, doc: found };
+          });
+        }),
+      );
+    },
+    createIndex(field, { unique = false } = {}) {
+      assertUserName(field, "index field"); // the same place in a key as a collection's name
+      return run((tx, indexes, entry) => {
+        const definition = { field, unique };
+        const others = indexes.filter((index) => index.field !== field);
+        if (others.length < indexes.length) {
+          if (!indexes.some((index) => index.field === field && index.unique === unique)) {
+            const name = JSON.stringify(field);
+            throw new LibreDbError(
+              "INVALID_ARGUMENT",
+              `the index on ${name} is ${unique ? "not unique: leave out" : "unique: pass"} { unique: true } ` +
+                `to keep it so, or call dropIndex(${name}) first`,
+            );
+          }
+          if (check(store, tx, collection, definition, rows(tx))) return { changed: 0 };
+        }
+        // Emptied first: an entry left from an earlier state would lead to a document
+        // that no longer has the value.
+        let changed = clear(tx, collection, field);
+        for (const { id, doc } of rows(tx)) {
+          assertUnique(tx, collection, definition, id, doc);
+          changed += maintain(tx, collection, field, id, undefined, doc);
+        }
+        writeEntry(tx, collection, { kind: "document", ...entry, indexes: [...others, definition] });
+        return { changed };
+      });
+    },
+    dropIndex(field) {
+      return run((tx, indexes, entry) => {
+        const rest = indexes.filter((index) => index.field !== field);
+        if (entry === undefined || rest.length === indexes.length) return { changed: 0 };
+        return changing(collection, () => {
+          writeEntry(tx, collection, { ...entry, indexes: rest });
+          return { changed: clear(tx, collection, field) };
+        });
+      });
     },
   };
 }
