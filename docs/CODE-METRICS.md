@@ -43,19 +43,19 @@ ship in the product. Kept separate from the shipped engine.
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
 | `src/sim/simfs.ts` | Simulated file system (fault injection, crash, corruption) | 239 | 128 |
-| `src/sim/simhandle.ts` | Simulated OPFS sync access handle (power loss, failing calls) | 226 | 140 |
+| `src/sim/simhandle.ts` | Simulated OPFS sync access handle (power loss, failing calls) | 230 | 143 |
 | `src/sim/workload.ts` | Workload generator | 162 | 91 |
 | `src/sim/dst.ts` | Crash/recovery oracle runner | 304 | 164 |
 | `src/sim/prng.ts` | Deterministic PRNG | 24 | 9 |
-| **Subtotal** | | **955** | **532** |
+| **Subtotal** | | **959** | **535** |
 
 ## Grand total
 
 | Category | Total | Code |
 |---|---:|---:|
 | Shipped engine | 3960 | 1962 |
-| Simulation harness | 955 | 532 |
-| **All production source** | **4915** | **2494** |
+| Simulation harness | 959 | 535 |
+| **All production source** | **4919** | **2497** |
 
 ## Shipped size
 

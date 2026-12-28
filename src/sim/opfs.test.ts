@@ -151,10 +151,11 @@ function compactWithFaults(
   handle.quiet = quiet;
   /** What `step` failed with, when that was a fault. */
   const faultIn = (step: () => void): unknown => {
+    const before = handle.failures;
     try {
       step();
     } catch (error) {
-      if (isFault(error)) return error;
+      if (handle.failures > before && isFault(error)) return error;
       throw error;
     }
     return undefined;
@@ -229,9 +230,9 @@ type Encounters = Record<"compacted" | "fault" | "read" | "refused" | "latched" 
  * Commit, compact, close and open in a random order, with calls failing and the
  * power going at random, also several times before the database is open again.
  * Every open must find what was acknowledged. When `quiet`, a write that fails
- * throws nothing, and reads fail too. Then one call of a commit may fail as well,
- * and the commit must be gone: what is left if the disk also refuses to take it
- * back is the kernel's affair.
+ * throws nothing and returns any count, and reads fail too. Then one call of a
+ * commit may fail as well, and if that refuses the commit, it must be gone: what is
+ * left if the disk also refuses to take it back is the kernel's affair.
  */
 function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
   const random = mulberry32(seed);
@@ -281,6 +282,7 @@ function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
     }
     if (upTo(6) === 0) handle.failAfter(upTo(20), upTo(20));
     if (quiet && upTo(6) === 0) handle.failReadsAfter(upTo(10), 1 + upTo(3));
+    const before = handle.failures;
     try {
       goOn();
     } catch (error) {
@@ -291,7 +293,7 @@ function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
         db = undefined;
         continue;
       }
-      if (!isFault(error)) throw error;
+      if (handle.failures === before || !isFault(error)) throw error;
       if (String(error).includes("OPFS read")) seen.read++;
       if (isLatched(error)) {
         seen.latched++;
