@@ -173,11 +173,11 @@ export function opfsFileSystem(handle: SyncAccessHandle): FileSystem {
     // so loop until the whole record is on the handle: otherwise a short
     // write would persist a torn record while fsync reports success. This
     // mirrors the node-fs adapter's writeSync loop. That the bytes are there
-    // shows in the file's length.
+    // shows in the file's length, which has to be what the count says.
     for (let written = 0; written < data.length;) {
       const count = handle.write(data.subarray(written, written + MOST), { at: offset + written });
       written += count;
-      if (count === 0 || handle.getSize() < offset + written) throw incompleteWrite(offset, data);
+      if (count === 0 || handle.getSize() !== offset + written) throw incompleteWrite(offset, data);
     }
   };
 

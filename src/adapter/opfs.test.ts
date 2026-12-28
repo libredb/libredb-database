@@ -164,6 +164,31 @@ test("a commit that finds no room fails, though the browser throws nothing, what
   }
 });
 
+test("a commit whose write returns less than it took fails too", () => {
+  for (const claim of [() => 1, (took: number) => took - 1]) {
+    const backing = makeBacking();
+    const real = fakeHandle(backing);
+    let wrong = false;
+    const write: SyncAccessHandle["write"] = (buffer, options) => {
+      const took = real.write(buffer, options);
+      return wrong ? claim(took) : took;
+    };
+    const db = open({ path: "db", fs: opfsFileSystem({ ...real, write }) });
+    db.transact((tx) => tx.set(bytes(1), bytes(10)));
+    const before = backing.bytes.slice();
+    wrong = true;
+    expect(() => db.transact((tx) => tx.set(bytes(2), bytes(20))), `${claim(100)} of 100`).toThrow(
+      expect.objectContaining({ code: "FAILED", cause: expect.objectContaining({ code: "INCOMPLETE_WRITE" }) }),
+    );
+    expect(backing.bytes).toEqual(before);
+    db.close();
+
+    const reopened = open({ path: "db", fs: opfsFileSystem(real) });
+    expect(reopened.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
+    reopened.close();
+  }
+});
+
 /** A handle on `backing` that can read no byte from `end` on, for the first `times` reads that want one. Like Firefox's
  * it throws nothing then, and returns what `claim` makes of what came and what was asked for. */
 const unreadableFrom = (
