@@ -5,9 +5,20 @@ import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { LibreDbError, open, type Predicate } from "../index.ts";
+import { catalog, LibreDbError, open, type Predicate } from "../index.ts";
 import { doc, encodeDoc, decodeDoc, type Doc, type DocEntry } from "./document.ts";
 import { kv } from "./kv.ts";
+
+/** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
+function refusal(action: () => unknown): string {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof LibreDbError) return `${error.code}: ${error.message}`;
+    throw error;
+  }
+  throw new Error("nothing was refused");
+}
 
 describe("document codec", () => {
   test("round-trips a flat object", () => {
@@ -283,6 +294,88 @@ describe("doc collection: a leading U+FEFF", () => {
   });
 });
 
+describe("doc collection: what is no JSON object is refused", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
+  });
+
+  /** What a caller without types can hand to put(), and a cyclic object, which JSON refuses itself. */
+  const cyclic: Record<string, unknown> = {};
+  cyclic["self"] = cyclic;
+  const noObjects: [name: string, value: unknown][] = [
+    ["undefined", undefined],
+    ["a function", () => 1],
+    ["a symbol", Symbol("s")],
+    ["null", null],
+    ["NaN", NaN],
+    ["a Date", new Date(0)],
+    ["a text", "text"],
+    ["a text that begins like an object", "{}"],
+    ["a number", 1],
+    ["a boolean", true],
+    ["an array", [{ a: 1 }]],
+  ];
+
+  test.each(noObjects)("%s, and the collection reads as before", (_name, value) => {
+    const c = doc(open(), "c");
+    c.put("1", { a: 1 });
+    expect(refusal(() => c.put("2", value as Doc))).toBe("INVALID_ARGUMENT: libredb: a document must be a JSON object");
+    expect(c.get("2")).toBeUndefined();
+    expect(c.all().toArray()).toEqual([{ id: "1", doc: { a: 1 } }]);
+    expect(c.find({ a: 1 }).toArray()).toHaveLength(1);
+  });
+
+  test.each([
+    ["undefined", undefined],
+    ["a cyclic object", cyclic],
+  ] as [string, unknown][])(
+    "a first put of %s leaves no collection in the catalog, also where the caller catches the error and goes on",
+    (_name, value) => {
+      const dir = mkdtempSync(join(tmpdir(), "libredb-refused-"));
+      dirs.push(dir);
+      const path = join(dir, "db");
+      for (const db of [open(), open({ path })]) {
+        expect(() => doc(db, "alone").put("1", value as Doc)).toThrow();
+        db.transact((tx) => {
+          expect(() => doc({ transact: (run) => run(tx) }, "within").put("1", value as Doc)).toThrow();
+          tx.set(new TextEncoder().encode("beside"), new Uint8Array([1]));
+        });
+        expect([...catalog(db).keys()]).toEqual([]);
+        db.close();
+      }
+      const again = open({ path });
+      expect([...catalog(again).keys()]).toEqual([]);
+      expect(kv(again).get("beside")).toBe("\u0001");
+      again.close();
+    },
+  );
+
+  test("what JSON writes as an object is a document: an instance of a class, an object without a prototype", () => {
+    class Point {
+      x = 1;
+      y = 2;
+    }
+    const c = doc(open(), "c");
+    c.put("class", new Point() as unknown as Doc);
+    c.put("bare", Object.assign(Object.create(null) as Doc, { z: 3 }));
+    expect(c.get("class")).toEqual({ x: 1, y: 2 });
+    expect(c.get("bare")).toEqual({ z: 3 });
+  });
+
+  test("what an earlier version stored as a text or an array is still read", () => {
+    const db = open();
+    const c = doc(db, "c");
+    c.put("1", { a: 1 });
+    kv(db).set("c:2", '"text"');
+    kv(db).set("c:3", "[1]");
+    kv(db).set("c:4", "null");
+    expect([c.get("2"), c.get("3"), c.get("4")] as unknown[]).toEqual(["text", [1], null]);
+    expect(c.all().toArray()).toHaveLength(4);
+    expect(c.find({ a: 1 }).toArray()).toEqual([{ id: "1", doc: { a: 1 } }]);
+  });
+});
+
 describe("doc collection — find() equality filter", () => {
   /** Seed three users with overlapping field values for the filter cases. */
   const seed = (): ReturnType<typeof doc> => {
@@ -401,17 +494,6 @@ describe("doc collection — find() equality filter", () => {
     db.close();
   });
 });
-
-/** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
-function refusal(action: () => unknown): string {
-  try {
-    action();
-  } catch (error) {
-    if (error instanceof LibreDbError) return `${error.code}: ${error.message}`;
-    throw error;
-  }
-  throw new Error("nothing was refused");
-}
 
 describe("doc collection: find() with operators and paths", () => {
   /** One document for each kind of value of `v`, and "none", which has no `v`. */

@@ -26,6 +26,9 @@ db.close();
 Documents are scoped to their collection: `doc(db, "users")` never sees a `doc(db, "orders")`
 document — and the boundary is exact, so `users` and `users2` stay fully separate.
 
+A document is a JSON object. `put()` refuses anything that JSON does not write as one (`null`, a text,
+an array, a `Date`) with `code: "INVALID_ARGUMENT"`, and stores nothing.
+
 ## Writes report what they changed
 
 Like the kv lens, every write returns a `WriteResult` (`{ changed }`):

@@ -51,7 +51,10 @@ const fromUtf8 = new TextDecoder();
 
 /** Serialize a document to UTF-8 JSON bytes — the form the kernel stores. */
 export function encodeDoc(doc: Doc): Uint8Array {
-  return utf8.encode(JSON.stringify(doc));
+  // undefined for undefined, a function and a symbol, whatever the types say
+  const json = JSON.stringify(doc) as string | undefined;
+  if (json?.[0] !== "{") throw new LibreDbError("INVALID_ARGUMENT", "a document must be a JSON object");
+  return utf8.encode(json);
 }
 
 /**
@@ -90,7 +93,7 @@ function keyOf(collection: string, id: string): Uint8Array {
  */
 export interface DocCollection {
   /** Store `document` under `id`, overwriting any existing document at that id.
-   * Always reports one changed entry. */
+   * Always reports one changed entry. Refuses what JSON does not write as an object. */
   put(id: string, document: Doc): WriteResult;
   /** The document stored at `id`, decoded, or `undefined` if none is set. */
   get(id: string): Doc | undefined;
@@ -204,6 +207,7 @@ export function collectionHandle(
       // An id with a lone surrogate cannot round-trip through the UTF-8 key
       // encoding — two distinct malformed ids would silently share one key.
       assertWellFormedText(id, "document id");
+      const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
       store.transact((tx) => {
         ensure?.((key) => tx.get(key));
         // Register this collection in the catalog on its first write (DESIGN.md
@@ -212,7 +216,7 @@ export function collectionHandle(
         // also reach here, but recordDocument is write-if-absent and the
         // relational entry already exists, so it never downgrades that entry.
         recordDocument(tx, collection);
-        tx.set(keyOf(collection, id), encodeDoc(document));
+        tx.set(keyOf(collection, id), bytes);
       });
       return { changed: 1 };
     },
