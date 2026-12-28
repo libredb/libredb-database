@@ -18,15 +18,17 @@
  *
  * On top of the schema/row vocabulary, the {@link table} handle, insert-time
  * validation, and by-pk CRUD (`get`/`delete`/`all`), this lens adds a small
- * chainable query surface: `where` (top-level field-equality filter, reusing the
- * document lens's matcher), `select` (column projection), and `join` (inner
- * equi-join via nested loop, producing rows with columns qualified as
- * `table.column`). The kernel is unchanged.
+ * chainable query surface: `where` (the predicates of the document lens's `find`:
+ * values, operators and paths), `select` (projection to columns or paths), and
+ * `join` (inner equi-join via nested loop, producing rows with columns qualified as
+ * `table.column`). All three read and compare fields through query/match.ts. The
+ * kernel is unchanged.
  */
-import { assertDefinedPredicate, collectionHandle, matches, type Doc } from "./document.ts";
+import { collectionHandle, type Doc, type JsonValue } from "./document.ts";
 import { assertUserName, recordRelational } from "./catalog.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
+import { deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
 
 /**
  * A column's declared type. These are the JSON shapes a relational column can
@@ -115,15 +117,17 @@ function validateRow(schema: TableSchema, row: Row): void {
  * pass re-runs the underlying table scan against current state.
  */
 export interface Query extends Result<Row> {
-  /** Keep only the rows whose top-level fields all equal `predicate`'s (deep
-   * structural equality, type-sensitive — the same matcher the document lens
-   * uses). Multiple predicate fields are an implicit AND; an empty predicate
-   * keeps every row. Chained `where`s narrow further (also an AND). */
-  where(predicate: Row): Query;
-  /** Project each row down to only the named `columns`. A requested column that
-   * a row does not have is simply omitted from that row's projection. On a joined
-   * result the columns are the qualified `table.column` names, which `select`
-   * matches literally — so projecting `"users.id"` works the same as any column. */
+  /** Keep only the rows that `predicate` accepts: for each column or path a value
+   * to be deeply equal to, or operators, exactly as in the document lens's `find`
+   * ({@link Predicate}). Multiple predicate fields are an implicit AND; an empty
+   * predicate keeps every row. Chained `where`s narrow further (also an AND). A
+   * predicate that cannot be asked throws here, not at the first row. */
+  where(predicate: Row | Predicate): Query;
+  /** Project each row down to only the named `columns`. A column can be a path into
+   * an object column (`address.city`), and the projected row has it under the text
+   * that was asked for. What a row does not have is omitted from its projection. On
+   * a joined result the columns are the qualified `table.column` names, so
+   * projecting `"users.id"` works the same as any column. */
   select(...columns: string[]): Query;
   /**
    * Inner equi-join this query's rows against `other`'s on `this[leftField]`
@@ -131,6 +135,7 @@ export interface Query extends Result<Row> {
    * the matched, combined rows. Each result row carries every column of both
    * sides, qualified as `table.column` (e.g. `users.id`, `orders.total`), so the
    * two sides never collide and `select`/`where` can name a column unambiguously.
+   * Either field can be a path into an object column.
    *
    * Inner means unmatched rows on either side are dropped; one left key matching
    * several right rows fans out to several result rows (and vice versa). Joining
@@ -143,12 +148,12 @@ export interface Query extends Result<Row> {
   join(other: Table, leftField: string, rightField: string): Query;
 }
 
-/** Whether `row` matches `predicate` by the document lens's field-equality
- * matcher. The casts are the same Row/Doc type-system artifact `table` uses
- * elsewhere (their value unions overlap but neither is a subtype of the other);
- * the runtime values are plain JSON. */
-function rowMatches(row: Row, predicate: Row): boolean {
-  return matches(row as unknown as Doc, predicate as unknown as Doc);
+/** The value of a column of `row`, or of a path into an object column, read as every
+ * predicate reads it. The cast is the same Row/Doc type-system artifact `table` uses
+ * elsewhere (their value unions overlap but neither is a subtype of the other); the
+ * runtime values are plain JSON. */
+function columnAt(row: Row, field: string): JsonValue | undefined {
+  return valueAt(row as unknown as Doc, field);
 }
 
 /** A row containing only `columns` that are actually present on `row`. A row's
@@ -157,25 +162,12 @@ function rowMatches(row: Row, predicate: Row): boolean {
 function project(row: Row, columns: readonly string[]): Row {
   const out: Row = {};
   for (const column of columns) {
-    const value = row[column];
+    const value = columnAt(row, column);
     if (value !== undefined) {
-      out[column] = value;
+      out[column] = value as Row[string];
     }
   }
   return out;
-}
-
-/** Whether a left row joins to a right row: `left[leftField]` deeply equals
- * `right[rightField]`. A join match is literally "the left row matches a
- * predicate built from the right row's join value", so it reuses the document
- * lens's `matches` for the exact same deep, type-sensitive equality `where` uses.
- * A field a row lacks reads as `undefined`, which is never a join value (a row
- * from JSON never holds `undefined`), so a missing key on either side never
- * matches — an inner join, not an accidental cross product. */
-function joinKeyEqual(left: Row, leftField: string, right: Row, rightField: string): boolean {
-  const rightValue = right[rightField];
-  if (left[leftField] === undefined || rightValue === undefined) return false;
-  return matches(left as unknown as Doc, { [leftField]: rightValue } as unknown as Doc);
 }
 
 /** Combine a matched left/right pair into one row whose columns are qualified by
@@ -190,7 +182,11 @@ function qualify(leftName: string, left: Row, rightName: string, right: Row): Ro
 
 /** The inner equi-join itself: a nested loop pairing each left row with each
  * right row that shares the join key, emitting qualified rows in left-major order
- * (every match for the first left row, then the second, ...). O(n*m). */
+ * (every match for the first left row, then the second, ...). O(n*m).
+ *
+ * The keys are compared as values and not through a predicate, which would carry out
+ * a stored `{ $gt: 5 }` as an operator. A left row without the field joins to nothing:
+ * a missing key is no value that two rows can share, so there is no cross product. */
 function joinRows(
   leftName: string,
   leftRows: readonly Row[],
@@ -201,8 +197,10 @@ function joinRows(
   const rightRows = other.all().toArray();
   const out: Row[] = [];
   for (const left of leftRows) {
+    const key = columnAt(left, leftField);
+    if (key === undefined) continue;
     for (const right of rightRows) {
-      if (joinKeyEqual(left, leftField, right, rightField)) {
+      if (deepEqual(key, columnAt(right, rightField))) {
         out.push(qualify(leftName, left, other.name, right));
       }
     }
@@ -220,8 +218,8 @@ function joinRows(
  *
  * `name` is the qualifier the rows belong to — the table name. It is carried so
  * a later `join` can prefix this side's columns as `<name>.<column>`; `where` and
- * `select` do not use it (they match/project by literal column name), so it rides
- * through them unchanged.
+ * `select` do not use it (they find a column by the name it has in the row), so it
+ * rides through them unchanged.
  */
 function query(name: string, source: () => Iterable<Row>): Query {
   const base = result(source);
@@ -233,10 +231,9 @@ function query(name: string, source: () => Iterable<Row>): Query {
       return base.toArray();
     },
     where(predicate) {
-      // Same eager validation as the document lens's find(): an undefined
-      // predicate value would silently invert to "rows missing the column".
-      assertDefinedPredicate(predicate as unknown as Doc);
-      return query(name, () => base.toArray().filter((row) => rowMatches(row, predicate)));
+      // Checked and copied at the call, as in the document lens's find().
+      const accepts = matcher(predicate as Predicate);
+      return query(name, () => base.toArray().filter((row) => accepts(row as unknown as Doc)));
     },
     select(...columns) {
       return query(name, () => base.toArray().map((row) => project(row, columns)));
@@ -280,9 +277,10 @@ export interface Table {
    * sound boundary, so a sibling whose name shares a prefix (`users` vs `users2`)
    * is never included. */
   all(): Query;
-  /** The rows matching `predicate` (top-level field equality). Sugar for
-   * `all().where(predicate)`; returns a chainable {@link Query}. */
-  where(predicate: Row): Query;
+  /** The rows that `predicate` accepts: values, operators and paths, see
+   * {@link Query.where}. Sugar for `all().where(predicate)`; returns a chainable
+   * {@link Query}. */
+  where(predicate: Row | Predicate): Query;
   /** Every row projected to only `columns`. Sugar for `all().select(...columns)`;
    * returns a chainable {@link Query}. */
   select(...columns: string[]): Query;

@@ -462,6 +462,114 @@ describe("relational join (inner equi, nested-loop)", () => {
   });
 });
 
+describe("relational where / select / join with operators and paths", () => {
+  const peopleSchema: TableSchema = {
+    primaryKey: "id",
+    columns: { id: "string", age: "number", address: "object" },
+  };
+  const ordersSchema: TableSchema = {
+    primaryKey: "id",
+    columns: { id: "string", buyer: "object" },
+  };
+
+  function seeded(): { users: ReturnType<typeof table>; orders: ReturnType<typeof table> } {
+    const db = open();
+    const users = table(db, "users", peopleSchema);
+    const orders = table(db, "orders", ordersSchema);
+    users.insert({ id: "u1", age: 17, address: { city: "Ankara" } });
+    users.insert({ id: "u2", age: 30, address: { city: "Izmir" } });
+    users.insert({ id: "u3", age: 70, address: {} });
+    orders.insert({ id: "o1", buyer: { id: "u1" } });
+    orders.insert({ id: "o2", buyer: { id: "u2" } });
+    orders.insert({ id: "o3", buyer: {} });
+    return { users, orders };
+  }
+  const ids = (rows: Iterable<Row>): unknown[] => [...rows].map((row) => row["id"]);
+
+  test("where takes the operators, on the table and on a query", () => {
+    const { users } = seeded();
+    expect(ids(users.where({ age: { $gte: 18, $lt: 65 } }))).toEqual(["u2"]);
+    expect(ids(users.where({ age: { $gt: 17 } }).where({ age: { $ne: 70 } }))).toEqual(["u2"]);
+    expect(ids(users.where({ id: { $in: ["u1", "u3"] } }))).toEqual(["u1", "u3"]);
+  });
+
+  test("where takes a path into an object column", () => {
+    const { users } = seeded();
+    expect(ids(users.where({ "address.city": "Ankara" }))).toEqual(["u1"]);
+    expect(ids(users.where({ "address.city": { $ne: "Ankara" } }))).toEqual(["u2", "u3"]);
+  });
+
+  test("where refuses at the call, on an empty table too", () => {
+    const empty = table(open(), "empty", peopleSchema);
+    expect(() => empty.where({ age: { $gtt: 1 } } as unknown as Row)).toThrow(
+      'unknown operator $gtt in predicate field "age"; a value with such a key goes into $eq',
+    );
+    expect(() => empty.all().where({ age: undefined } as unknown as Row)).toThrow(
+      'predicate field "age" holds a value that JSON cannot',
+    );
+  });
+
+  test("where keeps a copy of the predicate", () => {
+    const { users } = seeded();
+    const predicate = { age: { $gte: 18 } };
+    const adults = users.where(predicate);
+    predicate.age.$gte = 0;
+    expect(ids(adults)).toEqual(["u2", "u3"]);
+  });
+
+  test("select takes a path, names the column by it and leaves out what is not there", () => {
+    const { users } = seeded();
+    expect(users.select("id", "address.city").toArray()).toEqual([
+      { id: "u1", "address.city": "Ankara" },
+      { id: "u2", "address.city": "Izmir" },
+      { id: "u3" },
+    ]);
+  });
+
+  test("select does not take what every object inherits for a column", () => {
+    const { users } = seeded();
+    expect(Object.keys(users.where({ id: "u1" }).select("id", "toString").toArray()[0] as Row)).toEqual(["id"]);
+  });
+
+  test("join takes a path on either side, and a row without the value joins to nothing", () => {
+    const { users, orders } = seeded();
+    const pairs = (query: Iterable<Row>): unknown[] => [...query].map((row) => [row["users.id"], row["orders.id"]]);
+    expect(pairs(users.join(orders, "id", "buyer.id"))).toEqual([
+      ["u1", "o1"],
+      ["u2", "o2"],
+    ]);
+    expect(pairs(orders.join(users, "buyer.id", "id"))).toEqual([
+      ["u1", "o1"],
+      ["u2", "o2"],
+    ]);
+    // Missing on both sides: that is no value they share.
+    expect(pairs(users.join(orders, "address.none", "buyer.none"))).toEqual([]);
+  });
+
+  test("a path goes through the qualified column of a joined row", () => {
+    const { users, orders } = seeded();
+    const joined = users.join(orders, "id", "buyer.id");
+    expect(
+      joined.where({ "users.address.city": "Ankara" }).select("orders.id", "users.address.city").toArray(),
+    ).toEqual([{ "orders.id": "o1", "users.address.city": "Ankara" }]);
+  });
+
+  test("a stored value that looks like an operator is a value in a join", () => {
+    const db = open();
+    const schema: TableSchema = { primaryKey: "id", columns: { id: "string", key: "object" } };
+    const left = table(db, "left", schema);
+    const right = table(db, "right", schema);
+    left.insert({ id: "l1", key: { $gt: 5 } });
+    left.insert({ id: "l2", key: { n: 6 } });
+    right.insert({ id: "r1", key: { $gt: 5 } });
+    right.insert({ id: "r2", key: { n: 7 } });
+    right.insert({ id: "r3", key: { $gtt: 5 } });
+    expect(left.join(right, "key", "key").select("left.id", "right.id").toArray()).toEqual([
+      { "left.id": "l1", "right.id": "r1" },
+    ]);
+  });
+});
+
 describe("relational insert durability", () => {
   let dir: string;
   afterEach(() => {

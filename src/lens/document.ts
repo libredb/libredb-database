@@ -12,6 +12,7 @@
  * phases that follow.
  */
 import { result, type Result, type WriteResult } from "./types.ts";
+import { matcher, type Predicate } from "../query/match.ts";
 import { prefixRange } from "../query/range.ts";
 import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument } from "./catalog.ts";
 import type { Store } from "../adapter/store.ts";
@@ -64,72 +65,6 @@ export function decodeDoc(bytes: Uint8Array): Doc {
 }
 
 /**
- * Deep structural equality over {@link JsonValue}. This is what document
- * matching compares with, so it must be the JSON notion of "same value", not
- * reference identity and not `JSON.stringify` (which is sensitive to object key
- * order and so would call two equal objects unequal).
- *
- * - Primitives (string/number/boolean/null) compare by `===`, which is
- *   type-sensitive on purpose: `1` is not `"1"` and `true` is not `"true"`.
- * - Arrays are equal element-wise, in order (order is part of an array's value).
- * - Objects are equal when they have the same set of keys and every value is
- *   deeply equal; key *order* is irrelevant.
- *
- * The arguments are `JsonValue | undefined` so a missing field (`doc[key]` with
- * no such key) is handled directly: it is `undefined`, which equals nothing a
- * predicate can hold (predicate values are always defined {@link JsonValue}).
- */
-function deepEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
-  if (a === b) return true; // same primitive, same reference, or both undefined
-  if (a === null || b === null) return false; // one is null but not the other (=== caught both)
-  if (typeof a !== "object" || typeof b !== "object") return false; // unequal primitives/undefined
-  const aIsArray = Array.isArray(a);
-  if (aIsArray !== Array.isArray(b)) return false; // an array is never equal to a plain object
-  if (aIsArray) {
-    const bArr = b as JsonValue[];
-    if (a.length !== bArr.length) return false;
-    return a.every((item, i) => deepEqual(item, bArr[i]));
-  }
-  const aObj = a as { [key: string]: JsonValue };
-  const bObj = b as { [key: string]: JsonValue };
-  const aKeys = Object.keys(aObj);
-  if (aKeys.length !== Object.keys(bObj).length) return false;
-  return aKeys.every((key) => Object.prototype.hasOwnProperty.call(bObj, key) && deepEqual(aObj[key], bObj[key]));
-}
-
-/**
- * Whether `document` satisfies `predicate`: every top-level field named in the
- * predicate is present on the document and deeply equal to the predicate's value
- * (DESIGN.md section 6.1). Multiple fields are an implicit AND. An empty
- * predicate names no fields and so matches every document.
- *
- * Exported so the relational lens's `where` can reuse the exact same matching
- * semantics over rows (a row is a Doc), instead of re-deriving a second matcher.
- */
-export function matches(document: Doc, predicate: Doc): boolean {
-  return Object.keys(predicate).every((key) => deepEqual(document[key], predicate[key]));
-}
-
-/**
- * Reject a predicate carrying an explicit `undefined` field value. `undefined`
- * is not a {@link JsonValue} — no stored document can hold it — but an untyped
- * JS caller passing `{ status: maybeUndefined }` would otherwise match every
- * document MISSING the field (deepEqual's undefined === undefined), silently
- * inverting the query's meaning. Validated eagerly at find()/where() call time,
- * so the mistake surfaces even against an empty collection.
- */
-export function assertDefinedPredicate(predicate: Doc): void {
-  for (const key of Object.keys(predicate)) {
-    if (predicate[key] === undefined) {
-      throw new LibreDbError(
-        "INVALID_ARGUMENT",
-        `predicate field ${JSON.stringify(key)} is undefined — not a JSON value; omit the field to not filter by it`,
-      );
-    }
-  }
-}
-
-/**
  * The kernel key for one document: `<collection>:<id>`, UTF-8 encoded (DESIGN.md
  * section 6.1). Prefixing every id with the collection name is what scopes a
  * collection to a contiguous byte range, so a later `<collection>:` prefix scan
@@ -166,16 +101,18 @@ export interface DocCollection {
    * `<collection>:` prefix is a byte boundary, so a sibling whose name shares a
    * prefix (`users` vs `users2`) is never included. */
   all(): Result<DocEntry>;
-  /** Every document whose top-level fields match `predicate` by deep
-   * (structural) equality; multiple fields are an implicit AND, and an empty
-   * predicate matches everything (so `find({})` equals `all()`). Returns the
-   * same lazy, re-iterable {@link Result} as `all`, scoped to this collection.
+  /** Every document that `predicate` accepts: for each field or path it names, a
+   * value to be deeply equal to, or operators ({@link Predicate}). Multiple fields
+   * are an implicit AND, and an empty predicate matches everything (so `find({})`
+   * equals `all()`). Returns the same lazy, re-iterable {@link Result} as `all`,
+   * scoped to this collection. A predicate that cannot be asked throws here, not at
+   * the first row, and changing it afterwards does not change the result.
    *
    * Cost: O(n) in the collection size. `find` is a full collection scan with an
    * in-engine predicate — there are no secondary indexes (DESIGN.md section 6.1,
    * a deliberate v1 omission). Every document is decoded and tested on each
    * pass. */
-  find(predicate: Doc): Result<DocEntry>;
+  find(predicate: Predicate): Result<DocEntry>;
 }
 
 /**
@@ -305,10 +242,10 @@ export function collectionHandle(
       return scan(() => true);
     },
     find(predicate) {
-      // Validated eagerly, so `{ field: undefined }` fails at the call site
-      // instead of silently matching documents that LACK the field.
-      assertDefinedPredicate(predicate);
-      return scan((document) => matches(document, predicate));
+      // Checked and copied here, outside the lazy scan, so a mistake fails at the
+      // call site and not at the first row.
+      const accepts = matcher(predicate);
+      return scan(accepts);
     },
   };
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { open } from "../index.ts";
+import { LibreDbError, open, type Predicate } from "../index.ts";
 import { doc, encodeDoc, decodeDoc, type Doc, type DocEntry } from "./document.ts";
 
 describe("document codec", () => {
@@ -367,5 +367,160 @@ describe("doc collection — find() equality filter", () => {
     users.put("u2", { name: "Grace", active: true });
     expect(active.toArray()).toHaveLength(2);
     db.close();
+  });
+});
+
+/** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
+function refusal(action: () => unknown): string {
+  try {
+    action();
+  } catch (error) {
+    if (error instanceof LibreDbError) return `${error.code}: ${error.message}`;
+    throw error;
+  }
+  throw new Error("nothing was refused");
+}
+
+describe("doc collection: find() with operators and paths", () => {
+  /** One document for each kind of value of `v`, and "none", which has no `v`. */
+  const values: Record<string, Doc> = {
+    one: { v: 1 },
+    two: { v: 2 },
+    a: { v: "a" },
+    b: { v: "b" },
+    text2: { v: "2" },
+    yes: { v: true },
+    no: { v: false },
+    nil: { v: null },
+    list: { v: [1] },
+    object: { v: { x: 1 } },
+    none: { other: 1 },
+  };
+  const everythingBut = (...ids: string[]): string[] => Object.keys(values).filter((id) => !ids.includes(id));
+
+  const cases: [name: string, asked: Predicate[string], found: string[]][] = [
+    ["$eq", { $eq: 1 }, ["one"]],
+    ["a bare value", 1, ["one"]],
+    ["$ne, also the document without the field", { $ne: 1 }, everythingBut("one")],
+    ["$ne null, also the document without the field", { $ne: null }, everythingBut("nil")],
+    ["null, not the document without the field", null, ["nil"]],
+    ["$gt, not the text 2", { $gt: 1 }, ["two"]],
+    ["$gte", { $gte: 1 }, ["one", "two"]],
+    ["$lt", { $lt: 2 }, ["one"]],
+    ["$lte on texts", { $lte: "a" }, ["a", "text2"]],
+    ["$gte the empty text: every text", { $gte: "" }, ["a", "b", "text2"]],
+    ["$gt false", { $gt: false }, ["yes"]],
+    ["$lte false, not null", { $lte: false }, ["no"]],
+    ["several operators, all of which hold", { $gte: 1, $lt: 2 }, ["one"]],
+    ["$in", { $in: [1, "a", null, [1]] }, ["one", "a", "nil", "list"]],
+    ["$in an empty list", { $in: [] }, []],
+    ["$eq an object", { $eq: { x: 1 } }, ["object"]],
+    ["a bare object", { x: 1 }, ["object"]],
+    ["an empty object, which is no operator and here not stored", {}, []],
+  ];
+
+  test.each(cases)("%s", (_name, asked, found) => {
+    const c = doc(open(), "values");
+    for (const [id, document] of Object.entries(values)) c.put(id, document);
+    const ids = [...c.find({ v: asked })].map((entry) => entry.id);
+    expect(ids).toEqual(found.toSorted());
+  });
+
+  test("only the first level is read as operators, and {} finds a stored {}", () => {
+    const c = doc(open(), "c");
+    c.put("empty", { v: {} });
+    c.put("nested", { v: { a: { $gt: 1 } } });
+    c.put("larger", { v: { a: 2 } });
+    c.put("dollar", { v: { $id: "a" } });
+    const ids = (asked: Predicate[string]): string[] => [...c.find({ v: asked })].map((entry) => entry.id);
+    expect(ids({})).toEqual(["empty"]);
+    expect(ids({ a: { $gt: 1 } })).toEqual(["nested"]);
+    expect(ids({ $eq: { $id: "a" } })).toEqual(["dollar"]);
+  });
+
+  test("operators on several fields are an AND", () => {
+    const c = doc(open(), "c");
+    c.put("1", { age: 17, city: "Ankara" });
+    c.put("2", { age: 30, city: "Ankara" });
+    c.put("3", { age: 30, city: "Izmir" });
+    expect(c.find({ age: { $gte: 18, $lt: 65 }, city: { $in: ["Ankara"] } }).toArray()).toEqual([
+      { id: "2", doc: { age: 30, city: "Ankara" } },
+    ]);
+  });
+
+  test.each([
+    ["a.b.c", 1, ["1", "2"]],
+    ["x.y", 1, ["1"]],
+    ["x.y", 2, []],
+    ["list.0.z", 1, []],
+    ["toString.name", "toString", []],
+    ["toString", { $ne: 1 }, ["1", "2", "3"]],
+    ["a.", 1, []],
+    ["", 1, []],
+  ] as [string, Predicate[string], string[]][])("the path %p with %j", (path, asked, found) => {
+    const c = doc(open(), "paths");
+    c.put("1", { a: { b: { c: 1 } }, "x.y": 1, x: { y: 2 }, list: [{ z: 1 }] });
+    c.put("2", { "a.b": { c: 1 } });
+    c.put("3", { "a.b": 5, a: { b: { c: 1 } } });
+    expect([...c.find({ [path]: asked })].map((entry) => entry.id)).toEqual(found);
+  });
+
+  // Each against an EMPTY collection: the mistake is one of the call, not of a row.
+  const noJson =
+    'INVALID_ARGUMENT: libredb: predicate field "v" holds a value that JSON cannot (undefined, NaN, a Date, a function); ' +
+    "omit the field to not filter by it";
+  test.each([
+    ["undefined", undefined],
+    ["NaN", NaN],
+    ["an infinity", -Infinity],
+    ["a Date", new Date(0)],
+    ["a boxed number", Object(1)],
+    ["a function", () => 1],
+    ["a symbol", Symbol("s")],
+    ["undefined inside an object", { x: undefined }],
+    ["a Date inside a list", [new Date(0)]],
+    ["NaN inside an operator", { $gt: NaN }],
+    ["undefined inside $in", { $in: [1, undefined] }],
+    ["undefined inside an operator beside another", { $gte: 1, $lt: undefined }],
+  ])("refuses %s", (_name, asked) => {
+    expect(refusal(() => doc(open(), "empty").find({ v: asked } as Predicate))).toBe(noJson);
+  });
+
+  const unknown = (key: string): string =>
+    `unknown operator ${key} in predicate field "v"; a value with such a key goes into $eq`;
+  const operand = (name: string): string => `${name} in predicate field "v" needs a string, a number or a boolean`;
+  test.each([
+    [{ $gtt: 1 }, unknown("$gtt")],
+    [{ $gt: 1, x: 2 }, unknown("x")],
+    [{ x: 2, $gt: 1 }, unknown("x")],
+    [{ $in: 1 }, '$in in predicate field "v" needs an array'],
+    ...["$gt", "$gte", "$lt", "$lte"].flatMap((name) =>
+      [null, [1], { x: 1 }].map((wanted): [object, string] => [{ [name]: wanted }, operand(name)]),
+    ),
+  ] as [object, string][])("refuses %j", (asked, message) => {
+    expect(refusal(() => doc(open(), "empty").find({ v: asked } as Predicate))).toBe(
+      `INVALID_ARGUMENT: libredb: ${message}`,
+    );
+  });
+
+  test("a name every object inherits is no operator", () => {
+    expect(refusal(() => doc(open(), "empty").find({ v: { $eq: 1, toString: 1 } } as Predicate))).toBe(
+      `INVALID_ARGUMENT: libredb: ${unknown("toString")}`,
+    );
+  });
+
+  test("the predicate is a copy: changing it later does not change a lazy result", () => {
+    const c = doc(open(), "c");
+    c.put("1", { v: 1, w: { x: 1 } });
+    c.put("2", { v: 2, w: { x: 2 } });
+    const listed = { v: { $in: [1] } };
+    const bare = { w: { x: 1 } };
+    const byOperator = c.find(listed);
+    const byValue = c.find(bare);
+    expect(byOperator.toArray().map((entry) => entry.id)).toEqual(["1"]);
+    listed.v.$in.push(2);
+    bare.w.x = 2;
+    expect(byOperator.toArray().map((entry) => entry.id)).toEqual(["1"]);
+    expect(byValue.toArray().map((entry) => entry.id)).toEqual(["1"]);
   });
 });
