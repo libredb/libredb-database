@@ -220,7 +220,7 @@ test(
     }
     expect([...seen].sort()).toEqual(["failed", "finished", "latched"]);
   },
-  Math.max(60_000, SEED_COUNT * 2_400),
+  Math.max(60_000, SEED_COUNT * 4_800),
 );
 
 /** How often a run in any order came to what it is there for. */

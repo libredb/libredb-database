@@ -57,10 +57,10 @@ test(
       expect(isCommittedPrefix(result.recovered, states)).toBe(true);
     }
   },
-  // The limit of every test here that runs seeds: a floor, and more for each seed of
-  // a soak. Bun fails a synchronous test like these after its limit and does not end
-  // it, so the limit stops no hang and has to stand far above what a slow runner
-  // needs: a test fails on a broken invariant, never on the clock.
+  // The limit of every test here that runs SEED_COUNT seeds: a floor, and more for
+  // each seed of a soak. Bun fails a synchronous test like these after its limit and
+  // does not end it, so the limit stops no hang and has to stand far above what a slow
+  // runner needs: a test fails on a broken invariant, never on the clock.
   Math.max(60_000, SEED_COUNT * 30),
 );
 
