@@ -51,7 +51,9 @@ const REFUSALS: Partial<Record<ErrorCode, string>> = {
   UNSUPPORTED_VERSION:
     "written by a newer libredb, damaged at its beginning, or taken out of a browser during a compaction; " +
     "this version does not open it",
-  CORRUPT_WAL: "damaged; every open refuses it and leaves it as it is, so restore a backup or work on a copy",
+  CORRUPT_WAL:
+    "damaged; every open refuses it and leaves it as it is, so work on a copy, " +
+    "and restore a backup only when no running application still has the data",
   INCOMPLETE_READ: "could not be read to its end, which says nothing about the data; look at the disk and try again",
 };
 
@@ -175,28 +177,40 @@ function isInTheWay({ state }: LockState): boolean {
   return state !== "free" && state !== "held";
 }
 
-/** What is lost in the file is still in the memory of an application that runs, and only
- * there: started again, it reads the file. */
-const WAY_OUT =
-  "has everything in memory: before anything else, let it call db.compact(), which writes a whole file " +
-  "or says why it cannot";
+/** What the file has lost can still be in the memory of an application, and only there:
+ * started again, it reads the file. One that was started after the loss has nothing. */
+const IN_MEMORY =
+  "had the file open before this happened, what the file held then is still in its memory, so do not stop it";
+const COMPACT = "call db.compact(), which writes a whole file or says why it cannot";
 
+/** Who has the lock, and what to do about it. When something is wrong with the file, the
+ * copy comes first: a write command cuts a torn tail off, and db.compact() deletes the
+ * file that another compaction left. */
 function describeLock(lock: LockState, wrong: boolean): string {
   switch (lock.state) {
     case "free":
       return "not held";
     case "held":
-      return `held by pid ${lock.pid}, which is running${wrong ? ` and ${WAY_OUT}` : ""}`;
+      return (
+        `held by pid ${lock.pid}, which is running` +
+        (wrong ? `: if it ${IN_MEMORY}; copy the file and any leftover elsewhere, then let it ${COMPACT}` : "")
+      );
     case "stale":
       return `stale: pid ${lock.pid}, which held it, ${ENDED[lock.holder]}; the next writable open removes it`;
     case "unverifiable":
       return (
         `held by pid ${lock.pid} ${lock.holder}${lock.holder === "on another host" ? ` (${lock.host})` : ""}, ` +
-        `which cannot be checked from here; if it is gone, a write command with --force removes the lock` +
-        (wrong ? `, and if it is not, it ${WAY_OUT}` : "")
+        "which cannot be checked from here" +
+        (wrong
+          ? ": copy the file and any leftover elsewhere first; if it is gone, a write command with --force then " +
+            `removes the lock; if it runs and ${IN_MEMORY}, but let it then ${COMPACT}`
+          : "; if it is gone, a write command with --force removes the lock")
       );
     case "anonymous":
-      return "names no holder; if nothing has the file open, a write command with --force removes it";
+      return wrong
+        ? "names no holder; copy the file and any leftover elsewhere first; if nothing has the file open, " +
+            "a write command with --force then removes it"
+        : "names no holder; if nothing has the file open, a write command with --force removes it";
     case "foreign":
       return "the file in its place is not a libredb lock, and keeps every writable open out until you move it";
   }
@@ -226,8 +240,8 @@ function describeTail({ seen: { torn, size }, settled }: Settled<Finding>, wrong
 function describeLeftover(wrong: boolean, lock: LockState): string {
   if (wrong) {
     return (
-      "of a compaction; it may hold what the database has lost, so copy it elsewhere before the database is " +
-      "opened again, and run doctor on the copy"
+      "of a compaction; it may hold what the database has lost, and db.compact() deletes it, " +
+      "so copy it elsewhere first, and run doctor on the copy"
     );
   }
   if (mayBeInUse(lock)) {
@@ -240,6 +254,8 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
   const { size, refusal, headed, torn, keys, compacted } = file.seen;
   const dead = size - torn - compacted;
   const line = (what: string, text: string): string => `  ${`${what}:`.padEnd(11)} ${text}`;
+  /** What db.compact() is good for, as long as it is not to wait for a copy. */
+  const hint = (text: string): string => (wrong ? "" : text);
   const lines: string[] = [];
   if (refusal !== undefined) {
     const { code, message } = refusal;
@@ -250,14 +266,21 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
   } else if (size === 0) {
     lines.push(
       `${path}  0 bytes`,
-      line("integrity", "empty; every open takes it for a new database, so if it held data, restore a backup"),
+      line(
+        "integrity",
+        "empty; every open takes it for a new database; if it held data, restore a backup, " +
+          "but only when no running application still has it",
+      ),
     );
   } else {
     lines.push(
-      `${path}  ${size} bytes  format ${headed ? "v1" : "v0.1.x, which db.compact() turns into v1"}`,
+      `${path}  ${size} bytes  format ${headed ? "v1" : `v0.1.x${hint(", which db.compact() turns into v1")}`}`,
       line("integrity", `ok, ${keys} keys`),
       line("torn tail", describeTail(file, wrong)),
-      line("dead bytes", dead > 0 ? `${dead}, which db.compact() frees` : "none that db.compact() could free"),
+      line(
+        "dead bytes",
+        dead > 0 ? `${dead}${hint(", which db.compact() frees")}` : `none${hint(" that db.compact() could free")}`,
+      ),
     );
   }
   lines.push(line("lock", describeLock(lock, wrong)));
