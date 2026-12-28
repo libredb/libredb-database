@@ -399,7 +399,7 @@ every later `transact()` throws FAILED until it is closed and reopened, because
 the cut can fail as well. Appending past a possibly-torn tail could let
 the next recovery silently discard later, acknowledged commits; refusing
 further writes is what keeps "a returned transact() is durable" true. The record
-itself is made before any of this, so one that cannot be made (more than 2 GB, or no
+itself is made before any of this, so one that cannot be made (2 GiB or more, or no
 memory for it) aborts the transaction like a body that threw, and latches nothing. A
 read-only transaction writes nothing to the log.
 

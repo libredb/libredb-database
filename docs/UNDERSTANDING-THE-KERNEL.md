@@ -170,13 +170,13 @@ Decoding the first record byte by byte:
 
 | Bytes | Value | Meaning | Code |
 | --- | --- | --- | --- |
-| `00 00 00 9d` | 157 | payloadLength | `encodeRecord` ([`core.ts`](../src/core.ts) L601) |
-| `ea 44 78 48` | 0xea447848 | crc32 of the payload (legacy framing) | L603 |
-| `01` | 1 | OP_SET | L588 |
-| `00 00 00 16` | 22 | keyLength | L589 |
-| `00 6c 69 ... 73` | `\x00libredb:catalog:users` | the key (22 bytes) | L591 |
-| `00 00 00 7e` | 126 | valueLength | L594 |
-| `7b 22 6b ...` | `{"kind":"relational",...}` | the value (126 bytes) | L596 |
+| `00 00 00 9d` | 157 | payloadLength | `encodeRecord` ([`core.ts`](../src/core.ts) L599) |
+| `ea 44 78 48` | 0xea447848 | crc32 of the payload (legacy framing) | L601 |
+| `01` | 1 | OP_SET | L586 |
+| `00 00 00 16` | 22 | keyLength | L587 |
+| `00 6c 69 ... 73` | `\x00libredb:catalog:users` | the key (22 bytes) | L589 |
+| `00 00 00 7e` | 126 | valueLength | L592 |
+| `7b 22 6b ...` | `{"kind":"relational",...}` | the value (126 bytes) | L594 |
 
 Note the key begins with a `0x00` byte. That is the catalog's reserved marker
 ([`lens/catalog.ts`](../src/lens/catalog.ts), `RESERVED_MARKER`): `0x00` is the
@@ -194,19 +194,19 @@ text? Four reasons, each of which you can now see in the bytes:
    scanning for it. Fixed-width fields are a `struct`; JSON is free text you must
    parse.
 2. **Length-prefixing kills delimiter-hunting.** "Read 4 bytes for the length,
-   then read exactly that many bytes" ([`core.ts`](../src/core.ts) L629-641).
+   then read exactly that many bytes" ([`core.ts`](../src/core.ts) L627-639).
    No scanning for a closing quote, no escaping. Crucially, the value can then
    contain *any* byte -- even `0x00`, even `"` -- so the store is byte-safe and
    can hold arbitrary blobs. Text formats are not byte-safe.
 3. **Space and speed.** Binary integers are smaller than their text spellings and
-   need no parser; `readU32` ([`core.ts`](../src/core.ts) L531) turns 4 bytes into
+   need no parser; `readU32` ([`core.ts`](../src/core.ts) L526) turns 4 bytes into
    a number with one shift-and-add.
 4. **Sortability.** Ordering over raw bytes is exact and stable, and big-endian
    makes byte-lexicographic order match numeric order. String order is not stable
    across encodings (`"10" < "2"` in UTF-16). See `compareKeys`
    ([`core.ts`](../src/core.ts) L329).
 
-The **CRC-32** ([`core.ts`](../src/core.ts) L546, written without a lookup table
+The **CRC-32** ([`core.ts`](../src/core.ts) L541, written without a lookup table
 so the mechanism stays visible) is the record's "is this complete?" checksum. It
 is what lets recovery tell a fully-written record from one a crash left
 half-flushed.
@@ -224,7 +224,7 @@ means "writes go to the end of the file." It says nothing about memory.
 Memory and disk are two separate worlds -- a JavaScript array on the heap, and a
 byte stream on disk -- and *the kernel's code explicitly bridges them*. Writing
 `employees.insert(...)` runs through `transact`
-([`core.ts`](../src/core.ts) L1085):
+([`core.ts`](../src/core.ts) L1083):
 
 ```ts
 transact(run) {
@@ -235,10 +235,10 @@ transact(run) {
   //     applySet(working, key, value)   // (A) update the in-memory COPY   L421
   //     journal.push({kind:"set",...})  // records the op in a list        L422
   if (log !== null && journal.length > 0) {
-    const record = log.encode(journal);       // the bytes; failing here only aborts L1107
-    log.append(record);                       // (B) write to DISK (append + fsync)  L1108
+    const record = log.encode(journal);       // the bytes; failing here only aborts L1105
+    log.append(record);                       // (B) write to DISK (append + fsync)  L1106
   }
-  committed = working;                        // (C) make it official (atomic swap)  L1110
+  committed = working;                        // (C) make it official (atomic swap)  L1108
 }
 ```
 
@@ -252,7 +252,7 @@ Two design choices fall out of this being explicit:
 
 - **Copy-on-write commit.** The transaction works on a *copy* (`working`), and a
   successful commit is a single atomic reference assignment `committed = working`
-  ([`core.ts`](../src/core.ts) L1110). If `run` throws, that line is never reached
+  ([`core.ts`](../src/core.ts) L1108). If `run` throws, that line is never reached
   and `committed` keeps its old value -- so an abort applies nothing, with no undo
   logic. Atomicity is "the reference either changed or it did not."
 - **The order matters: disk before memory.** (B) runs before (C). If the disk
@@ -264,7 +264,7 @@ Two design choices fall out of this being explicit:
 
 A subtle bonus: writes within one transaction accumulate in `journal` (a list in
 RAM) and are flushed as **one** appended record ([`core.ts`](../src/core.ts)
-L1108). Five `set`s in a transaction produce one disk append, not five -- atomicity
+L1106). Five `set`s in a transaction produce one disk append, not five -- atomicity
 and throughput at once.
 
 > Aside: memory-mapped files (mmap) *do* let the OS couple a memory region to a
@@ -285,7 +285,7 @@ the WAL, `fsync`, CRC, and recovery.
 Here is the danger. `append` hands bytes to the OS, but the OS may keep them in
 its **page cache** (RAM) and write to the physical device "later." If the power
 fails in that window, a commit you already reported as successful is lost.
-**`fsync`** ([`core.ts`](../src/core.ts) L237, called at L935; `fsyncSync` in the
+**`fsync`** ([`core.ts`](../src/core.ts) L237, called at L933; `fsyncSync` in the
 Node adapter) is the command that closes this window: "OS, flush this file to
 durable storage now, and do not return until it is there." It is the single line
 that gives the word "durability" its weight.
@@ -302,7 +302,7 @@ writeback) is unsafe. Delegating is not the same as forgetting.
 - An in-flight transaction not yet fsync'd is lost -- which is *correct*
   (atomicity: it never happened).
 - A torn last record is truncated away on recovery, fsync'd, and reported through
-  the `onRecovery` open option ([`core.ts`](../src/core.ts) L856-875).
+  the `onRecovery` open option ([`core.ts`](../src/core.ts) L854-873).
 
 **The trust boundary.** Good systems do not "trust the language" broadly; they
 shrink and make explicit exactly what they must trust. The kernel imports nothing
@@ -344,28 +344,28 @@ write format was designed for the reader.** Every record is length-framed, so th
 reader never guesses where a record ends -- it reads the header, jumps exactly
 that many bytes, and lands on the next record. The format is *self-describing*.
 
-**Cold read -- `recover`** ([`core.ts`](../src/core.ts) L786) reads the file a
+**Cold read -- `recover`** ([`core.ts`](../src/core.ts) L784) reads the file a
 piece at a time and replays every record:
 
 ```
-identify the file first (`recover`, L786):
+identify the file first (`recover`, L784):
   empty file -> new database (header written with the first commit)
   starts with "LRDB" magic -> v1; a newer version -> throw UNSUPPORTED_VERSION
   no magic, but the first record replays cleanly -> legacy v0.1.x
   anything else -> throw NOT_A_DATABASE; the file is left untouched
-then replay records (`replayLog`, L737):
+then replay records (`replayLog`, L735):
   read the record header (12 bytes v1, 8 legacy) -> payloadLength, checksums
   v1: if the header fails its own checksum:
-    with more than zeros after it -> throw CORRUPT_WAL               L748
-    with only zeros after it      -> STOP: torn tail                 L750
+    with more than zeros after it -> throw CORRUPT_WAL               L746
+    with only zeros after it      -> STOP: torn tail                 L748
   end = header end + payloadLength
-  if end > file length -> STOP: torn tail                            L753
+  if end > file length -> STOP: torn tail                            L751
   if crc32(payload) != stored crc:
-    with data after it -> throw CORRUPT_WAL, never truncate          L757
-    at the file's end  -> STOP: damaged tail                         L762
-  replayPayload(payload) -> apply set/delete                         L764
+    with data after it -> throw CORRUPT_WAL, never truncate          L755
+    at the file's end  -> STOP: damaged tail                         L760
+  replayPayload(payload) -> apply set/delete                         L762
   offset = end
-leftover tail bytes -> truncate + fsync, reported via onRecovery    L856-875
+leftover tail bytes -> truncate + fsync, reported via onRecovery    L854-873
 ```
 
 Three things happen as the flat log becomes the in-memory state -- this is the
@@ -481,13 +481,13 @@ db.close();                                // free memory, close the file descri
 
 - **`open`** ([`index.ts`](../src/index.ts) wires the `node:fs` adapter when a
   path is given without one) calls `openLog` -> `recover`
-  ([`core.ts`](../src/core.ts) L898, L786). It opens one descriptor for everything,
+  ([`core.ts`](../src/core.ts) L896, L784). It opens one descriptor for everything,
   reads it from start to end, 4 MiB at a time (a positional-read loop over the file
   descriptor in the Node adapter), and replays it into the sorted `committed`
   array. This is the cold boot.
 - **Use.** Reads come from memory; writes append + fsync through the descriptor
   that stays open for the session.
-- **`close`** ([`core.ts`](../src/core.ts) L1124) sets `closed`, closes the file
+- **`close`** ([`core.ts`](../src/core.ts) L1122) sets `closed`, closes the file
   descriptor (`log.close()`), releases the exclusive open lock, and drops the
   array (`committed = []`) for GC. It is idempotent. Importantly, **durability
   does not depend on `close`** -- every commit was already fsync'd, so
@@ -557,7 +557,7 @@ machinery (MVCC + conflict detection). In LibreDB it is *free*: the API is
 synchronous and single-threaded, so each transaction body runs to completion
 before the next begins -- the schedule is serial by construction, and the kernel
 forbids nested transactions to keep it that way
-([`core.ts`](../src/core.ts) L1061-1063). Cheap serializability is a gift of the
+([`core.ts`](../src/core.ts) L1059-1061). Cheap serializability is a gift of the
 constraint, not a feature that was built.
 
 ---
@@ -663,13 +663,13 @@ correct, not by absorbing every feature.
   `OpenOptions` (L273-294).
 - Ordered store: `compareKeys` (L329), `locate` (L343), `applySet` (L359),
   `applyDelete` (L367), `makeTransaction` (L410).
-- Record codec: format comment (L455-494), `writeU32` (L522), `readU32` (L531),
-  `crc32` (L546), `encodeFileHeader` (L558), `encodeRecord` (L572),
-  `replayPayload` (L621).
-- Durability + recovery: `replayLog` (L737), `recover` (L786), `isLegacyLog` (L838),
-  `finishReplay` (L856), `openLog` (L898, fsync at L935), `open` (L997),
-  `transact` (L1085, disk-then-memory at L1108-1110), `compact` (L1118; the new log is
-  written at L949 and put in place at L965), `close` (L1124).
+- Record codec: format comment (L455-494), `writeU32` (L517), `readU32` (L526),
+  `crc32` (L541), `encodeFileHeader` (L553), `encodeRecord` (L567),
+  `replayPayload` (L619).
+- Durability + recovery: `replayLog` (L735), `recover` (L784), `isLegacyLog` (L836),
+  `finishReplay` (L854), `openLog` (L896, fsync at L933), `open` (L995),
+  `transact` (L1083, disk-then-memory at L1106-1108), `compact` (L1116; the new log is
+  written at L947 and put in place at L963), `close` (L1122).
 - Adapters and lenses: [`src/adapter/node-fs.ts`](../src/adapter/node-fs.ts),
   [`src/adapter/opfs.ts`](../src/adapter/opfs.ts),
   [`src/adapter/store.ts`](../src/adapter/store.ts),

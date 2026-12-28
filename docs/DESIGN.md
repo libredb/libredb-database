@@ -185,8 +185,8 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   30 new ones are the reader that hands recovery the log 4 MiB at a time, and the check that a tail
   still holds still before it is cut. They are here and not in the adapters because what a torn tail is
   gets decided while reading, and because a `FileSystem` that somebody else wrote should not need them.
-  **Update (2026-12-28, what a transaction hands over):** `core.ts` is 1,142 physical lines, 544 of them
-  code. The 11 new ones copy a `Buffer` for real, and make the bytes of a commit, or refuse to, before
+  **Update (2026-12-28, what a transaction hands over):** `core.ts` is 1,140 physical lines, 543 of them
+  code. The 10 new ones copy a `Buffer` for real, and make the bytes of a commit, or refuse to, before
   the step that can latch the database.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
