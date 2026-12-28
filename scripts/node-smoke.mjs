@@ -58,9 +58,10 @@ try {
   reopened.close();
 
   // One pass of the CLI entry under Node, against the same database.
-  const get = () =>
-    execFileSync(process.execPath, ["dist/cli/main.js", "get", path, "greeting"], { encoding: "utf8" }).trim();
+  const cli = (...args) => execFileSync(process.execPath, ["dist/cli/main.js", ...args], { encoding: "utf8" }).trim();
+  const get = () => cli("get", path, "greeting");
   assert.equal(get(), "hello from node");
+  assert.match(cli("doctor", path), /integrity: {2}ok, 3 keys\n {2}torn tail: {2}none\n/); // throws at any code but 0
 
   // A file longer than Node reads in one call must open. Bun reads more, so the gate cannot see this. It grows by the
   // start of a commit that a crash cut short: its length, the checksum of that, and a hole, which takes no disk space.
@@ -74,9 +75,9 @@ try {
   grown.close();
 
   // The stack can run out in the middle of a write, and a body may catch that and go on. Memory and file must agree
-  // then. Each try has a kernel of its own and 8 bytes more on the stack. This does not show in which order set() and
-  // delete() take their steps: with the wrong order it passes on Node 22, 24 and 26 as well (measured 2026-12-28),
-  // because the change nearly always takes more stack than the entry of the journal.
+  // then. Each try has a kernel of its own and 8 bytes more on the stack. It fails when the journal has the write before
+  // the store. It does not show that the entry for the journal has to be made before the change: made after it, the
+  // check passes on Node 22, 24 and 26 as well (measured 2026-12-28), because the change nearly always takes more stack.
   const bytes = (text) => new TextEncoder().encode(text);
   const rows = (name, count) => Array.from({ length: count }, (_, i) => bytes(`${name}:${i}`));
   const names = (store) => store.transact((tx) => [...tx.getRange(bytes(""), bytes("~"))].map((row) => String(row.key)));

@@ -57,8 +57,14 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 - **Mid-log corruption refuses to open.** A record that fails its checksum with intact records *after*
   it cannot be a crash artifact (only the final append can tear) — it is damage to once-durable bytes
   (bit rot, a partial copy). Recovery throws `code: "CORRUPT_WAL"` and truncates nothing, preserving
-  the evidence and the committed records behind it. The v1 record header additionally checksums its
-  own *length field*, so a damaged length is also refused as corruption instead of being mistaken for
+  the evidence and the committed records behind it. An application that had the database open before
+  still has the data in memory, and a restart loses it: copy the file elsewhere, and a leftover
+  `<path>.libredb-compact` with it, then let the application call `db.compact()`, which deletes that one
+  and writes a whole file. It refuses with `FAILED` after a commit that failed on the disk (reopen
+  then: what was acknowledged is in the file, unless that is damaged as well), and when another file
+  has taken the place of the one it has open (read the data out there before the application ends).
+  The v1 record header additionally checksums its own *length field*, so a damaged length is also
+  refused as corruption instead of being mistaken for
   a torn tail (a tear loses bytes at the end; it never rewrites bytes already written). Only with
   nothing but zeros after it is it taken for one. Zeros that damage left at the end of the file look
   the same and are cut off as well, however many commits they replaced: `truncatedBytes` says how much.
@@ -74,9 +80,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   leaves the old log or the new one, each complete. If writing fails (a full disk), the error
   surfaces, the second file is removed and the database goes on with the log it had; if the rename
   fails, the database latches like after a failed commit. A crash can leave the second file behind:
-  the next compaction replaces it, and deleting it is always safe. A log that something else replaced
-  while the database was open (a restored backup, a sync tool) is not overwritten: `compact()`
-  refuses.
+  the next compaction replaces it, and deleting it is safe as long as the log has lost nothing. If the
+  log was damaged since, the second file may be the last whole copy, also when the log opens whole
+  again because an open has cut the damaged end off. A log that something else replaced while the
+  database was open (a restored backup, a sync tool) is not overwritten: `compact()` refuses.
 - **Nor does it in the browser, where one file cannot replace another.** On OPFS the new log is
   written behind the old one in the same file, copied over it, and the rest is cut off. Every step is
   flushed before the next one begins, so a crash at any moment leaves one of the two logs complete,

@@ -35,8 +35,11 @@ import {
   fsyncDirectoryOf,
   isStaleLock,
   LOCK_SENTINEL,
+  type LockState,
   nodeFileSystem,
   parseLock,
+  probeLock,
+  probeRewrite,
   readAt,
   startOf,
 } from "./node-fs.ts";
@@ -557,6 +560,31 @@ test("a lock is on the disk with its text, or not at all", () => {
   expect(calls("closeSync")).toBe("writeFileSync, fsync of all, closeSync, EIO, nothing");
 });
 
+test("nothing comes between creating a lock and writing what it says", () => {
+  // An empty lock names nobody and refuses every later open. A process that ends between the two leaves one, so whatever
+  // the text needs (a nonce, the host, what /proc says of this process) is there before the file is.
+  const calls = inChild(
+    `const { mock } = await import("bun:test");
+     const calls = [];
+     for (const name of ["node:fs", "node:os", "node:crypto"]) {
+       const real = { ...await import(name) };
+       const watched = Object.entries(real).map(([call, does]) => {
+         if (typeof does !== "function" || /^[A-Z]/.test(call)) return [call, does];
+         const watch = (...given) => { calls.push(given[1] === "wx" ? "create" : call); return does(...given); };
+         return [call, Object.assign(watch, does)];
+       });
+       mock.module(name, () => ({ ...Object.fromEntries(watched), default: real.default }));
+     }
+     LOAD;
+     adapter.nodeFileSystem().lock(args[0]);
+     console.log(calls.join(" "));`,
+    tempPath("db"),
+  ).split(" ");
+  expect(calls).toContain("randomBytes"); // the other two modules are watched as well
+  expect(calls).toContain("hostname");
+  expect(calls.slice(calls.indexOf("create"))).toEqual(["create", "writeFileSync", "fsyncSync", "closeSync"]);
+});
+
 test("a non-EEXIST failure creating the lock surfaces unchanged (not LOCKED)", () => {
   const bogus = join(tmpdir(), "libredb-no-such-dir-xyz", "db");
   let caught: unknown;
@@ -995,4 +1023,122 @@ test("forceUnlock removes dead-holder and unverifiable locks, refuses live and f
   }
   expect((foreign as LibreDbError).code).toBe("LOCKED");
   expect(readFileSync(lockPath, "utf8")).toBe("the user's own bytes");
+});
+
+// --- the probe: what `libredb doctor` says of a lock ---
+
+/** One lock file, what the probe says of it, and what is written under the claim to remove it, if anything is. */
+interface Probed {
+  readonly lock: string | undefined;
+  readonly claim?: string;
+  readonly says: LockState;
+}
+
+/** Hold the probe to what the two that act on a lock then do: lock() takes a free or a stale one, and --force refuses a
+ * living holder and a file that is no lock. */
+const probeAgrees = ({ lock, claim, says }: Probed): void => {
+  const path = tempPath("db");
+  const files = { [`${path}.lock`]: lock, [join(dirname(path), ".libredb-claim-nonce")]: claim };
+  const prepare = (): void => {
+    for (const [file, contents] of Object.entries(files)) {
+      rmSync(file, { force: true });
+      if (contents !== undefined) writeFileSync(file, contents);
+    }
+  };
+  writeFileSync(path, "");
+  prepare();
+  const before = readdirSync(dirname(path));
+  expect(probeLock(path)).toEqual(says);
+  expect(readdirSync(dirname(path))).toEqual(before);
+  for (const [file, contents] of Object.entries(files)) {
+    if (contents !== undefined) expect(readFileSync(file, "utf8")).toBe(contents);
+  }
+
+  const takeIt = (): void => nodeFileSystem().lock?.(path)();
+  if (says.state === "free" || says.state === "stale") expect(takeIt).not.toThrow();
+  else expect(takeIt).toThrow(expect.objectContaining({ code: "LOCKED" }));
+
+  prepare();
+  const force = (): void => forceUnlock(path);
+  if (says.state === "held" || says.state === "foreign") {
+    expect(force).toThrow(expect.objectContaining({ code: "LOCKED" }));
+  } else {
+    expect(force).not.toThrow();
+  }
+};
+
+test("the probe says what lock() and --force then do", () => {
+  const host = hostname();
+  const gone: LockState = { state: "stale", pid: DEAD_PID, host, holder: "gone" };
+  const held: LockState = { state: "held", pid: process.pid, host, holder: "alive" };
+  const cases: Probed[] = [
+    { lock: undefined, says: { state: "free" } },
+    { lock: liveLock(), says: held },
+    { lock: deadLock(), says: gone },
+    {
+      lock: otherHostLock(),
+      says: { state: "unverifiable", pid: DEAD_PID, host: "some-other-host", holder: "on another host" },
+    },
+    { lock: "", says: { state: "anonymous" } },
+    { lock: `${LOCK_SENTINEL}\n`, says: { state: "anonymous" } },
+    { lock: "somebody's own text", says: { state: "foreign" } },
+    // A stale lock goes under a claim. Whoever has that is the one who keeps the next open out, unless it is gone as well.
+    { lock: deadLock(), claim: liveLock(), says: held },
+    { lock: deadLock(), claim: "", says: { state: "anonymous" } },
+    { lock: deadLock(), claim: `${LOCK_SENTINEL}\n${DEAD_PID + 1}\n${host}\nanother\n`, says: gone },
+  ];
+  for (const probed of cases) probeAgrees(probed);
+});
+
+onLinux("the probe says how a holder ended, or why nobody here can tell", () => {
+  const host = hostname();
+  /** Our own lock, whose nonce is the one the claims of `probeAgrees` are named after. */
+  const lock = (changes: Record<number, string>): string => {
+    const lines = lockWith(3, "nonce").split("\n");
+    for (const [line, value] of Object.entries(changes)) lines[Number(line)] = value;
+    return lines.join("\n");
+  };
+  const pid = process.pid;
+  probeAgrees({
+    lock: lock({ [STARTED]: "an-earlier-boot 1" }),
+    says: { state: "stale", pid, host, holder: "reused" },
+  });
+  probeAgrees({
+    lock: lock({ [CONTAINER]: "pods/359048b2-5366/containers/studio" }),
+    says: { state: "unverifiable", pid, host, holder: "in another container" },
+  });
+  // The same machine, by the first word of the container's name, and another run of it.
+  const [machine] = containerOf().split(" ");
+  probeAgrees({
+    lock: lock({ [CONTAINER]: `${machine} pid:[1]`, [STARTED]: "an-earlier-boot 1" }),
+    says: { state: "stale", pid, host, holder: "restarted" },
+  });
+});
+
+test("only lock() and --force create a database that is not there, not the probe", () => {
+  const path = tempPath("db");
+  expect(() => probeLock(path)).toThrow(/ENOENT/);
+  expect(() => probeRewrite(path)).toThrow(/ENOENT/);
+  expect(readdirSync(dirname(path))).toEqual([]);
+  forceUnlock(path);
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
+  rmSync(path);
+  nodeFileSystem().lock?.(path);
+  expect(readdirSync(dirname(path)).sort()).toEqual(["db", "db.lock"]);
+});
+
+test("the probe finds the file of a compaction beside the database, also through a link", () => {
+  const path = tempPath("db");
+  const link = join(dirname(path), "links", "link");
+  mkdirSync(dirname(link));
+  symlinkSync("../db", link);
+  const file = nodeFileSystem().open(path);
+  for (const name of [path, link]) expect(probeRewrite(name)).toBeUndefined();
+  const fresh = rewrite(file);
+  fresh.append(bytes("half of a ne"));
+  for (const name of [path, link]) {
+    expect(probeRewrite(name)).toEqual({ path: `${realpathSync(path)}.libredb-compact`, size: 12 });
+  }
+  fresh.close();
+  file.close();
 });

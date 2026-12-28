@@ -20,10 +20,11 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 |---|---|---:|---:|
 | `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1201 | 572 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 373 | 160 |
-| `src/cli/run.ts` | CLI command implementations | 395 | 281 |
+| `src/cli/run.ts` | CLI command implementations | 411 | 294 |
 | `src/lens/document.ts` | Document lens | 314 | 137 |
-| `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 501 | 282 |
+| `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 566 | 318 |
 | `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 289 | 115 |
+| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 332 | 245 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 135 | 65 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
@@ -33,7 +34,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4014** | **1989** |
+| **Subtotal** | | **4427** | **2283** |
 
 ## Simulation / test-running harness (DST)
 
@@ -53,9 +54,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4014 | 1989 |
+| Shipped engine | 4427 | 2283 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **4973** | **2524** |
+| **All production source** | **5386** | **2818** |
 
 ## Shipped size
 
@@ -64,9 +65,9 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.164 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~68 kB | The download (`bun pm pack`): 33 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~212 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Public entry, bundled | **6.201 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| npm tarball | ~73 kB | The download (`bun pm pack`): 35 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~229 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **6.5 kB** budget (and the browser entry under **5.5 kB**) as part of

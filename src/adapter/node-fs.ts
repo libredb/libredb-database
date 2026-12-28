@@ -159,6 +159,12 @@ export function parseLock(contents: string): LockOwner | undefined | null {
   return { pid: parsedPid, host, nonce, started, container };
 }
 
+/** What can be said from HERE about the process behind a lock. */
+export type Liveness = "alive" | "gone" | "reused" | "restarted" | "in another container" | "on another host";
+
+/** The answers that mean it is verified dead. */
+const DEAD: readonly Liveness[] = ["gone", "reused", "restarted"];
+
 /** Can the process behind `owner` be probed from HERE, and is it alive?
  * "verified dead" means same host, same container, and either signal-0 says the
  * pid is gone or the pid now belongs to a process that started at another time;
@@ -168,21 +174,21 @@ export function parseLock(contents: string): LockOwner | undefined | null {
  * the id is the same, the first word of both names. Where neither has one, the
  * host name says so, as it does outside of containers. An LXC container is such a
  * machine: it has a host name and a boot of its own. */
-function livenessOf(owner: LockOwner, container: string = containerOf()): "alive" | "dead" | "unverifiable" {
-  if (owner.host !== hostname()) return "unverifiable";
+function livenessOf(owner: LockOwner, container: string = containerOf()): Liveness {
+  if (owner.host !== hostname()) return "on another host";
   const theirs = owner.container ?? container; // 0.2.x recorded none: taken for ours
   if (theirs !== container) {
     const restarted = owner.started !== "" && !owner.started.startsWith(bootId());
-    return restarted && theirs.split(" ")[0] === container.split(" ")[0] ? "dead" : "unverifiable";
+    return restarted && theirs.split(" ")[0] === container.split(" ")[0] ? "restarted" : "in another container";
   }
   try {
     process.kill(owner.pid, 0); // signal 0: existence probe, no signal sent
   } catch (error) {
     // ESRCH: no such process (dead). EPERM: exists but not ours.
-    if ((error as { code?: string }).code !== "EPERM") return "dead";
+    if ((error as { code?: string }).code !== "EPERM") return "gone";
   }
   const started = startOf(owner.pid);
-  if (owner.started !== "" && started !== "" && owner.started !== started) return "dead";
+  if (owner.started !== "" && started !== "" && owner.started !== started) return "reused";
   return "alive";
 }
 
@@ -198,7 +204,7 @@ function livenessOf(owner: LockOwner, container: string = containerOf()): "alive
  * container is a parameter for the tests.
  */
 export function isStaleLock(owner: LockOwner | undefined | null, container?: string): boolean {
-  return owner ? livenessOf(owner, container) === "dead" : false;
+  return owner ? DEAD.includes(livenessOf(owner, container)) : false;
 }
 
 /** Create the file at `path` when there is none. Empty, it is a new database. */
@@ -210,12 +216,18 @@ function createFile(path: string): void {
  * The lock file of the database at `path`: beside the file itself and named
  * after it, also when `path` is a symbolic link. Named after the link, it would
  * let a writer in by each path. Where a link leads is for the system to say, so
- * a file that is not there yet is created first, also when the lock is then
- * refused.
+ * whoever locks a file that is not there yet creates it first, also when the lock
+ * is then refused.
  */
 function lockPathOf(path: string): string {
-  createFile(path);
   return `${realpath(path)}.lock`;
+}
+
+/** The lock under which the one at `lockPath` that `owner` left is removed (see
+ * {@link takeLock}). Not named after the database as well: that would push the name
+ * of a long-named one past the file system's limit. */
+function claimPathOf(lockPath: string, owner: LockOwner): string {
+  return join(dirname(lockPath), `.libredb-claim-${owner.nonce}`);
 }
 
 /** The contents of the lock at `lockPath`, or undefined when there is none. Any
@@ -238,6 +250,11 @@ function removeLock(lockPath: string, contents: string): void {
  * or undefined when it already exists; any other failure (missing directory,
  * permissions) propagates. */
 function tryCreateLock(lockPath: string): (() => void) | undefined {
+  // Before the file is there: a process that ends between creating it and writing it
+  // leaves a lock that names nobody.
+  const nonce = randomBytes(8).toString("hex");
+  const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
+  const contents = `${owner.join("\n")}\n`;
   let fd: number;
   try {
     fd = openSync(lockPath, "wx"); // "wx": exclusive create, fails if it exists
@@ -245,9 +262,6 @@ function tryCreateLock(lockPath: string): (() => void) | undefined {
     if ((error as { code?: string }).code === "EEXIST") return undefined;
     throw error;
   }
-  const nonce = randomBytes(8).toString("hex");
-  const owner = [LOCK_SENTINEL, process.pid, hostname(), nonce, startOf(process.pid), containerOf()];
-  const contents = `${owner.join("\n")}\n`;
   let held = false;
   try {
     try {
@@ -295,10 +309,9 @@ function takeLock(lockPath: string, mayGo: (owner: LockOwner | undefined | null)
   if (found !== undefined) {
     const owner = parseLock(found);
     if (!mayGo(owner)) return undefined;
-    // Not named after the database as well: that would push the name of a
-    // long-named one past the file system's limit. An anonymous lock has nothing
-    // to name it after: only --force gets here with one, at its caller's risk.
-    const releaseClaim = owner ? takeLock(join(dirname(lockPath), `.libredb-claim-${owner.nonce}`), mayGo) : () => {};
+    // An anonymous lock has nothing to name a claim after: only --force gets here
+    // with one, at its caller's risk.
+    const releaseClaim = owner ? takeLock(claimPathOf(lockPath, owner), mayGo) : () => {};
     if (releaseClaim === undefined) return undefined;
     try {
       removeLock(lockPath, found);
@@ -320,6 +333,7 @@ function takeLock(lockPath: string, mayGo: (owner: LockOwner | undefined | null)
  * CLI, which offers this as its `--force` flag.
  */
 export function forceUnlock(path: string): void {
+  createFile(path);
   const lockPath = lockPathOf(path);
   const release = takeLock(lockPath, (owner) => {
     if (owner === null) {
@@ -331,6 +345,53 @@ export function forceUnlock(path: string): void {
     return true;
   });
   release?.();
+}
+
+/**
+ * What a lock says to whoever wants to write to its database. The next open takes a
+ * `stale` one away by itself; at every other one but `free` it is refused, and the
+ * state says what to do about it: wait for the holder (`held`), look for it where it
+ * runs (`unverifiable`), or see to a file that names no holder (`anonymous`) or is no
+ * lock of ours (`foreign`).
+ */
+export type LockState =
+  | { readonly state: "free" | "anonymous" | "foreign" }
+  | {
+      readonly state: "held" | "stale" | "unverifiable";
+      readonly pid: number;
+      readonly host: string;
+      readonly holder: Liveness;
+    };
+
+/**
+ * What {@link FileSystem.lock} would find at the database at `path`, by the same
+ * rules and without taking, creating or removing anything. For whoever wants to
+ * know, not for whoever wants to write: a moment later it can be otherwise.
+ */
+export function probeLock(path: string): LockState {
+  return probeLockAt(lockPathOf(path));
+}
+
+function probeLockAt(lockPath: string): LockState {
+  const contents = readLock(lockPath);
+  if (contents === undefined) return { state: "free" };
+  const owner = parseLock(contents);
+  if (!owner) return { state: owner === null ? "foreign" : "anonymous" };
+  const { pid, host } = owner;
+  const holder = livenessOf(owner);
+  if (!DEAD.includes(holder)) return { state: holder === "alive" ? "held" : "unverifiable", pid, host, holder };
+  // A stale lock goes under another one. Where somebody else has that, or was killed
+  // before it was written, it is what keeps the next open out.
+  const claim = probeLockAt(claimPathOf(lockPath, owner));
+  return claim.state === "free" || claim.state === "stale" ? { state: "stale", pid, host, holder } : claim;
+}
+
+/** The file that a compaction of the database at `path` is writing, or that one cut
+ * short by a crash has left: its path and its size. Undefined when there is none. */
+export function probeRewrite(path: string): { path: string; size: number } | undefined {
+  const beside = rewritePathOf(realpath(path));
+  const found = statSync(beside, { throwIfNoEntry: false });
+  return found && { path: beside, size: found.size };
 }
 
 /** Error codes that mean "this platform cannot fsync a directory" (Windows
@@ -430,13 +491,16 @@ function walFile(fd: number, path: string): WalFile {
   };
 }
 
-/**
- * Start the file that is to replace the one open as `fd`. It is written beside
- * that one, because a rename is a single step only within one file system, and
- * under a name nothing else uses, so that what a crash left there can go.
- */
+/** Where the file that is to replace the one at `path`, its real one, is written:
+ * beside it, because a rename is a single step only within one file system, and
+ * under a name nothing else uses, so that what a crash left there can go. */
+function rewritePathOf(path: string): string {
+  return `${path}.libredb-compact`;
+}
+
+/** Start the file that is to replace the one open as `fd` (see {@link rewritePathOf}). */
 function startRewrite(fd: number, path: string): RewriteFile {
-  const beside = `${path}.libredb-compact`;
+  const beside = rewritePathOf(path);
   rmSync(beside, { force: true });
   const freshFd = openSync(beside, "wx+", 0o600);
   let committed = false;
@@ -487,6 +551,7 @@ export function nodeFileSystem(): FileSystem {
       }
     },
     lock(path) {
+      createFile(path);
       const lockPath = lockPathOf(path);
       // Only a VERIFIED-dead holder is auto-reclaimed; anything else - foreign
       // bytes, an anonymous lock, an unverifiable host - stays.

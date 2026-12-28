@@ -34,6 +34,7 @@ libredb - inspect and edit .libredb files
 Usage:
   libredb inspect <path>             List each namespace, its kind, and table schemas
   libredb stats <path>               Summarize the file: size and namespace counts
+  libredb doctor <path>              Say what is wrong with a file and its lock, and change neither
   libredb get <path> <key>           Print the value stored at a key
   libredb scan <path> <prefix>       Print key=value for every key under a prefix
   libredb export <path> <file.json>  Dump every key to a JSON object (the shape import reads)
@@ -78,6 +79,60 @@ $ libredb stats app.libredb
 app.libredb  412 bytes  2 namespaces
   kv: 0  document: 1  relational: 1
 ```
+
+#### `doctor <path>`: is anything wrong with this file
+
+Opens the file read-only, looks at its lock, and says what an application that
+opens it would meet.
+
+```sh
+$ libredb doctor app.libredb
+app.libredb  175 bytes  format v1
+  integrity:  ok, 3 keys
+  torn tail:  none
+  dead bytes: 79, which db.compact() frees
+  lock:       not held
+```
+
+- **integrity**: every record was read and its checksum is right, or the reason
+  why no open accepts the file. Catalog entries are not counted.
+- **torn tail**: everything behind the last commit that can be read, cut short or
+  damaged. As a rule that is one commit that a crash cut short; behind damage it can
+  be many. The next writable open cuts it off.
+- **dead bytes**: overwritten values and deleted keys. They cost time at every
+  open, and `db.compact()` removes them. It also turns a v0.1.x file into v1, which
+  libredb 0.1.3 and older cut to nothing when they open it, without an error.
+- **lock**: who has the database open for writing, or why the lock can go. An
+  application that had the file open before something went wrong with it still has
+  the data in memory, and a restart loses that. So do not stop it. Copy the file
+  elsewhere, and a leftover with it, because `db.compact()` deletes that one. Then let
+  the application call `db.compact()`, which writes a whole file. It refuses with
+  `FAILED` after a commit that failed on the disk: reopen then, which loses nothing
+  acknowledged unless the file is damaged as well. It also refuses when another file
+  has taken the place of the one it has open: the running application then holds the
+  only copy, so read it out there before it ends.
+- **leftover**: only there when a compaction was cut short, or is running. Its file
+  may be the last whole copy when something is wrong with the database, or was: an open
+  that cuts a damaged end off leaves a file that reads `ok` and has fewer commits.
+  `db.compact()` deletes it, so copy it elsewhere first when something is missing.
+
+The exit code is for scripts: `0` nothing to do, `1` the database opens and there
+is something to look at, `2` it does not open or could not be examined. A
+diagnosis goes to stdout, whatever the code, and names a refusal by its error
+code, such as `CORRUPT_WAL`. The rest of the wording may change between versions.
+
+You can run it beside a live application. What looks wrong counts only when a second
+look, half a second later, finds the same, so a commit that is being written is not
+taken for damage. A tail that changes but begins at the same byte at every look is
+reported with `1`: it can be a commit that is very large or fails again and again,
+or damage behind which the application goes on. Run it where the application runs:
+from another host or container it cannot tell whether the holder of a lock is alive,
+and returns `1`.
+
+It can take several times as long as an open, and up to two and a half times the
+memory. What looks wrong is read again, as a rule once and at most four times, and
+each time takes as long as the first. On Bun two looks take up to 3.2 times the
+memory of an open, and five up to 4.2 times.
 
 #### `get <path> <key>` — print one value
 
@@ -184,7 +239,7 @@ The CLI touches real database files, so it is deliberately careful:
 
 - **Reads never mutate the file.** Opening a database runs crash recovery, which
   would normally truncate a torn tail — a write. Read commands
-  (`inspect`/`stats`/`get`/`scan`/`export`) open through a **read-only filesystem
+  (`inspect`/`stats`/`doctor`/`get`/`scan`/`export`) open through a **read-only filesystem
   adapter**: recovery drops a torn tail *in memory only*; the bytes on disk are
   left exactly as found. That adapter also has no lock at all, so a read never
   creates a `<path>.lock` — `export` can dump a file a live writer holds open.
@@ -233,6 +288,11 @@ file copy — with one rule.
   replacement for the file copy above: the copy is byte-exact (it carries the
   catalog and the log itself), while a dump carries only the keys `import` can
   write back.
+- **Check a copy before you need it:** `libredb doctor backup/app-20261228.libredb`
+  says whether the copy opens and how many keys it has. It cannot say whether that
+  is everything: a copy that was cut short opens with the commits up to there, and
+  with exit code `0` when the cut falls between two of them. Compare it with the
+  original as well, for example with `cmp`. See [`doctor`](#doctor-path-is-anything-wrong-with-this-file).
 
 ---
 
@@ -243,6 +303,9 @@ file copy — with one rule.
 | `0` | Success | a read/write completed |
 | `1` | Runtime error | file not found, `get` on a missing key, lock held by another writer |
 | `2` | Usage error | unknown command/option, missing argument, malformed import JSON, reserved key |
+
+`doctor` uses them for its verdict instead: see
+[there](#doctor-path-is-anything-wrong-with-this-file).
 
 This makes the CLI scriptable — e.g. in CI:
 

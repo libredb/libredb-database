@@ -145,6 +145,7 @@ The package ships a `libredb` bin for inspecting and editing `.libredb` files â€
 ```sh
 npx @libredb/libredb inspect data.libredb          # namespaces, kinds, and table schemas
 npx @libredb/libredb stats data.libredb            # file size and namespace counts
+npx @libredb/libredb doctor data.libredb           # what is wrong with the file or its lock, if anything
 npx @libredb/libredb get data.libredb user:1       # print one value
 npx @libredb/libredb scan data.libredb user:       # print key=value under a prefix
 npx @libredb/libredb export data.libredb dump.json # dump every key as import-compatible JSON
