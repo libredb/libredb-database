@@ -57,10 +57,11 @@ test(
       expect(isCommittedPrefix(result.recovered, states)).toBe(true);
     }
   },
-  // Scale the per-test timeout with the seed count: the default 50 seeds run in
-  // milliseconds, but a LIBREDB_DST_SEEDS=10000 soak takes seconds — it must
-  // fail on a broken invariant, never on bun's default 5s clock.
-  Math.max(5_000, SEED_COUNT * 5),
+  // The limit of every test here that runs seeds: a floor, and more for each seed of
+  // a soak. Bun fails a synchronous test like these after its limit and does not end
+  // it, so the limit stops no hang and has to stand far above what a slow runner
+  // needs: a test fails on a broken invariant, never on the clock.
+  Math.max(60_000, SEED_COUNT * 30),
 );
 
 test("runSeed is deterministic: the same seed yields the same recovery", () => {

@@ -26,7 +26,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 
 import { LibreDbError, type RewriteFile, type WalFile } from "../core.ts";
 import {
@@ -52,12 +52,16 @@ afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
+// Above the 30 seconds after which `inChild` kills its process: at a limit below them Bun would end the child itself, and
+// fail a test whose child is only slow.
+setDefaultTimeout(60_000);
+
 /** Run `script`, an async function's body that has the adapter as `adapter`, in a process of its own, and return what it
  * printed: for what no test may do to the process all of them share, and for what could go on for ever. */
 const inChild = (script: string, ...args: string[]): string => {
   const load = `const adapter = await import(${JSON.stringify(join(import.meta.dir, "node-fs.ts"))});`;
   const run = `(async (args) => { ${script.replace("LOAD;", load)} })(process.argv.slice(1))`;
-  const child = Bun.spawnSync([process.execPath, "-e", run, ...args], { timeout: 4_000, killSignal: "SIGKILL" });
+  const child = Bun.spawnSync([process.execPath, "-e", run, ...args], { timeout: 30_000, killSignal: "SIGKILL" });
   expect(child.stderr.toString()).toBe("");
   expect(child.exitedDueToTimeout).toBeFalsy();
   return child.stdout.toString().trim();

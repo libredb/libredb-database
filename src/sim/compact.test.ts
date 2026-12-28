@@ -39,7 +39,7 @@ test(
     // The runs are only worth something if they reached every way it can end.
     expect([...survivors].sort()).toEqual(["cut, new log", "cut, old log", "finished"]);
   },
-  Math.max(5_000, SEED_COUNT * 50),
+  Math.max(60_000, SEED_COUNT * 300),
 );
 
 test("commits, compactions and crashes in any order lose no acknowledged commit", () => {

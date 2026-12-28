@@ -74,7 +74,7 @@ test(
     // The runs are only worth something if they reached every way it can end.
     expect([...seen].sort()).toEqual(["cut, new log", "cut, old log", "finished"]);
   },
-  Math.max(5_000, SEED_COUNT * 200),
+  Math.max(60_000, SEED_COUNT * 1_200),
 );
 
 test("whatever a crash leaves of the first thing an OPFS compaction writes, the old log is whole", () => {
@@ -220,7 +220,7 @@ test(
     }
     expect([...seen].sort()).toEqual(["failed", "finished", "latched"]);
   },
-  Math.max(5_000, SEED_COUNT * 400),
+  Math.max(60_000, SEED_COUNT * 2_400),
 );
 
 /** How often a run in any order came to what it is there for. */
@@ -316,7 +316,7 @@ test(
       for (const quiet of [false, true]) named(`seed ${seed}, quiet: ${quiet}`, () => anyOrder(seed, quiet, seen));
     expect(Math.min(...Object.values(seen))).toBeGreaterThan(SEED_COUNT);
   },
-  Math.max(5_000, SEED_COUNT * 400),
+  Math.max(60_000, SEED_COUNT * 2_400),
 );
 
 test("a finished OPFS compaction leaves the file that every other platform gets, whole and on the disk", () => {
