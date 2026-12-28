@@ -74,8 +74,9 @@ try {
   grown.close();
 
   // The stack can run out in the middle of a write, and a body may catch that and go on. Memory and file must agree
-  // then. The first few times, Node needs more stack for the entry of the journal than for the change, and Bun does not,
-  // so the gate cannot see which of them comes first. Each try has a kernel of its own and 8 bytes more on the stack.
+  // then. Each try has a kernel of its own and 8 bytes more on the stack. This does not show in which order set() and
+  // delete() take their steps: with the wrong order it passes on Node 22, 24 and 26 as well (measured 2026-12-28),
+  // because the change nearly always takes more stack than the entry of the journal.
   const bytes = (text) => new TextEncoder().encode(text);
   const rows = (name, count) => Array.from({ length: count }, (_, i) => bytes(`${name}:${i}`));
   const names = (store) => store.transact((tx) => [...tx.getRange(bytes(""), bytes("~"))].map((row) => String(row.key)));

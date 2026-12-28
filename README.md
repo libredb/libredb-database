@@ -292,15 +292,18 @@ The precise durability contract and the DST walkthrough are in
 
 Honesty about scale (comprehension is the budget in v1, not throughput):
 
-- **The whole store lives in memory** as one sorted array; the file on disk is the append-only log
+- **The whole store lives in memory** in sorted blocks; the file on disk is the append-only log
   that rebuilds it on open. The practical ceiling is data that comfortably fits in RAM — the test/dev
-  beachhead, not a server working set. Count the data plus about 500 bytes for each record. The file is
-  read a piece at a time, so its length costs time and not memory; only a single transaction is read
-  whole, however long it is. With 1 KB records under Node 24, 100 MB open in about 1 second, 500 MB in
-  6 and 1 GB in 16, and nothing else runs in the process meanwhile.
-- **Each `transact()` copies the store** before applying writes, so a per-row auto-commit loop is
-  quadratic in store size and will look hung on large seeds. **Wrap bulk loads in one `transact()`**
-  (or use `libredb import`, which already does): one copy, one fsync, one record for the whole batch.
+  beachhead, not a server working set. Count the data plus 750 to 1,200 bytes for each record under
+  Node, and 200 to 500 under Bun (measured with 100,000 to a million records of 100 B, and with a million
+  of 1 KB). The file is read a piece at a time, so its length costs time and not memory; only a single
+  transaction is read whole, however long it is. With 1 KB records under Node 24, 100 MB open in about 1
+  second, 500 MB in 5.5 and 1 GB in 12 when the keys were written in ascending order, and in 1, 7.5 and
+  20 when they were written in random order. Nothing else runs in the process meanwhile.
+- **Each `transact()` that writes to a file waits for the disk** (one fsync), so a loop with one commit
+  for each row will look hung on large seeds: 10,000 rows took 28 seconds here under Node 24, nearly
+  all of it fsync, and 0.04 in a single transaction. **Wrap bulk loads in one `transact()`** (or use
+  `libredb import`, which already does): one fsync, one record for the whole batch.
 - **No secondary indexes**: a `find`/`where` is an O(n) scan by design in v1.
 - **The log grows with every write**, not with the data, and reopening replays all of it.
   `db.compact()` rewrites it to hold only the live data. When to do that is yours to decide: it runs

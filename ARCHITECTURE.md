@@ -122,37 +122,58 @@ Keys are bytes, not strings, on purpose:
 
 ### The data structure
 
-The committed store is a single array of `{ key, value }` entries, kept sorted by
-key. That is the whole structure. Three operations work on it:
+The committed store is a list of **blocks**. A block is a sorted array of 1 to 128
+`{ key, value }` entries, and the blocks follow one another in key order. No block that
+a transaction can see is ever changed: a write puts a changed copy in its place. That is
+the whole structure.
+Three operations work on it:
 
 ```
 compareKeys(a, b)   unsigned byte comparison: first differing byte wins;
                     if one is a prefix of the other, the shorter sorts first.
 
-locate(entries, k)  binary search. Returns the index if found, otherwise the
-                    index where inserting k keeps the array sorted.
+locate(blocks, k)   two binary searches: the last block that begins at or before k,
+                    then the place in it. Returns where k is, otherwise where
+                    inserting it keeps the order.
 
-applySet / applyDelete   insert/overwrite or remove, keeping the array sorted.
+applySet / applyDelete   insert/overwrite or remove, in a copy of that one block. A
+                    block of 129 is cut in two halves; one with nothing left
+                    is taken out of the list. Recovery, whose blocks nobody
+                    has seen yet, changes them in place.
 ```
 
-`locate` doing double duty (found-index or insertion-point) is what makes a range
+`locate` doing double duty (where it is, or where it would go) is what makes a range
 scan trivial: "find where `start` would go, then walk forward until a key reaches
 `end`."
 
 ```
-sorted committed[]:   [ aardvark | apple | banana | cherry | mango ]
-                                      ^                  ^
-getRange("apple",                  start              first key >= "mango"
-         "mango")                 (included)            (stop, excluded)
-                          yields:  apple, banana, cherry   ->  [start, end)
+committed:   [ aardvark | apple | banana ]   [ cherry | mango | peach ]
+                          ^                             ^
+getRange("apple",       start                     first key >= "mango"
+         "mango")      (included)                   (stop, excluded)
+             yields:  apple, banana, cherry   ->  [start, end)
 ```
 
-Why a sorted array and not a hash map? A hash map gives O(1) point lookups but no
+Why sorted and not a hash map? A hash map gives O(1) point lookups but no
 order. Order is not an implementation detail to hide here -- it *is* the kernel's
 defining property, because range and prefix scans are built on it, and the entire
 multi-model architecture is built on those. Point lookups become O(log n), and
 that trade is accepted on purpose: the budget is comprehension, not throughput
 (`DESIGN.md`).
+
+Why blocks and not one sorted array? It was one until 2026-12-28. In one array an
+insert moves everything behind it, in its transaction and again in every replay of
+the log: 300,000 records whose keys were written in random order (UUIDs) took between
+11 and 55 seconds to open on Node, and take 1.2 in blocks. And every transaction, a mere read
+included, copied the whole array. Now an insert moves the entries of one block, and
+a transaction copies a list that is, in a large store, at least 64 times shorter, as
+long as nothing was deleted.
+
+Why not a tree? A balanced tree avoids the copy of the list as well, but its reader
+has to follow nodes, levels and rebalancing. The list is short enough to copy: a
+transaction that reads one key among 1,000,000 takes less than 0.1 ms. For the same
+reason blocks are never joined again when deletes make them short: there are never
+more blocks than entries, and after a `compact()` the next open cuts the blocks anew.
 
 ### The interface
 
@@ -195,7 +216,7 @@ without locks or MVCC, almost for free.
 
 ```
 transact(run):
-    working  = committed.slice()          # a copy of the committed array
+    working  = committed.slice()          # a copy of the list of blocks
     journal  = []                          # the redo records to persist
     result   = run( transaction over working, journal )   # body runs here
 
@@ -210,7 +231,8 @@ transact(run):
 
 Three ideas are folded together here:
 
-1. **Copy-on-write.** Each transaction works on a copy of the committed array.
+1. **Copy-on-write.** Each transaction works on a copy of the list of blocks and
+   shares the blocks, which no write changes.
    Success is `committed = working` -- a single reference assignment. An abort is
    simply never reaching that line, so there is *no rollback code*: the discarded
    copy is just garbage-collected. Read-your-writes is free, because the body
@@ -263,7 +285,7 @@ Most databases keep the WAL in a separate file from the main data (Postgres has
 
 The file you open *is* the sequence of every committed transaction's redo records,
 back to back. On open, the entire state is reconstructed by replaying that log into
-the in-memory sorted array. There is no second on-disk representation.
+the in-memory sorted blocks. There is no second on-disk representation.
 
 ### The memory model: three boxes, collapsed to two
 
@@ -421,7 +443,7 @@ Because the log is append-only and fsynced, a crash can only ever damage the
 ```
   recover(file):
       read the log a piece at a time (4 MiB, or one whole record if that is
-      longer) and replay each intact record in order, rebuilding the sorted array
+      longer) and replay each intact record in order, rebuilding the sorted blocks
       a TORN TAIL -- a header promising more bytes than exist, the FINAL
       record's payload failing its crc32, or a v1 header failing its own
       checksum with nothing but zeros after it (the file's new size reached
@@ -834,8 +856,8 @@ revisited. They are listed so the trade is visible, not as promises:
 - **An async API** is explicitly *not* foreclosed: the synchronous core can carry
   an async face layered on top as an adapter, opening the door to async or remote
   backends without rewriting the kernel.
-- **A larger-than-RAM store** would reopen the in-memory sorted array, replacing
-  it with an on-disk paged structure (a B-tree or LSM tree) -- the deepest change,
+- **A larger-than-RAM store** would reopen the in-memory sorted blocks, replacing
+  them with an on-disk paged structure (a B-tree or LSM tree) -- the deepest change,
   touching the one data structure everything rests on.
 - **Packaging the trust boundary.** A future option is to ship `core` as its own
   npm package so the trust boundary becomes a package boundary. Not required, but

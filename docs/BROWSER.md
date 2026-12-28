@@ -528,8 +528,8 @@ front, and the rest is cut off.
 
 ### 7.6 The ceiling that actually stops you: memory
 
-Quota is rarely the first wall. LibreDB keeps the **whole store in memory** as one
-sorted array (the file is only the log that rebuilds it). So:
+Quota is rarely the first wall. LibreDB keeps the **whole store in memory** in
+sorted blocks (the file is only the log that rebuilds it). So:
 
 - **steady state** costs your live data set plus an overhead for every record, in
   RAM, in the Worker. Large values cost about their size, small ones a multiple:

@@ -312,12 +312,14 @@ export type Open = (options?: OpenOptions) => Database;
 // ---------------------------------------------------------------------------
 // Implementation
 //
-// The store is a single array of entries kept sorted by unsigned
+// The store is a list of blocks, short arrays of entries, all of it in unsigned
 // byte-lexicographic key order. That ordering is not an implementation detail
 // to hide behind a Map — it IS the kernel's defining property, so the code
-// compares raw bytes directly. Locating a key is a binary search; a range scan
-// is "find the start, walk until the end". Nothing more elaborate is justified
-// yet: comprehension is the budget (DESIGN.md section 3), not throughput.
+// compares raw bytes directly. Locating a key is a binary search for its block
+// and one inside it; a range scan is "find the start, walk until the end". One
+// array would be simpler still, but an insert moves everything behind it, and
+// every open would do that again. Nothing more elaborate is justified yet:
+// comprehension is the budget (DESIGN.md section 3), not throughput.
 // ---------------------------------------------------------------------------
 
 /** One stored key/value pair. Identical in shape to {@link Entry}; the distinct
@@ -347,38 +349,66 @@ function compareKeys(a: Key, b: Key): number {
   return a.length - b.length;
 }
 
+/** The most entries a block holds. */
+const BLOCK_SIZE = 128;
+
 /**
- * Binary-search a sorted entry array for `key`. Returns whether it is present
- * and the index: the entry's own index if found, otherwise the index at which
- * inserting would keep the array sorted.
+ * The store: all entries in key order, cut into blocks. No block is empty, and none
+ * that a transaction can see is ever changed: a write puts a changed copy in its place.
+ * So a transaction works on a copy of the list of blocks, which is short, and an insert
+ * moves the entries of one block instead of everything behind it.
  */
-function locate(entries: readonly StoredEntry[], key: Key): { readonly found: boolean; readonly index: number } {
+type Blocks = (readonly StoredEntry[])[];
+
+/** How many of `items` come first, given that all for which `isBefore` holds do. */
+function countBefore<T>(items: readonly T[], isBefore: (item: T) => boolean): number {
   let low = 0;
-  let high = entries.length;
+  let high = items.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    const order = compareKeys((entries[mid] as StoredEntry).key, key);
-    if (order === 0) return { found: true, index: mid };
-    if (order < 0) low = mid + 1;
+    if (isBefore(items[mid] as T)) low = mid + 1;
     else high = mid;
   }
-  return { found: false, index: low };
+  return low;
 }
 
-/** Set `key` to `value` in a sorted entry array, keeping it sorted. Shared by
- * live transaction writes and by log replay during recovery, so "what a set
- * means" has exactly one definition. */
-function applySet(entries: StoredEntry[], key: Key, value: Value): void {
-  const { found, index } = locate(entries, key);
-  if (found) entries[index] = { key, value };
-  else entries.splice(index, 0, { key, value });
+/** Where `key` is, or where inserting it would keep the order: the block, the index in
+ * it, and whether it is there. */
+function locate(blocks: Blocks, key: Key): { readonly found: boolean; readonly block: number; readonly index: number } {
+  // The last block that begins at or before the key, or the first one.
+  const begun = countBefore(blocks, (entries) => compareKeys((entries[0] as StoredEntry).key, key) <= 0);
+  const block = Math.max(0, begun - 1);
+  const entries = blocks[block] ?? [];
+  const index = countBefore(entries, (entry) => compareKeys(entry.key, key) < 0);
+  const entry = entries[index];
+  return { found: entry !== undefined && compareKeys(entry.key, key) === 0, block, index };
 }
 
-/** Remove `key` from a sorted entry array. A no-op if it is absent. Shared by
- * live writes and log replay (see {@link applySet}). */
-function applyDelete(entries: StoredEntry[], key: Key): void {
-  const { found, index } = locate(entries, key);
-  if (found) entries.splice(index, 1);
+/** The block to change: a copy of `entries`, or `entries` itself where the change goes `inPlace`. That is for
+ * recovery alone: nobody has seen its blocks yet, and a copy for each record of the log would cost time and leave
+ * its garbage with the process. */
+function toChange(entries: readonly StoredEntry[] = [], inPlace: boolean): StoredEntry[] {
+  return inPlace ? (entries as StoredEntry[]) : entries.slice();
+}
+
+/** Set `key` to `value`, keeping the order. Shared by live transaction writes and by
+ * log replay during recovery, so "what a set means" has exactly one definition. */
+function applySet(blocks: Blocks, key: Key, value: Value, inPlace = false): void {
+  const { found, block, index } = locate(blocks, key);
+  const entries = toChange(blocks[block], inPlace);
+  entries.splice(index, found ? 1 : 0, { key, value });
+  if (entries.length <= BLOCK_SIZE) blocks[block] = entries;
+  else blocks.splice(block, 1, entries.slice(0, BLOCK_SIZE / 2), entries.slice(BLOCK_SIZE / 2));
+}
+
+/** Remove `key`. A no-op if it is absent. Shared like {@link applySet}. */
+function applyDelete(blocks: Blocks, key: Key, inPlace = false): void {
+  const { found, block, index } = locate(blocks, key);
+  if (!found) return;
+  const entries = toChange(blocks[block], inPlace);
+  entries.splice(index, 1);
+  if (entries.length > 0) blocks[block] = entries;
+  else blocks.splice(block, 1);
 }
 
 /**
@@ -420,11 +450,11 @@ function ownCopy(bytes: Uint8Array): Uint8Array {
  * committed store or desynchronize memory from disk. What is stored is always a
  * plain Uint8Array, so on the way out slice() is a copy.
  */
-function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () => void): Transaction {
+function makeTransaction(working: Blocks, journal: Op[], assertOpen: () => void): Transaction {
   return {
     get(key) {
-      const { found, index } = locate(working, key);
-      return found ? (working[index] as StoredEntry).value.slice() : undefined;
+      const { found, block, index } = locate(working, key);
+      return found ? ((working[block] as readonly StoredEntry[])[index] as StoredEntry).value.slice() : undefined;
     },
     set(key, value) {
       assertOpen();
@@ -442,7 +472,7 @@ function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () =
     },
     *getRange(start, end) {
       // Snapshot REFERENCES to the matching entries when iteration starts (a
-      // generator body runs at the first next()). Walking the live array by
+      // generator body runs at the first next()). Walking the live blocks by
       // index instead would let a delete-during-scan shift entries under the
       // cursor and silently skip them — the classic delete-while-scanning bug.
       // Entries are immutable once stored, so holding references is safe.
@@ -450,14 +480,16 @@ function makeTransaction(working: StoredEntry[], journal: Op[], assertOpen: () =
       // up-front at the first next(); only the BYTE COPIES are per-yield, so
       // an early-exited scan skips the copies (usually the dominant cost) but
       // not the walk.
-      // locate() returns the first index whose key is >= start (the insertion
+      // locate() returns the first place whose key is >= start (the insertion
       // point), so the scan is naturally inclusive of start. It stops at the
       // first key that is not < end, making the range half-open [start, end).
       const snapshot: StoredEntry[] = [];
-      for (let i = locate(working, start).index; i < working.length; i++) {
-        const entry = working[i] as StoredEntry;
-        if (compareKeys(entry.key, end) >= 0) break;
-        snapshot.push(entry);
+      let { block, index } = locate(working, start);
+      for (; block < working.length; block++, index = 0) {
+        const entries = working[block] as readonly StoredEntry[];
+        const upTo = countBefore(entries, (entry) => compareKeys(entry.key, end) < 0);
+        for (; index < upTo; index++) snapshot.push(entries[index] as StoredEntry);
+        if (upTo < entries.length) break;
       }
       for (const entry of snapshot) {
         yield { key: entry.key.slice(), value: entry.value.slice() };
@@ -625,13 +657,13 @@ function encodeRecord(ops: readonly Op[], legacy: boolean): Uint8Array {
 }
 
 /**
- * Replay one record's payload onto `entries`, in order, reconstructing the
+ * Replay one record's payload onto `blocks`, in order, reconstructing the
  * committed state the transaction produced. Every length is validated against
  * the payload's actual size first: a payload that passed its CRC but promises
  * bytes it does not hold was never produced by this kernel, so it is corruption
  * — not something to silently misread as ops.
  */
-function replayPayload(entries: StoredEntry[], payload: Uint8Array): void {
+function replayPayload(blocks: Blocks, payload: Uint8Array): void {
   const corrupt = (): never => {
     throw new LibreDbError("CORRUPT_WAL", "corrupt WAL record: malformed payload");
   };
@@ -652,9 +684,9 @@ function replayPayload(entries: StoredEntry[], payload: Uint8Array): void {
       if (off + valueLength > payload.length) corrupt();
       const value = payload.slice(off, off + valueLength);
       off += valueLength;
-      applySet(entries, key, value);
+      applySet(blocks, key, value, true); // in place: nobody has seen these blocks yet
     } else {
-      applyDelete(entries, key);
+      applyDelete(blocks, key, true);
     }
   }
 }
@@ -708,7 +740,7 @@ function readLog(file: WalFile, readSize: number): LogReader {
 
 /** What {@link recover} learned about the log. */
 interface Recovery {
-  entries: StoredEntry[];
+  blocks: Blocks;
   /** True for an empty file: the first append must write the file header. */
   needsHeader: boolean;
   /** True for a headerless v0.1.x file: every future append must keep the
@@ -719,7 +751,7 @@ interface Recovery {
 }
 
 /**
- * Replay every record of `log` from `base` onto a fresh entry array. `legacy`
+ * Replay every record of `log` from `base` onto a fresh store. `legacy`
  * selects the record framing: v1 (12-byte header with a header checksum) or
  * headerless v0.1.x (8-byte header without one).
  *
@@ -747,9 +779,9 @@ interface Recovery {
  *     the file untouched rather than destroy the committed records behind the
  *     damage.
  */
-function replayLog(log: LogReader, base: number, legacy: boolean): { entries: StoredEntry[]; tail: number } {
+function replayLog(log: LogReader, base: number, legacy: boolean): { blocks: Blocks; tail: number } {
   const headerLength = legacy ? LEGACY_RECORD_HEADER : RECORD_HEADER;
-  const entries: StoredEntry[] = [];
+  const blocks: Blocks = [];
   let offset = base;
   while (offset + headerLength <= log.size) {
     const header = log.bytes(offset, headerLength);
@@ -774,10 +806,10 @@ function replayLog(log: LogReader, base: number, legacy: boolean): { entries: St
       }
       break; // damaged tail: the final record half-flushed
     }
-    replayPayload(entries, payload);
+    replayPayload(blocks, payload);
     offset = end;
   }
-  return { entries, tail: offset };
+  return { blocks, tail: offset };
 }
 
 /**
@@ -798,7 +830,7 @@ function replayLog(log: LogReader, base: number, legacy: boolean): { entries: St
  */
 export function recover(file: WalFile, readSize: number = READ_SIZE): Recovery {
   const log = readLog(file, readSize);
-  if (log.size === 0) return { entries: [], needsHeader: true, legacy: false, truncatedBytes: 0 };
+  if (log.size === 0) return { blocks: [], needsHeader: true, legacy: false, truncatedBytes: 0 };
 
   // A file shorter than the 8-byte header cannot be identified: it might be
   // the prefix a torn first-ever append left ("LR..."), or it might be a tiny
@@ -871,8 +903,8 @@ function finishReplay(
   log: LogReader,
   base: number,
   legacy: boolean,
-): { entries: StoredEntry[]; truncatedBytes: number } {
-  const { entries, tail } = replayLog(log, base, legacy);
+): { blocks: Blocks; truncatedBytes: number } {
+  const { blocks, tail } = replayLog(log, base, legacy);
   const truncatedBytes = log.size - tail;
   if (truncatedBytes > 0) {
     // A tail that a crash tore holds still. One that does not is being written, by
@@ -884,7 +916,7 @@ function finishReplay(
     file.truncate(tail);
     file.fsync();
   }
-  return { entries, truncatedBytes };
+  return { blocks, truncatedBytes };
 }
 
 /** A durable backing store: append committed records, then release the file. */
@@ -906,13 +938,13 @@ interface Log {
 }
 
 /** Open the log file at `path` on `fs`, recover the store from it, and return
- * the recovered entries together with a {@link Log} that appends future commits
+ * the recovered blocks together with a {@link Log} that appends future commits
  * to the same file. */
 function openLog(
   path: string,
   fs: FileSystem,
   onRecovery: ((info: RecoveryInfo) => void) | undefined,
-): { entries: StoredEntry[]; log: Log } {
+): { blocks: Blocks; log: Log } {
   let file = fs.open(path);
   let recovery: Recovery;
   try {
@@ -928,7 +960,7 @@ function openLog(
   }
   let { needsHeader, legacy } = recovery;
   return {
-    entries: recovery.entries,
+    blocks: recovery.blocks,
     log: {
       encode(ops) {
         const record = encodeRecord(ops, legacy);
@@ -1012,7 +1044,7 @@ export const open: Open = (options) => {
   // reference on success, so a commit is one atomic assignment and an abort is
   // simply never reaching that assignment. With a path, the initial contents
   // are recovered from the log and `log` persists every later commit.
-  let committed: StoredEntry[];
+  let committed: Blocks;
   let log: Log | null;
   let releaseLock: (() => void) | null = null;
   if (options?.path !== undefined) {
@@ -1035,7 +1067,7 @@ export const open: Open = (options) => {
     if (options.fs.lock !== undefined) releaseLock = options.fs.lock(options.path);
     try {
       const opened = openLog(options.path, options.fs, options.onRecovery);
-      committed = opened.entries;
+      committed = opened.blocks;
       log = opened.log;
     } catch (error) {
       releaseLock?.(); // recovery refused the file; do not hold its lock
@@ -1145,7 +1177,7 @@ export const open: Open = (options) => {
     compact() {
       assertReady();
       if (log === null) return; // in memory: there is no log to shrink
-      const fresh = log.rewrite(committed);
+      const fresh = log.rewrite(committed.flat());
       persist("compaction", () => log.replaceWith(fresh));
     },
     close() {

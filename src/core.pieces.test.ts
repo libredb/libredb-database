@@ -220,11 +220,12 @@ for (const { name, file: contents, want } of ROWS) {
         expect([...file.data], at).toEqual(contents);
         continue;
       }
-      const { entries, truncatedBytes, legacy } = recover(file, readSize);
+      const { blocks, truncatedBytes, legacy } = recover(file, readSize);
       file.spoilLast(); // what was recovered must not lie in the last piece either
-      expect({ entries: entries.map(({ key, value }) => [[...key], [...value]]), truncatedBytes, legacy }, at).toEqual(
-        want,
-      );
+      expect(
+        { entries: blocks.flat().map(({ key, value }) => [[...key], [...value]]), truncatedBytes, legacy },
+        at,
+      ).toEqual(want);
       const left = contents.slice(0, contents.length - want.truncatedBytes);
       expect([...file.data], at).toEqual(left);
       if (want.truncatedBytes > 0) expect(file.synced, at).toEqual(left); // the cut itself survives a crash
@@ -299,10 +300,10 @@ test("a file without a torn tail opens with what it held at first, whatever anot
     file.beforeRead = (now) => {
       if (now === read) file.data = Uint8Array.from(grown);
     };
-    const { entries, truncatedBytes } = recover(file, readSize);
+    const { blocks, truncatedBytes } = recover(file, readSize);
     file.spoilLast();
     expect(
-      entries.map(({ key, value }) => [[...key], [...value]]),
+      blocks.flat().map(({ key, value }) => [[...key], [...value]]),
       at,
     ).toEqual(STATE);
     expect(truncatedBytes, at).toBe(0);
