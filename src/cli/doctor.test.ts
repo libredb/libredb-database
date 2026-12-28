@@ -114,6 +114,9 @@ const lockOf = (pid: number, host = hostname(), ...more: string[]): string =>
   `${[LOCK_SENTINEL, pid, host, "nonce", ...more].join("\n")}\n`;
 const held = (): string => lockOf(process.pid);
 const IS_HELD = `  lock:       held by pid ${process.pid}, which is running`;
+const WAY_OUT =
+  "has everything in memory: before anything else, let it call db.compact(), which writes a whole file " +
+  "or says why it cannot";
 
 /** What follows is about pids, boots and containers as Linux has them. */
 const onLinux = test.if(startOf(process.pid) !== "");
@@ -159,8 +162,8 @@ test("a key counts whatever bytes it has, unless it is the catalog's", () => {
 });
 
 const TAIL =
-  "from byte 125 on, the last commit, cut short or damaged; the next writable open cuts them off, " +
-  "so copy the file first";
+  "from byte 125 on: everything behind the last commit that can be read, cut short or damaged; " +
+  "the next writable open cuts it off, so copy the file first";
 
 test("a torn tail after a crash", () => {
   const path = healthy();
@@ -287,6 +290,19 @@ test("an error that is gone at the next look leaves no trace, and one that stays
   ).toThrow(/^ENOENT/);
 });
 
+test("two errors are the same doubt only when they say the same", () => {
+  const path = healthy();
+  let looks = 0;
+  const fs: FileSystem = {
+    open(name) {
+      if (++looks > 2) return readonlyFileSystem().open(name);
+      throw new Error(`error ${looks}`);
+    },
+  };
+  expect(diagnose(path, fs).code).toBe(0);
+  expect(looks).toBe(3);
+});
+
 test("an error beside the file is looked at again as well", () => {
   // A folder in the lock's place cannot be read, and is gone by the next look.
   const path = healthy();
@@ -362,6 +378,27 @@ test("a torn tail that stays is no commit at work, whatever the lock says", () =
   }
 });
 
+test("the lock of a file with something wrong names the way out that a running holder has", () => {
+  const torn = (): string => {
+    const path = healthy();
+    truncateSync(path, 120);
+    return path;
+  };
+  const elsewhere =
+    "  lock:       held by pid 7 on another host (some-other-host), which cannot be checked from here; " +
+    "if it is gone, a write command with --force removes the lock";
+  for (const make of [damaged, () => fileOf(""), torn]) {
+    for (const [lock, says] of [
+      [held(), `${IS_HELD} and ${WAY_OUT}`],
+      [lockOf(7, "some-other-host"), `${elsewhere}, and if it is not, it ${WAY_OUT}`],
+    ] as const) {
+      const path = make();
+      writeFileSync(`${path}.lock`, lock);
+      expect(diagnose(path).lines.at(-1)).toBe(says);
+    }
+  }
+});
+
 // --- what a compaction left ---
 
 /** What the report says of a file of 10 bytes beside the database, and its code. */
@@ -388,7 +425,8 @@ test("the file of a compaction beside a whole database", () => {
 test("the file of a compaction may be the last whole copy when something is wrong with the database", () => {
   const keep =
     "  leftover:   <beside>, 10 bytes, of a compaction; " +
-    "it may hold what the database has lost, so keep it and run doctor on it";
+    "it may hold what the database has lost, so copy it elsewhere before the database is opened again, " +
+    "and run doctor on the copy";
   const torn = (): string => {
     const path = healthy();
     truncateSync(path, 120);
@@ -503,17 +541,93 @@ test("another half commit at each look is being written by whoever may have the 
   }
 });
 
-test("a commit that only grows is being written too", () => {
-  // As a large one does, piece by piece: the tail begins at the same byte at each look.
-  const { path, half } = halfWritten();
-  appendFileSync(path, half.subarray(0, 5));
-  writeFileSync(`${path}.lock`, held());
-  const said = during(path, (nth) => appendFileSync(path, half.subarray(4 + nth, 5 + nth)));
-  expect(said).toMatchObject({ code: 0, looks: 5 });
-  expect(said.lines[2]).toBe("  torn tail:  9 bytes from byte 125 on, a commit that is being written");
+/** The verdict on a tail of `bytes` that began at byte `from` at every look. */
+const changing = (bytes: number, from: number): string =>
+  `  torn tail:  ${bytes} bytes from byte ${from} on, and changing: a commit that is very large or fails again and ` +
+  "again, or damage with later commits behind it; copy the file before the next writable open, and ask again when nothing is being written";
+
+test("a tail that begins at the same byte at every look is reported: damage behind which commits land looks so", () => {
+  // A large commit does as well, piece by piece. Nothing but its end tells the two apart.
+  for (const [lock, holder] of [
+    [held(), `${IS_HELD} and ${WAY_OUT}`],
+    [lockOf(7, "some-other-host"), expect.stringContaining(WAY_OUT)],
+    ["", "  lock:       names no holder; if nothing has the file open, a write command with --force removes it"],
+  ] as const) {
+    const { path, half } = halfWritten();
+    appendFileSync(path, half.subarray(0, 5));
+    writeFileSync(`${path}.lock`, lock);
+    expect(during(path, (nth) => appendFileSync(path, half.subarray(4 + nth, 5 + nth)))).toEqual({
+      lines: [`${path}  134 bytes  format v1`, HEALTHY[0], changing(9, 125), HEALTHY[2], holder],
+      code: 1,
+      looks: 5,
+      pauses: expect.any(Number),
+    });
+  }
 });
 
-const NO_VERDICT = "was written to all the while it was read, so there is nothing to say; ask again";
+test("one move is enough: behind damage the first byte of the tail never moves", () => {
+  // A small commit that is finished in the first pause, and a large one after it.
+  const { path, half, rest } = halfWritten();
+  appendFileSync(path, half);
+  writeFileSync(`${path}.lock`, held());
+  const large = (nth: number): Uint8Array => half.subarray(3 + nth, 4 + nth);
+  const said = during(path, (nth) =>
+    appendFileSync(path, nth === 1 ? Buffer.concat([rest, half.subarray(0, 5)]) : large(nth)),
+  );
+  expect(said).toMatchObject({ code: 0, looks: 5 });
+  expect(said.lines[2]).toBe("  torn tail:  8 bytes from byte 149 on, a commit that is being written");
+});
+
+test("a v0.1.x file with a damaged length, behind which the application goes on, is not fine", () => {
+  // The length has no checksum there. It promises more than the file holds, now and after any commit to come.
+  const records = ["a", "b", "c", "d"].map((key) => legacyRecord(key, "v".repeat(56)));
+  records[1]?.writeUInt8(1, 0);
+  const path = fileOf(Buffer.concat(records)); // of 74 bytes each
+  writeFileSync(`${path}.lock`, held());
+  const said = during(path, (nth) => appendFileSync(path, legacyRecord(`later ${nth}`, "v")));
+  expect(said).toMatchObject({ code: 1, looks: 5 });
+  // Three of the first four records, and four later ones of 8 + 9 + 7 + 1.
+  expect(said.lines.slice(1, 3)).toEqual(["  integrity:  ok, 1 keys", changing(3 * 74 + 4 * 25, 74)]);
+  expect(said.lines.at(-1)).toBe(`${IS_HELD} and ${WAY_OUT}`);
+});
+
+test("nor is a v1 file that was cut inside a large commit", () => {
+  const path = healthy();
+  commit(path, `large=${"v".repeat(1000)}`);
+  truncateSync(path, 625);
+  writeFileSync(`${path}.lock`, held());
+  const { rest, half } = halfWritten(); // one commit of 24 bytes
+  const said = during(path, () => appendFileSync(path, Buffer.concat([half, rest])));
+  expect(said).toMatchObject({ code: 1, looks: 5 });
+  expect(said.lines[2]).toBe(changing(500 + 4 * 24, 125));
+});
+
+test("a tail whose length also shrinks at the same place is reported as well", () => {
+  // A writer whose commit fails is cut off again, and tries it once more.
+  const { path, half } = halfWritten();
+  const torn = Buffer.concat([readFileSync(path), half]);
+  writeFileSync(path, torn);
+  writeFileSync(`${path}.lock`, held());
+  const said = during(path, (nth) => writeFileSync(path, torn.subarray(0, nth % 2 === 1 ? 134 : 140)));
+  expect(said).toMatchObject({ code: 1, looks: 5 });
+  expect(said.lines[2]).toBe(changing(15, 125));
+});
+
+test("a look that finds no tail does not make two places of one", () => {
+  // Cut to nothing for a moment, as by a copy that begins again.
+  const { path, half } = halfWritten();
+  const torn = Buffer.concat([readFileSync(path), half]);
+  writeFileSync(path, torn.subarray(0, 130));
+  writeFileSync(`${path}.lock`, held());
+  const again = (nth: number): void => writeFileSync(path, nth % 2 === 1 ? "" : torn.subarray(0, 130 + nth));
+  expect(during(path, again)).toMatchObject({
+    lines: { 2: changing(9, 125) },
+    code: 1,
+    looks: 5,
+  });
+});
+
+const NO_VERDICT = "kept changing while it was read, so there is nothing to say; ask again";
 
 test("a file that never holds still gets no verdict when nobody may have the lock", () => {
   for (const lock of [undefined, lockOf(DEAD_PID), "somebody's own text"]) {
@@ -582,6 +696,11 @@ test("what lies beside the file is in doubt until it is the same twice", () => {
   const said = during(lock, (nth) => void (nth === 1 && writeFileSync(`${lock}.lock`, lockOf(DEAD_PID))));
   expect(said).toMatchObject({ code: 1, pauses: 2 });
   expect(said.lines.at(-1)).toContain("stale: pid 4194304");
+  // Nor are two dead holders, one after the other.
+  writeFileSync(`${lock}.lock`, lockOf(DEAD_PID));
+  const next = during(lock, (nth) => void (nth === 1 && writeFileSync(`${lock}.lock`, lockOf(DEAD_PID + 1))));
+  expect(next).toMatchObject({ code: 1, pauses: 2 });
+  expect(next.lines.at(-1)).toContain("stale: pid 4194305");
   const leftover = healthy();
   writeFileSync(`${leftover}.libredb-compact`, "half");
   const grown = during(leftover, (nth) => void (nth === 1 && appendFileSync(`${leftover}.libredb-compact`, " of it")));

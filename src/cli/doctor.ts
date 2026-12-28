@@ -106,10 +106,11 @@ function halfASecond(): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
 }
 
-/** What was seen in the end, and whether it is settled: nothing about it was in doubt,
- * or the same doubt was there twice in a row. */
+/** What was seen in the end and at every look, and whether it is settled: nothing about
+ * it was in doubt, or the same doubt was there twice in a row. */
 interface Settled<Seen> {
   readonly seen: Seen;
+  readonly all: readonly Seen[];
   readonly settled: boolean;
 }
 
@@ -120,12 +121,14 @@ interface Settled<Seen> {
  * and then).
  */
 function settle<Seen>(look: () => Seen, doubtOf: (seen: Seen) => string | undefined, pause: () => void): Settled<Seen> {
+  const all: Seen[] = [];
   let before: string | undefined;
   for (let looks = 1; ; looks++) {
     let doubt: string | undefined;
     let result: () => Seen;
     try {
       const seen = look();
+      all.push(seen);
       doubt = doubtOf(seen);
       result = () => seen;
     } catch (error) {
@@ -135,7 +138,7 @@ function settle<Seen>(look: () => Seen, doubtOf: (seen: Seen) => string | undefi
       };
     }
     const settled = doubt === undefined || doubt === before;
-    if (settled || looks === LOOKS) return { seen: result(), settled };
+    if (settled || looks === LOOKS) return { seen: result(), all, settled };
     before = doubt;
     pause();
   }
@@ -172,18 +175,25 @@ function isInTheWay({ state }: LockState): boolean {
   return state !== "free" && state !== "held";
 }
 
-function describeLock(lock: LockState): string {
+/** What is lost in the file is still in the memory of an application that runs, and only
+ * there: started again, it reads the file. */
+const WAY_OUT =
+  "has everything in memory: before anything else, let it call db.compact(), which writes a whole file " +
+  "or says why it cannot";
+
+function describeLock(lock: LockState, wrong: boolean): string {
   switch (lock.state) {
     case "free":
       return "not held";
     case "held":
-      return `held by pid ${lock.pid}, which is running`;
+      return `held by pid ${lock.pid}, which is running${wrong ? ` and ${WAY_OUT}` : ""}`;
     case "stale":
       return `stale: pid ${lock.pid}, which held it, ${ENDED[lock.holder]}; the next writable open removes it`;
     case "unverifiable":
       return (
         `held by pid ${lock.pid} ${lock.holder}${lock.holder === "on another host" ? ` (${lock.host})` : ""}, ` +
-        `which cannot be checked from here; if it is gone, a write command with --force removes the lock`
+        `which cannot be checked from here; if it is gone, a write command with --force removes the lock` +
+        (wrong ? `, and if it is not, it ${WAY_OUT}` : "")
       );
     case "anonymous":
       return "names no holder; if nothing has the file open, a write command with --force removes it";
@@ -192,17 +202,34 @@ function describeLock(lock: LockState): string {
   }
 }
 
-function describeTail({ seen: { torn, size }, settled }: Settled<Finding>): string {
+/** What a tail means. A writer that works gets from one commit to the next, and the
+ * first byte of the tail moves with it. Behind damage that stays where it is, while the
+ * commits of an application land behind it. */
+function describeTail({ seen: { torn, size }, settled }: Settled<Finding>, wrong: boolean): string {
   if (torn === 0) return "none";
-  const where = `${torn} bytes from byte ${size - torn} on, `;
-  if (!settled) return `${where}a commit that is being written`;
-  return `${where}the last commit, cut short or damaged; the next writable open cuts them off, so copy the file first`;
+  const where = `${torn} bytes from byte ${size - torn} on`;
+  if (!wrong) return `${where}, a commit that is being written`;
+  if (settled) {
+    return (
+      `${where}: everything behind the last commit that can be read, cut short or damaged; ` +
+      `the next writable open cuts it off, so copy the file first`
+    );
+  }
+  return (
+    `${where}, and changing: a commit that is very large or fails again and again, or damage with later commits ` +
+    `behind it; copy the file before the next writable open, and ask again when nothing is being written`
+  );
 }
 
 /** What to do with the file of a compaction. The only whole copy may be the one that
  * looks like rubbish. */
 function describeLeftover(wrong: boolean, lock: LockState): string {
-  if (wrong) return "of a compaction; it may hold what the database has lost, so keep it and run doctor on it";
+  if (wrong) {
+    return (
+      "of a compaction; it may hold what the database has lost, so copy it elsewhere before the database is " +
+      "opened again, and run doctor on the copy"
+    );
+  }
   if (mayBeInUse(lock)) {
     return "of a compaction that is under way, or that a crash cut short; leave it while the lock is held";
   }
@@ -229,11 +256,11 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
     lines.push(
       `${path}  ${size} bytes  format ${headed ? "v1" : "v0.1.x, which db.compact() turns into v1"}`,
       line("integrity", `ok, ${keys} keys`),
-      line("torn tail", describeTail(file)),
+      line("torn tail", describeTail(file, wrong)),
       line("dead bytes", dead > 0 ? `${dead}, which db.compact() frees` : "none that db.compact() could free"),
     );
   }
-  lines.push(line("lock", describeLock(lock)));
+  lines.push(line("lock", describeLock(lock, wrong)));
   if (rewrite !== undefined) {
     lines.push(line("leftover", `${rewrite.path}, ${rewrite.size} bytes, ${describeLeftover(wrong, lock)}`));
   }
@@ -261,16 +288,15 @@ export function diagnose(
     doubtOfSurroundings,
     pause,
   );
-  const isBeingWritten = !file.settled && file.seen.torn > 0 && mayBeInUse(beside.lock);
-  if (!file.settled && !isBeingWritten) {
-    return {
-      lines: [`${path}  was written to all the while it was read, so there is nothing to say; ask again`],
-      code: 2,
-    };
+  const { refusal, torn } = file.seen;
+  if (!file.settled && (torn === 0 || !mayBeInUse(beside.lock))) {
+    return { lines: [`${path}  kept changing while it was read, so there is nothing to say; ask again`], code: 2 };
   }
-  const wrong = !isBeingWritten && doubtOfFile(file.seen) !== undefined;
+  // Not settled, it is a tail while somebody may be writing: a commit at work if it moves on.
+  const places = new Set(file.all.filter((seen) => seen.torn > 0).map((seen) => seen.size - seen.torn));
+  const wrong = file.settled ? doubtOfFile(file.seen) !== undefined : places.size === 1;
   return {
     lines: describe(path, file, wrong, beside),
-    code: file.seen.refusal !== undefined ? 2 : wrong || doubtOfSurroundings(beside) !== undefined ? 1 : 0,
+    code: refusal !== undefined ? 2 : wrong || doubtOfSurroundings(beside) !== undefined ? 1 : 0,
   };
 }
