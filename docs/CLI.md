@@ -168,7 +168,8 @@ user:2=Grace
 ```
 
 The prefix cannot be empty. To see every key, write an export to the terminal:
-`libredb export app.libredb /dev/stdout`.
+`libredb export app.libredb /dev/stdout`. For a file give its name instead: behind `>` the
+confirmation is written over the beginning of the JSON.
 
 #### `export <path> <file.json>` — JSON dump
 

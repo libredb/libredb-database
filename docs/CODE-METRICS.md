@@ -68,7 +68,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **8.934 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| Public entry, bundled | **8.940 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~86 kB | The download (`bun pm pack`): 41 files including `.js`, `.d.ts` types, README, and LICENSE. |
 | Unpacked `dist/` | ~272 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 

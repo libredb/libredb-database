@@ -379,9 +379,9 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   if (pkType !== "string") {
     throw invalid(`primaryKey "${schema.primaryKey}" must be a string column, but is ${pkType}`);
   }
-  // Recorded, a type that does not exist would stay: nothing changes a type, or removes a table.
+  // Recorded, a wrong type would stay for good. As JSON, because a RegExp takes the list ["string"] for "string".
   for (const [column, type] of Object.entries(schema.columns)) {
-    if (!/^(string|number|boolean|object)\??$/.test(type)) {
+    if (!/^"(string|number|boolean|object)\??"$/.test(JSON.stringify(type))) {
       throw invalid(`column "${column}" has an unknown type: ${type}`);
     }
   }

@@ -52,13 +52,13 @@ describe("relational schema validation (table construction)", () => {
   });
 
   // Recorded, it could not be corrected any more: an evolution refuses to change a type, and nothing removes a table.
-  test.each(["int", "text", "String", "string??", "string|null", "", undefined])(
+  test.each(["int", "text", "String", "a string", "string??", "string|null", "", undefined, [["string"]]])(
     "refuses the column type %p before anything is recorded",
     (type) => {
       const db = open();
       const columns = { id: "string", n: type } as unknown as TableSchema["columns"];
       expect(() => table(db, "items", { primaryKey: "id", columns })).toThrow(
-        refused(`column "n" has an unknown type: ${type}`),
+        refused(`column "n" has an unknown type: ${String(type)}`),
       );
       expect(catalog(db).size).toBe(0);
     },

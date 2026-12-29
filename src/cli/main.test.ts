@@ -50,6 +50,12 @@ test.skipIf(process.platform === "win32")("a reader that has seen enough, as hea
   expect([proc.stdout.toString(), proc.stderr.toString(), proc.exitCode]).toEqual(["k=v\n", "", 0]);
 });
 
+test.skipIf(process.platform !== "linux")("a full disk behind stdout is an error, not an output cut short", () => {
+  const proc = Bun.spawnSync(["bash", "-c", `bun "$0" get "$1" k > /dev/full`, main, fixture()]);
+  expect(proc.stderr.toString()).toContain("ENOSPC");
+  expect(proc.exitCode).toBe(1);
+});
+
 test("the bin sets a non-zero exit code and writes to stderr on error", () => {
   const proc = Bun.spawnSync(["bun", main, "get", fixture(), "absent"]);
   expect(proc.exitCode).toBe(1);
