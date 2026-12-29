@@ -143,6 +143,10 @@ interface Matcher {
   readonly equality: Question | undefined;
 }
 
+/** "[object Object]" for an object with fields, one of a class or of another window too,
+ * and never for a list, a function, a Date, a RegExp, a Map or a Set. */
+const tag = (value: unknown): string => Object.prototype.toString.call(value);
+
 /**
  * Check `predicate` and turn it into what a lens asks its documents.
  *
@@ -155,16 +159,19 @@ export function matcher(predicate: Predicate): Matcher {
   const refuse = (message: string): never => {
     throw new LibreDbError("INVALID_ARGUMENT", message);
   };
+  // A function has no fields, and neither does a number: that would ask for every document.
+  if (tag(predicate) !== "[object Object]") return refuse("a predicate is an object of fields");
   // One for each operator of each field, and a bare value is short for $eq.
   const questions = Object.entries(predicate).flatMap(([field, value]) => {
     // A value is what JSON makes of it, because no document can hold anything else.
-    // NaN would never match, a Date would match {}, and undefined, without this check,
-    // every document that lacks the field.
-    const text = JSON.stringify(value) as string | undefined;
+    // NaN would never match, a Date, a RegExp or a Map would match {}, and undefined,
+    // without this check, every document that lacks the field.
+    const text = JSON.stringify(value, (_key, one: unknown) => (/RegExp|Map|Set/.test(tag(one)) ? undefined : one)) as
+      string | undefined;
     const wanted = text === undefined ? undefined : (JSON.parse(text) as JsonValue);
     if (wanted === undefined || !deepEqual(wanted, value as JsonValue)) {
       return refuse(
-        `predicate field ${JSON.stringify(field)} holds a value that JSON cannot (undefined, NaN, a Date, a function). ` +
+        `predicate field ${JSON.stringify(field)} holds a value that JSON cannot (undefined, NaN, a Date, a RegExp). ` +
           `Dates are stored as text: use toISOString(). To not filter by the field, omit it.`,
       );
     }

@@ -114,6 +114,7 @@ handle and runs every transaction), and the UI talks to it with `postMessage`.
 ### 4.1 The worker — `db.worker.ts`
 
 ```ts
+/// <reference lib="webworker" />
 import { open, kv, type Database, opfsFileSystem } from "@libredb/libredb/browser";
 
 let db: Database;
@@ -152,6 +153,10 @@ self.onmessage = async (event: MessageEvent) => {
   }
 };
 ```
+
+The first line is for TypeScript, which knows `createSyncAccessHandle()` only from its
+`webworker` library. It needs `skipLibCheck`, as in Vite's template. Without that, give the
+worker a `tsconfig.json` of its own with `"lib": ["ES2023", "WebWorker"]`.
 
 ### 4.2 The main thread — a small client
 

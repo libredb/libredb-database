@@ -30,6 +30,10 @@ infinities inside a document in the same way, because JSON would store `null` fo
 `JSON.stringify` makes of it: a `Date` in a field becomes its text (an invalid one becomes `null`), and a
 field that is `undefined` is left out.
 
+In TypeScript a document is a `Doc`, an object with any fields. A value whose type is an `interface` does
+not fit, because an interface has no index signature: declare it with `type`, or pass a copy,
+`put("1", { ...person })`. What you read is a `Doc` again: `users.get("1") as Person | undefined`.
+
 ## Generated ids
 
 `add()` stores a document under a new id and tells you which:
@@ -132,8 +136,9 @@ members.find({ age: { $ne: 36 } }).toArray(); // Grace and Edsger, who has no ag
 - **A value that has a key with `$` itself is asked for with `$eq`:** `{ ref: { $eq: { $id: "a" } } }`. So is a
   field whose name begins with it: `{ $id: { $eq: "a" } }`.
 - **What cannot be asked is an error**, at the call and not at the first row: an unknown operator, one that
-  stands where a field is named (there is no `{ $or: [...] }`), or a value that JSON cannot hold (`undefined`,
-  `NaN`, a `Date`), throws `code: "INVALID_ARGUMENT"`. A `Date` is stored as its text, so ask with the text:
+  stands where a field is named (there is no `{ $or: [...] }`), a value that JSON cannot hold (`undefined`,
+  `NaN`, a `Date`, a `RegExp`), or anything in place of the object, such as a function, throws
+  `code: "INVALID_ARGUMENT"`. A `Date` is stored as its text, so ask with the text:
   `{ at: { $gte: since.toISOString() } }`.
 
 ### Paths
@@ -221,12 +226,12 @@ index of the collection.
 
 ### When an index does not pay
 
-The first lookup after an open costs about two to five scans: in our measurements two to three when the
-documents were written in ascending order of their ids, and four to five in random order. After that a
-lookup takes a fraction of a millisecond. So a short process that asks once is faster without an index. An
-index is also one more record for each document, in memory and in the file, and every open reads it. And a
-value that most documents have is no faster through an index: where all 100,000 had it, a lookup took up to
-one and a half times as long as a scan.
+The first lookup after an open, or after `createIndex()` has built an index, costs about two to five scans:
+in our measurements two to three when the documents were written in ascending order of their ids, and four
+to five in random order. After that a lookup takes a fraction of a millisecond. So a short process that asks
+once is faster without an index. An index is also one more record for each document, in memory and in the
+file, and every open reads it. And a value that most documents have is no faster through an index: where all
+100,000 had it, a lookup took up to one and a half times as long as a scan.
 
 ## Several documents in one transaction
 

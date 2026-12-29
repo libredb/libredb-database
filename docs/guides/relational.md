@@ -40,7 +40,8 @@ kernel key.
 ## Validation is strict at insert
 
 Insert rejects a row that is missing a declared column, has a wrong-typed value, or carries a field
-the schema does not declare — there is no silent coercion or field-dropping:
+the schema does not declare, with `code: "INVALID_ARGUMENT"`. There is no silent coercion or
+field-dropping:
 
 ```ts
 users.insert({ id: "3", name: "Edsger" });
@@ -85,13 +86,20 @@ users.delete("2").changed; // 1 (it existed)
 users.delete("2").changed; // 0 (already gone)
 ```
 
+`insert()` replaces the row that has the primary key already, as `put()` does. To refuse that, ask
+`get()` first, in the same transaction.
+
 ## Querying — where, select, join
 
 Reads return a chainable `Query` (which is itself a lazy, re-iterable `Result`). `where(predicate)`
 takes the same predicates as document `find`: plain values, [operators](./document.md#operators) and
 [paths](./document.md#paths) into an object column. Nothing is converted, so `36` does not match `"36"`.
 `select(...columns)` projects each row down to the
-named columns. They compose in any order:
+named columns.
+
+Each works on the rows that stand before it, so put `where` first: after `select("name")` there is no
+`team` to ask for, and nothing matches. The names are not checked: a column that the schema does not have
+matches nothing (with `$ne` everything), and `select` leaves it out.
 
 ```ts
 const people = table(open(), "people", {
@@ -184,9 +192,32 @@ people.orderBy("nmae").toArray();
 - **It works on what stands before it**: after `select("name")` there is no `id` to order by.
 - All rows are sorted in memory, O(n log n), with or without an index.
 
+## Several rows in one transaction
+
+Each operation commits on its own. To write several rows together, or rows and documents, put the lenses
+inside one transaction. All of it is stored, or nothing if the body throws:
+
+```ts
+import { doc, type Store } from "@libredb/libredb";
+
+const lines = { primaryKey: "id", columns: { id: "string", order: "string", pieces: "number" } } as const;
+
+db.transact((tx) => {
+  const inside: Store = { transact: (run) => run(tx), within: db };
+  table(inside, "lines", lines).insert({ id: "1", order: "o1", pieces: 2 });
+  table(inside, "lines", lines).insert({ id: "2", order: "o1", pieces: 1 });
+  doc(inside, "log").add({ message: "o1 has two lines" });
+});
+```
+
+A handle over `db` does not work in there: it begins a transaction of its own, which throws
+`NESTED_TRANSACTION`. The [document guide](./document.md#several-documents-in-one-transaction) says the
+rest.
+
 ## Changing a schema
 
-`table()` refuses a schema that is not the one in the file. To change it, say so:
+`table()` refuses a schema that is not the one in the file. To change it, say so (in TypeScript a schema in
+a variable needs `as const`, or the type `TableSchema`):
 
 ```ts
 const v1 = { primaryKey: "id", columns: { id: "string", title: "string" } } as const;
@@ -209,7 +240,8 @@ db.close();
 - **Two changes are possible**: a new column that is nullable, and a column that becomes nullable. Every row
   fits then as it is, and none is rewritten.
 - **Everything else is refused** and changes nothing: dropping or renaming a column, another type, a column
-  that is nullable no longer.
+  that is nullable no longer. For such a change copy the rows into a table with another name. Nothing
+  removes a table. While you are still trying things out, delete the file.
 - **There is no way back.** A program that still has the old schema cannot open the table any more, and nor
   can version 0.3.1. Bring all programs that use the file up to date together.
 - **`{ evolve: true }` may stay in the code.** With the schema that is in the file it does nothing.

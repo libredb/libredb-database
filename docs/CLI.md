@@ -43,7 +43,7 @@ Usage:
   libredb import <path> <file.json>  Bulk-set keys from a JSON object (one atomic commit)
 
 Options:
-  --force                            Remove a write lock whose holder is no longer alive
+  --force                            Remove a write lock whose holder cannot be verified
   --raw                              Print values verbatim (default escapes control characters)
   --version                          Print the version of libredb
 ```
@@ -166,6 +166,9 @@ $ libredb scan app.libredb user:
 user:1=Ada
 user:2=Grace
 ```
+
+The prefix cannot be empty. To see every key, write an export to the terminal:
+`libredb export app.libredb /dev/stdout`.
 
 #### `export <path> <file.json>` — JSON dump
 
@@ -293,7 +296,9 @@ file copy — with one rule.
 
 - **Backup:** copy the file while **no writer has it open** (no `<path>.lock`
   present, or only your own closed session). A copy taken mid-write can split a
-  record in half; the copy would then open only up to the split.
+  record in half; the copy would then open only up to the split. The application
+  that has it open can copy it itself between two transactions: the API is
+  synchronous, so nothing is written meanwhile.
 
   ```sh
   cp app.libredb backup/app-$(date -u +%Y%m%d).libredb

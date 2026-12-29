@@ -288,8 +288,6 @@ describe("table() with { evolve: true }", () => {
       { primaryKey: "id", columns: { id: "string", k: "number?", m: "object?" } },
       'column "n" is number so far and not declared now',
     ],
-    ["no type, from JavaScript", withColumns({ k: "text?" }), 'column "k" is not declared so far and text? now'],
-    ["two marks, from JavaScript", withColumns({ m: "object??" }), 'column "m" is object? so far and object?? now'],
   ])("refuses %s, and leaves the entry as it was", (_, schema, message) => {
     const db = open();
     const t = table(db, "t", v1);
@@ -299,6 +297,19 @@ describe("table() with { evolve: true }", () => {
     expect(refusal(() => table(db, "t", schema as TableSchema, { evolve: true }))).toBe(cannot(message));
     expect(kv(db).get(KEY)).toBe(before);
     t.insert({ id: "1", n: 1 }); // and the handle is as good as before
+  });
+
+  test.each([
+    ["k", "text?"],
+    ["m", "object??"],
+  ])("refuses for %s the type %s, which there is not, and leaves the entry as it was", (column, type) => {
+    const db = open();
+    table(db, "t", v1);
+    const before = kv(db).get(KEY) as string;
+    expect(refusal(() => table(db, "t", withColumns({ [column]: type }) as TableSchema, { evolve: true }))).toBe(
+      `INVALID_ARGUMENT: libredb: column "${column}" has an unknown type: ${type}`,
+    );
+    expect(kv(db).get(KEY)).toBe(before);
   });
 
   test("another kind of namespace is refused as ever", () => {

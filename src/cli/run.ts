@@ -75,7 +75,7 @@ const USAGE = [
   "  libredb import <path> <file.json>  Bulk-set keys from a JSON object (one atomic commit)",
   "",
   "Options:",
-  "  --force                            Remove a write lock whose holder is no longer alive",
+  "  --force                            Remove a write lock whose holder cannot be verified",
   "  --raw                              Print values verbatim (default escapes control characters)",
   "  --version                          Print the version of libredb",
 ].join("\n");

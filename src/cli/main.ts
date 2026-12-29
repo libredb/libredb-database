@@ -10,6 +10,11 @@
  */
 import { run } from "./run.ts";
 
+// `libredb scan <path> <prefix> | head` closes the pipe when it has seen enough, and that is no failure of this program.
+process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EPIPE") throw error;
+});
+
 process.exitCode = run(process.argv.slice(2), {
   out: (line) => process.stdout.write(`${line}\n`),
   err: (line) => process.stderr.write(`${line}\n`),

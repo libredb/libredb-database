@@ -203,8 +203,7 @@ export function typeIn(schema: TableSchema, column: string): string | undefined 
 /**
  * Throw unless a table can go from the schema `from` to `to` with every row it has: the
  * same primary key, every column still there with its type or that type made nullable,
- * and only nullable columns added. What has no such type, from JavaScript, is refused
- * too: a column can never be taken back.
+ * and only nullable columns added.
  */
 function assertEvolves(name: string, from: TableSchema, to: TableSchema): void {
   const refuse = (what: string): never => {
@@ -218,8 +217,7 @@ function assertEvolves(name: string, from: TableSchema, to: TableSchema): void {
   for (const column of Object.keys({ ...from.columns, ...to.columns })) {
     const before = typeIn(from, column);
     const after = typeIn(to, column);
-    const isNullable = /^(string|number|boolean|object)\?$/.test(after ?? "");
-    if (after === before || (isNullable && (before === undefined || after === `${before}?`))) continue;
+    if (after === before || after === `${before}?` || (before === undefined && after?.endsWith("?"))) continue;
     refuse(`column ${JSON.stringify(column)} is ${before ?? "not declared"} so far and ${after ?? "not declared"} now`);
   }
 }
