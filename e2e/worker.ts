@@ -100,7 +100,8 @@ const randomFrom = (seed: number): (() => number) => {
   };
 };
 
-/** Tell the driver something, or ask it to do something, and wait until it has. */
+/** Tell the driver something, or ask it to do something, and wait until it has. The page answers every order alike, so
+ * after orders that were posted without waiting this can return on the answer to one of them. */
 const ask = (order: Order): Promise<void> =>
   new Promise((resolve) => {
     self.onmessage = () => resolve();
@@ -436,7 +437,8 @@ const fromOutside: Record<string, Scenario> = {
       self.postMessage({ order: { acknowledged: i } });
     };
     for (;;) {
-      // The pause is where a commit shows that says it is done and is not on the disk yet.
+      // The pause is where a commit shows that says it is done and has not been written yet. One that is written and not
+      // flushed does not show: the operating system has it, and only a power cut would lose it.
       for (let n = 0; n < 20; n++) {
         commit(1);
         await new Promise((resolve) => setTimeout(resolve, 1));

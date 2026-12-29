@@ -54,15 +54,16 @@ const server = Bun.serve({
   fetch: () => new Response(null, { status: 404 }),
 });
 
-/** A folder that goes with this process, whenever and however that ends. */
+/** A folder that goes with this process, whenever that ends and however, except by SIGKILL. */
 const temporaryIn = (parent: string): string => {
   const folder = mkdtempSync(join(parent, "libredb-e2e-"));
   process.on("exit", () => rmSync(folder, { recursive: true, force: true }));
   return folder;
 };
 const temporary = temporaryIn(tmpdir());
-// Playwright closes its browsers at these, but does not end the process.
-for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(1));
+// Playwright closes its browsers at these. It ends the process only at SIGINT and only while a browser runs, and a signal
+// that nobody handles leaves the folders behind.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(1));
 
 /** For persist() Firefox asks the user, and here is none to answer. With these it is as if one had said yes. */
 const firefoxUserPrefs = { "dom.storageManager.prompt.testing": true, "dom.storageManager.prompt.testing.allow": true };
@@ -211,6 +212,13 @@ const causesOfFullDisk: Record<Engine, string> = {
 };
 
 const fullDisk = async (engine: Engine, folder: string): Promise<string> => {
+  // The scenario fills it to the last byte, so it must never be the disk that everything else is on.
+  const { blocks, bsize } = statfsSync(folder);
+  if (blocks * bsize > 2 ** 30) {
+    throw new Error(
+      "E2E_SMALL_DISK has to name a directory on a file system of its own, of 1 GiB at most: this one would be filled",
+    );
+  }
   const { page } = await start(engine, join(folder, "profile"), (order) => {
     if (typeof order === "string") return;
     if ("fill" in order) fill(folder, order.fill);
@@ -247,7 +255,7 @@ const report = async (title: string, scenario: () => Promise<string>): Promise<v
 
 console.log(`seed ${seed}, set E2E_SEED to use it again`);
 const only = process.argv.slice(2);
-const unknown = only.filter((name) => !(name in engines));
+const unknown = only.filter((name) => !Object.hasOwn(engines, name));
 if (unknown.length > 0)
   throw new Error(`no such engine: ${unknown.join(", ")}; there are ${Object.keys(engines).join(", ")}`);
 
