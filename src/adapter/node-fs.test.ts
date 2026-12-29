@@ -10,10 +10,12 @@
  */
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -42,6 +44,7 @@ import {
   probeRewrite,
   readAt,
   startOf,
+  startRewrite,
 } from "./node-fs.ts";
 
 const dirs: string[] = [];
@@ -336,7 +339,25 @@ onPosix("a file put in the opened one's place meanwhile is not ours to replace",
   expect(() => rewrite(file)).toThrow(/replaced/);
   expect(readFileSync(path, "utf8")).toBe("a backup somebody restored");
   expect(readdirSync(dirname(path))).toEqual(["db"]);
+  // Nor is what a crash left of an earlier rewrite: nothing is written in its place.
+  writeFileSync(`${path}.libredb-compact`, "what a crash left");
+  expect(() => rewrite(file)).toThrow(/replaced/);
+  expect(readFileSync(`${path}.libredb-compact`, "utf8")).toBe("what a crash left");
   file.close();
+});
+
+test("a rewrite that cannot be given to the owner of the file is removed again", () => {
+  // The database is another user's, who lets us write to it.
+  const path = tempPath("db");
+  writeFileSync(path, "old contents");
+  const fd = openSync(path, "r+");
+  const refuse = (): never => {
+    throw new Error("EPERM: operation not permitted, fchown");
+  };
+  expect(() => startRewrite(fd, path, refuse)).toThrow(/EPERM/);
+  closeSync(fd);
+  expect(readFileSync(path, "utf8")).toBe("old contents");
+  expect(readdirSync(dirname(path))).toEqual(["db"]);
 });
 
 test("a commit() that fails leaves what is at the path, and close() still discards the new file", () => {

@@ -498,8 +498,14 @@ function rewritePathOf(path: string): string {
   return `${path}.libredb-compact`;
 }
 
-/** Start the file that is to replace the one open as `fd` (see {@link rewritePathOf}). */
-function startRewrite(fd: number, path: string): RewriteFile {
+/** Start the file that is to replace the one open as `fd` (see {@link rewritePathOf}).
+ * `chown` is a parameter for the tests: it fails when the file is another user's. */
+export function startRewrite(fd: number, path: string, chown: typeof fchownSync = fchownSync): RewriteFile {
+  const opened = fstatSync(fd); // the check comes first, so that a refusal deletes nothing
+  const found = statSync(path);
+  if (found.ino !== opened.ino || found.dev !== opened.dev) {
+    throw new Error(`${path} was replaced by another file since it was opened; refusing to overwrite that one`);
+  }
   const beside = rewritePathOf(path);
   rmSync(beside, { force: true });
   const freshFd = openSync(beside, "wx+", 0o600);
@@ -517,12 +523,7 @@ function startRewrite(fd: number, path: string): RewriteFile {
     },
   };
   try {
-    const opened = fstatSync(fd);
-    const found = statSync(path);
-    if (found.ino !== opened.ino || found.dev !== opened.dev) {
-      throw new Error(`${path} was replaced by another file since it was opened; refusing to overwrite that one`);
-    }
-    fchownSync(freshFd, opened.uid, opened.gid);
+    chown(freshFd, opened.uid, opened.gid);
     fchmodSync(freshFd, opened.mode);
     return fresh;
   } catch (error) {
