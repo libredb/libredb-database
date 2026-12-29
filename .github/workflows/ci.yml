@@ -90,6 +90,35 @@ jobs:
       - name: Smoke-test the built package under Node
         run: node scripts/node-smoke.mjs
 
+  browsers:
+    name: browsers (${{ matrix.engine }})
+    # The built package in real engines, in a Worker on a real OPFS file, where the
+    # gate has a fake of the file handle. Not in the gate: it needs browsers of some
+    # hundred megabytes, and it does not count towards coverage. WebKit here is
+    # Playwright's build for Linux, which is the engine of Safari and not Safari.
+    strategy:
+      # What one engine does says nothing about the others.
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - run: bunx playwright install --with-deps ${{ matrix.engine }}
+      # One scenario fills the disk that the browser's profile is on, so it gets a
+      # small one of its own.
+      - name: Mount a small disk
+        run: |
+          mkdir "$RUNNER_TEMP/small-disk"
+          sudo mount -t tmpfs -o size=160m tmpfs "$RUNNER_TEMP/small-disk"
+          echo "E2E_SMALL_DISK=$RUNNER_TEMP/small-disk" >> "$GITHUB_ENV"
+      - run: bun run e2e ${{ matrix.engine }}
+
   node-smoke:
     name: node 22 smoke
     # package.json declares engines.node >= 22 and the docs advertise `npx
