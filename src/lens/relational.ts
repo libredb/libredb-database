@@ -160,6 +160,13 @@ function columnAt(row: Row, field: string): JsonValue | undefined {
   return valueAt(row as unknown as Doc, field);
 }
 
+/** Give `row` a field of its own, whatever its name. Assigned to, `__proto__` is the
+ * prototype of an object, and the column would be lost without a word. */
+function setField(row: Row, column: string, value: Row[string]): void {
+  if (column !== "__proto__") row[column] = value;
+  else Object.defineProperty(row, column, { value, writable: true, enumerable: true, configurable: true });
+}
+
 /** A row containing only `columns` that are actually present on `row`. A row's
  * values are always defined (it comes from JSON, which has no `undefined`), so an
  * absent column reads as `undefined` and is omitted from the projection. */
@@ -168,7 +175,7 @@ function project(row: Row, columns: readonly string[]): Row {
   for (const column of columns) {
     const value = columnAt(row, column);
     if (value !== undefined) {
-      out[column] = value as Row[string];
+      setField(out, column, value as Row[string]);
     }
   }
   return out;
@@ -407,7 +414,7 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // and is no object is no row: it has no columns, as in a table without nullable ones.
   const nullable = Object.keys(schema.columns).filter((column) => schema.columns[column]?.endsWith("?"));
   const rows = collectionHandle(store, name, guard, (row) => {
-    if (isObject(row)) for (const column of nullable) if (!Object.hasOwn(row, column)) row[column] = null;
+    if (isObject(row)) for (const column of nullable) if (!Object.hasOwn(row, column)) setField(row, column, null);
     return row;
   });
 

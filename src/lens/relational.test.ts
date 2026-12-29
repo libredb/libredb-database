@@ -357,6 +357,13 @@ describe("relational where / select (chainable, lazy)", () => {
   });
 });
 
+test("select keeps a column that is called __proto__", () => {
+  const columns = JSON.parse('{"id":"string","__proto__":"object"}') as TableSchema["columns"];
+  const t = table(open(), "t", { primaryKey: "id", columns });
+  t.insert(JSON.parse('{"id":"1","__proto__":{"a":1}}') as Row);
+  expect(JSON.stringify(t.select("__proto__", "id").toArray())).toBe('[{"__proto__":{"a":1},"id":"1"}]');
+});
+
 describe("relational join (inner equi, nested-loop)", () => {
   const ordersSchema: TableSchema = {
     primaryKey: "id",
@@ -688,6 +695,18 @@ describe("relational nullable columns", () => {
       { "t.id": "1", "t.nick": null },
       { "t.id": "3", "t.nick": null },
     ]);
+  });
+
+  test("one can be called __proto__", () => {
+    // Assigned to, it is the prototype of an object and no field of it.
+    const columns = JSON.parse('{"id":"string","__proto__":"string?"}') as TableSchema["columns"];
+    const t = table(open(), "t", { primaryKey: "id", columns });
+    t.insert({ id: "1" });
+    t.insert(JSON.parse('{"__proto__":"a","id":"2"}') as Row);
+    const [one, two] = ['{"id":"1","__proto__":null}', '{"__proto__":"a","id":"2"}'];
+    expect(JSON.stringify(t.get("1"))).toBe(one);
+    expect(JSON.stringify(t.where(JSON.parse('{"__proto__":null}') as Row).toArray())).toBe(`[${one}]`);
+    expect(JSON.stringify(t.orderBy("__proto__", "desc").toArray())).toBe(`[${two},${one}]`);
   });
 
   test.each(["null", "0", '"text"', "[1]"])("a stored %s is no row, and no column of it is null", (raw) => {
