@@ -141,7 +141,16 @@ const scenarios: Record<string, Scenario> = {
     const { db } = openOn(await handleOf(file));
     everyLens(db);
     db.close();
-    check((await withFile(file, (handle) => handle.getSize())) > 0, "nothing was written to the file");
+
+    // An index is compared with the documents again after each open, and then it answers.
+    const again = openOn(await handleOf(file));
+    const found = doc(again.db, "notes").find({ "author.name": "Grace" }).toArray();
+    same(
+      found.map(({ id }) => id),
+      ["n2"],
+      "doc find through the index after a reopen",
+    );
+    again.db.close();
   },
 
   async "what was committed is there after a reopen"(file) {

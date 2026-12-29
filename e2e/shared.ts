@@ -98,6 +98,8 @@ export const everyLens = (db: Database): void => {
   same(notes.get("n1"), { text: "gr\u00fc\u00dfe", tags: ["a", "b"], author: { name: "Ada" } }, "doc get");
   const second = [{ id: "n2", doc: { text: "second", tags: [], author: { name: "Grace" } } }];
   same(notes.find({ "author.name": "Grace" }).toArray(), second, "doc find");
+  same(notes.createIndex("author.name"), { changed: 2 }, "createIndex");
+  same(notes.find({ "author.name": "Grace" }).toArray(), second, "doc find through the index");
 
   const schema = { primaryKey: "id", columns: { id: "string", name: "string", age: "number" } } as const;
   const people = table(db, "people", schema);
@@ -106,10 +108,13 @@ export const everyLens = (db: Database): void => {
   same(people.get("p1"), { id: "p1", name: "Ada", age: 36 }, "table get");
   const old = people.where({ age: { $gt: 40 } }).select("name");
   same(old.toArray(), [{ name: "Grace" }], "table where and select");
+  people.createIndex("name", { unique: true });
+  const taken = thrownBy(() => people.insert({ id: "p3", name: "Ada", age: 1 }), "a second row with a unique value");
+  same(nameOf(taken), "NOT_UNIQUE", "a second row with a unique value");
 
   const kinds = [
-    ["notes", { kind: "document" }],
-    ["people", { kind: "relational", schema }],
+    ["notes", { kind: "document", indexes: [{ field: "author.name", unique: false }] }],
+    ["people", { kind: "relational", schema, indexes: [{ field: "name", unique: true }] }],
   ];
   same([...catalog(db)], kinds, "catalog");
 };

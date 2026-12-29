@@ -607,7 +607,7 @@ Chromium 161, Firefox 162 and WebKit 27.2 (December 2026).
 
 Covered in each of them:
 
-- every lens in a Worker on OPFS, and in memory on the main thread;
+- every lens, with indexes, in a Worker on OPFS, and in memory on the main thread;
 - hundreds of commits, and single values of up to 20 MB, read back after a reopen;
 - a torn end that is cut off, and damage in the middle that is refused;
 - `compact()`, and the exclusive handle that stands in for the lock file;
@@ -630,7 +630,8 @@ bun run e2e                           # all three; or: bun run e2e firefox
 The full disk needs a small file system of its own. `E2E_SMALL_DISK` names a
 directory on one, and without it that scenario is reported as not run. CI mounts a
 tmpfs of 160 MB for it. Every run prints a seed, and `E2E_SEED` sets it: the
-browser is then killed after the same delays again.
+browser is then killed after the same delays again. The driver finds the browser's
+processes with `ps`, so the suite does not run on Windows.
 
 ---
 
