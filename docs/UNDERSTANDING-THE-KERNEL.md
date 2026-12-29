@@ -31,7 +31,7 @@ to read in an afternoon -- and this document is a map for that read.
 5. [Durability: fsync, the page cache, and what we do not delegate](#5-durability-fsync-the-page-cache-and-what-we-do-not-delegate)
 6. [The read path: cold recovery and hot queries](#6-the-read-path-cold-recovery-and-hot-queries)
 7. [Three representations of the same data](#7-three-representations-of-the-same-data)
-8. [The lifecycle: open, use, close -- and the memory constraint](#8-the-lifecycle-open-use-close--and-the-memory-constraint)
+8. [The lifecycle: open, use, close -- and the memory constraint](#8-the-lifecycle-open-use-close----and-the-memory-constraint)
 9. [How LibreDB compares to other databases](#9-how-libredb-compares-to-other-databases)
 10. [Where LibreDB is strong](#10-where-libredb-is-strong)
 11. [What LibreDB deliberately avoids](#11-what-libredb-deliberately-avoids)

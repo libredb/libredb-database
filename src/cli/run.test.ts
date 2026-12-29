@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 
 import { LOCK_SENTINEL } from "../adapter/node-fs.ts";
-import { type Database, open } from "../index.ts";
+import { type Database, open, version } from "../index.ts";
 import { isReservedKey } from "../lens/catalog.ts";
 import { doc } from "../lens/document.ts";
 import { kv } from "../lens/kv.ts";
@@ -70,6 +70,13 @@ test("--help prints usage and succeeds", () => {
   const r = cli("--help");
   expect(r.code).toBe(0);
   expect(r.out.join("\n")).toMatch(/usage/i);
+});
+
+test("--version prints the version and nothing else, with or without a command", () => {
+  for (const argv of [["--version"], ["-v"], ["inspect", missing(), "--version"]]) {
+    expect(cli(...argv)).toEqual({ code: 0, out: [version], err: [] });
+  }
+  expect(cli("--help").out.join("\n")).toMatch(/^  --version {26}\S/m);
 });
 
 test("an unknown option is a usage error", () => {

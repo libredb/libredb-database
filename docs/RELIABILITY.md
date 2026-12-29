@@ -169,6 +169,7 @@ LIBREDB_DST_BASE=1000000 LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/
 LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/compact.test.ts   # the same for compaction
 LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/opfs.test.ts      # and for compaction on OPFS
 LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/recovery.test.ts  # and for recovery in pieces
+LIBREDB_DST_SEEDS=5000 bun test --config=/dev/null src/sim/index-store.test.ts  # and for indexes
 ```
 
 ## Replaying a failure

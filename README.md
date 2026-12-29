@@ -55,7 +55,8 @@ bun add @libredb/libredb
 ```
 
 LibreDB is ESM-only, ships zero runtime dependencies, and targets Bun (the development runtime) and
-Node 22+. The same database speaks all three lenses — here they are in one file:
+Node 22+. A CommonJS project can `require()` it from Node 22.12 on. The same database speaks all three
+lenses, here in one file:
 
 ```ts
 import { open, kv, doc, table } from "@libredb/libredb";
@@ -83,6 +84,9 @@ users.where({ name: "Ada" }).select("id", "age").toArray(); // [{ id: "1", age: 
 
 db.close();
 ```
+
+Without a `path` the database is in memory and gone when the process ends. That is also so for
+`open({ path: undefined })`, so check an environment variable before you pass it.
 
 Each lens has its own guide: [key-value](./docs/guides/key-value.md) ·
 [document](./docs/guides/document.md) · [relational](./docs/guides/relational.md) ·
@@ -286,6 +290,10 @@ a short read is an IO error, never data loss. This is not just asserted: the cra
 proven by **deterministic simulation testing** — the real engine against a seeded in-memory filesystem
 that tears, corrupts, errors, and crashes the log on command — plus a binary round-trip fuzz.
 
+**A backup is a copy of the file**, made while nothing writes to it: with the application stopped, or by
+the application itself with `copyFileSync()` between two transactions, because the API is synchronous. See
+[Backup and restore](./docs/CLI.md#backup-and-restore).
+
 ```sh
 bun run test    # includes a bounded 50-seed DST run and the fault-injection suites
 ```
@@ -322,10 +330,10 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
   `createIndex()` again afterwards, with the same arguments, for each of them.
 - **A `find`/`where` is an O(n) scan, unless an index answers it**: a predicate that asks one field for one
   string, number, boolean or null, after `createIndex(field)`. Among 100,000 documents such a lookup took
-  0.01 to 0.05 ms here, and a scan 40 to 140. The first lookup after an open compares the index with all
-  documents, which costs about two to five scans, by the order of the ids. Creating the index took 0.5 to
-  0.7 seconds under Node and 0.2 to 0.5 under Bun. It is one more record for each document, in memory and
-  in the file, and with it an open took one and a half to two times as long.
+  0.01 to 0.05 ms here, and a scan 40 to 140. The first lookup after an open, or after `createIndex()` has
+  built an index, compares it with all documents, which costs about two to five scans, by the order of the
+  ids. Creating the index took 0.5 to 0.7 seconds under Node and 0.2 to 0.5 under Bun. It is one more record
+  for each document, in memory and in the file, and with it an open took one and a half to two times as long.
 - **The log grows with every write**, not with the data, and reopening replays all of it.
   `db.compact()` rewrites it to hold only the live data. When to do that is yours to decide: it runs
   synchronously, and a file that has doubled since the last time is a fair sign.

@@ -18,7 +18,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { forceUnlock } from "../adapter/node-fs.ts";
-import { LibreDbError, type Database } from "../core.ts";
+import { LibreDbError, type Database, version } from "../core.ts";
 import { open } from "../index.ts";
 import { assertWellFormedText, catalog, isReservedKey } from "../lens/catalog.ts";
 import { kv } from "../lens/kv.ts";
@@ -75,8 +75,9 @@ const USAGE = [
   "  libredb import <path> <file.json>  Bulk-set keys from a JSON object (one atomic commit)",
   "",
   "Options:",
-  "  --force                            Remove a write lock whose holder is no longer alive",
+  "  --force                            Remove a write lock whose holder cannot be verified",
   "  --raw                              Print values verbatim (default escapes control characters)",
+  "  --version                          Print the version of libredb",
 ].join("\n");
 
 /** Open `path` read-only, run `fn`, and always close — so a read leaves the file
@@ -367,13 +368,14 @@ const commands = new Map<string, (ctx: Ctx) => number>([
 
 export function run(argv: string[], io: Io): number {
   let positionals: string[];
-  let values: { help?: boolean; force?: boolean; raw?: boolean };
+  let values: { help?: boolean; version?: boolean; force?: boolean; raw?: boolean };
   try {
     const parsed = parseArgs({
       args: argv,
       allowPositionals: true,
       options: {
         help: { type: "boolean", short: "h" },
+        version: { type: "boolean", short: "v" },
         force: { type: "boolean" },
         raw: { type: "boolean" },
       },
@@ -385,6 +387,10 @@ export function run(argv: string[], io: Io): number {
     return 2;
   }
 
+  if (values.version === true) {
+    io.out(version);
+    return 0;
+  }
   if (values.help === true || positionals.length === 0) {
     io.out(USAGE);
     return 0;

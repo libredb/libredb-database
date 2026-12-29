@@ -114,6 +114,7 @@ handle and runs every transaction), and the UI talks to it with `postMessage`.
 ### 4.1 The worker — `db.worker.ts`
 
 ```ts
+/// <reference lib="webworker" />
 import { open, kv, type Database, opfsFileSystem } from "@libredb/libredb/browser";
 
 let db: Database;
@@ -152,6 +153,10 @@ self.onmessage = async (event: MessageEvent) => {
   }
 };
 ```
+
+The first line is for TypeScript, which knows `createSyncAccessHandle()` only from its
+`webworker` library. It needs `skipLibCheck`, as in Vite's template. Without that, give the
+worker a `tsconfig.json` of its own with `"lib": ["ES2023", "WebWorker"]`.
 
 ### 4.2 The main thread — a small client
 
@@ -322,9 +327,7 @@ same lock, one gets it, and the next one when that tab is closed. In the Worker 
 const ready = new Promise<void>((resolve, reject) => {
   navigator.locks
     .request("app.libredb", async () => {
-      const root = await navigator.storage.getDirectory();
-      const file = await root.getFileHandle("app.libredb", { create: true });
-      db = open({ path: "app.libredb", fs: opfsFileSystem(await handleOf(file)) });
+      db = open({ path: "app.libredb", fs: opfsFileSystem(await acquire()) });
       resolve();
       await new Promise(() => {}); // keep the lock until this tab is closed
     })
@@ -332,9 +335,11 @@ const ready = new Promise<void>((resolve, reject) => {
 });
 
 // In Firefox the lock can come a moment before the closed tab has let go of the file.
-async function handleOf(file: FileSystemFileHandle): Promise<FileSystemSyncAccessHandle> {
+async function acquire(): Promise<FileSystemSyncAccessHandle> {
   for (let tries = 0; ; tries++) {
     try {
+      const root = await navigator.storage.getDirectory();
+      const file = await root.getFileHandle("app.libredb", { create: true });
       return await file.createSyncAccessHandle();
     } catch (error) {
       if (tries === 100) throw error; // after two seconds it is something else
@@ -346,6 +351,10 @@ async function handleOf(file: FileSystemFileHandle): Promise<FileSystemSyncAcces
 
 What a tab asks before it is the owner waits until it is. To answer sooner, pass the
 request on to the owner, over a `BroadcastChannel` for example.
+
+With a single tab this is the safer form as well. After a reload in the middle of long
+work the old Worker can keep the file a while longer (seen in Chromium and WebKit), and
+the code of §4.1 then fails until the next reload.
 
 A `SharedWorker` cannot be the owner: Chromium and Firefox have no
 `createSyncAccessHandle()` in one.

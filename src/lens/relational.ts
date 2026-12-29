@@ -78,6 +78,8 @@ function kindOf(value: Row[string] | undefined): string {
   return json?.[0] === "{" ? "object" : "something that JSON does not write as an object";
 }
 
+const invalid = (message: string): LibreDbError => new LibreDbError("INVALID_ARGUMENT", message);
+
 /**
  * Validate `row` against `schema`, throwing on the first violation (DESIGN.md
  * section 6.2: declared columns required, types checked, unknown fields
@@ -86,19 +88,19 @@ function kindOf(value: Row[string] | undefined): string {
 function validateRow(schema: TableSchema, row: Row): void {
   // Unknown fields: every row key must be a declared column.
   for (const key of Object.keys(row)) {
-    if (!Object.prototype.hasOwnProperty.call(schema.columns, key)) {
-      throw new Error(`unknown column "${key}" (not declared in the schema of this handle)`);
+    if (!Object.hasOwn(schema.columns, key)) {
+      throw invalid(`unknown column "${key}" (not declared in the schema of this handle)`);
     }
   }
   // Declared columns: each must be present, unless it is nullable, and match its type.
   for (const [name, type] of Object.entries(schema.columns)) {
     if (!Object.hasOwn(row, name)) {
       if (type.endsWith("?")) continue;
-      throw new Error(`missing required column "${name}"`);
+      throw invalid(`missing required column "${name}"`);
     }
     const kind = kindOf(row[name]);
     if (kind !== type.replace("?", "") && !(kind === "null" && type.endsWith("?"))) {
-      throw new Error(`column "${name}" expected ${type}, got ${kind}`);
+      throw invalid(`column "${name}" expected ${type}, got ${kind}`);
     }
   }
 }
@@ -372,10 +374,16 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
 
   const pkType = typeIn(schema, schema.primaryKey);
   if (pkType === undefined) {
-    throw new Error(`primaryKey "${schema.primaryKey}" is not a declared column`);
+    throw invalid(`primaryKey "${schema.primaryKey}" is not a declared column`);
   }
   if (pkType !== "string") {
-    throw new Error(`primaryKey "${schema.primaryKey}" must be a string column, but is ${pkType}`);
+    throw invalid(`primaryKey "${schema.primaryKey}" must be a string column, but is ${pkType}`);
+  }
+  // Recorded, a wrong type would stay for good. As JSON, because a RegExp takes the list ["string"] for "string".
+  for (const [column, type] of Object.entries(schema.columns)) {
+    if (!/^"(string|number|boolean|object)\??"$/.test(JSON.stringify(type))) {
+      throw invalid(`column "${column}" has an unknown type: ${type}`);
+    }
   }
 
   // Record this table's schema in the catalog (DESIGN.md section 6.3) so a tool
@@ -393,8 +401,7 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // and index rows without the columns it has not heard of.
   const guard = (entry: CatalogEntry | undefined): void => {
     if (entry?.schema === undefined || !schemasEqual(entry.schema, schema)) {
-      throw new LibreDbError(
-        "INVALID_ARGUMENT",
+      throw invalid(
         `table ${JSON.stringify(name)} does not have the schema of this handle any more; ` +
           `call table() again with the current one`,
       );

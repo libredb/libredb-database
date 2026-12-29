@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { type Database, kv, open } from "../index.ts";
+import { catalog, type Database, kv, open } from "../index.ts";
 import { collectionHandle, type Doc } from "./document.ts";
 import { table, type Table, type TableSchema, type Row } from "./relational.ts";
 
@@ -28,6 +28,10 @@ const validUser: Row = {
   profile: { city: "London" },
 };
 
+/** What a program can branch on, and the whole text. */
+const refused = (message: string): object =>
+  expect.objectContaining({ code: "INVALID_ARGUMENT", message: `libredb: ${message}` });
+
 describe("relational schema validation (table construction)", () => {
   test("rejects a schema whose primaryKey is not a declared column", () => {
     expect(() =>
@@ -46,6 +50,19 @@ describe("relational schema validation (table construction)", () => {
       }),
     ).toThrow(/string/i);
   });
+
+  // Recorded, it could not be corrected any more: an evolution refuses to change a type, and nothing removes a table.
+  test.each(["int", "text", "String", "a string", "string??", "string|null", "", undefined, [["string"]]])(
+    "refuses the column type %p before anything is recorded",
+    (type) => {
+      const db = open();
+      const columns = { id: "string", n: type } as unknown as TableSchema["columns"];
+      expect(() => table(db, "items", { primaryKey: "id", columns })).toThrow(
+        refused(`column "n" has an unknown type: ${String(type)}`),
+      );
+      expect(catalog(db).size).toBe(0);
+    },
+  );
 
   test("accepts a well-formed schema (string primaryKey that is a declared column)", () => {
     expect(() => table(open(), "users", userSchema)).not.toThrow();
@@ -103,13 +120,10 @@ describe("relational insert-time row validation", () => {
     const db = open();
     const items = table(db, "items", { primaryKey: "sku", columns: { sku: "string", meta: "object" } });
     const insert = (meta: object): void => void items.insert({ sku: "A1", meta });
-    const refused = (field: string, value: string): object =>
-      expect.objectContaining({
-        code: "INVALID_ARGUMENT",
-        message: `libredb: field "${field}" is ${value}, which JSON cannot hold`,
-      });
-    expect(() => insert({ weight: Infinity, nested: { ok: NaN } })).toThrow(refused("weight", "Infinity"));
-    expect(() => insert({ weight: 1, nested: { ok: NaN } })).toThrow(refused("ok", "NaN"));
+    const lost = (field: string, value: string): object =>
+      refused(`field "${field}" is ${value}, which JSON cannot hold`);
+    expect(() => insert({ weight: Infinity, nested: { ok: NaN } })).toThrow(lost("weight", "Infinity"));
+    expect(() => insert({ weight: 1, nested: { ok: NaN } })).toThrow(lost("ok", "NaN"));
     expect(items.all().toArray()).toEqual([]);
     insert({ weight: 1, nested: { ok: null } });
     expect(items.get("A1")).toEqual({ sku: "A1", meta: { weight: 1, nested: { ok: null } } });
@@ -117,7 +131,9 @@ describe("relational insert-time row validation", () => {
 
   test("rejects a row with an unknown (extra) field", () => {
     const users = table(open(), "users", userSchema);
-    expect(() => users.insert({ ...validUser, nickname: "Ada" } as Row)).toThrow(/unknown.*nickname/i);
+    expect(() => users.insert({ ...validUser, nickname: "Ada" } as Row)).toThrow(
+      refused('unknown column "nickname" (not declared in the schema of this handle)'),
+    );
   });
 });
 
@@ -611,7 +627,7 @@ describe("relational object columns: what JSON makes of the value decides", () =
   ])("refuses %s", (_, value, got) => {
     const db = open();
     const t = table(db, "t", schema);
-    expect(() => t.insert({ id: "1", m: value } as Row)).toThrow(new Error(`column "m" expected object, got ${got}`));
+    expect(() => t.insert({ id: "1", m: value } as Row)).toThrow(refused(`column "m" expected object, got ${got}`));
     expect(kv(db).get("t:1")).toBeUndefined();
   });
 
@@ -659,16 +675,16 @@ describe("relational nullable columns", () => {
     [{ id: "1" }, 'missing required column "n"'],
   ])("refuses %p", (row, message) => {
     const t = table(open(), "t", schema);
-    expect(() => t.insert(row as Row)).toThrow(new Error(message));
+    expect(() => t.insert(row as Row)).toThrow(refused(message));
     expect(t.all().toArray()).toEqual([]);
   });
 
   test("the primary key cannot be one", () => {
     expect(() => table(open(), "t", { primaryKey: "id", columns: { id: "string?" } })).toThrow(
-      'primaryKey "id" must be a string column, but is string?',
+      refused('primaryKey "id" must be a string column, but is string?'),
     );
     expect(() => table(open(), "t", { primaryKey: "toString", columns: { id: "string" } })).toThrow(
-      'primaryKey "toString" is not a declared column',
+      refused('primaryKey "toString" is not a declared column'),
     );
   });
 

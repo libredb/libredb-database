@@ -639,7 +639,7 @@ describe("doc collection: find() with operators and paths", () => {
 
   // Each against an EMPTY collection: the mistake is one of the call, not of a row.
   const noJson =
-    'INVALID_ARGUMENT: libredb: predicate field "v" holds a value that JSON cannot (undefined, NaN, a Date, a function). ' +
+    'INVALID_ARGUMENT: libredb: predicate field "v" holds a value that JSON cannot (undefined, NaN, a Date, a RegExp). ' +
     "Dates are stored as text: use toISOString(). To not filter by the field, omit it.";
   test.each([
     ["undefined", undefined],
@@ -649,6 +649,11 @@ describe("doc collection: find() with operators and paths", () => {
     ["a boxed number", Object(1)],
     ["a function", () => 1],
     ["a symbol", Symbol("s")],
+    ["a RegExp", /^A/],
+    ["a Map", new Map([["a", 1]])],
+    ["a Set", new Set([1])],
+    ["a RegExp inside $in", { $in: ["a", /^A/] }],
+    ["a Map inside an object", { x: new Map() }],
     ["undefined inside an object", { x: undefined }],
     ["a Date inside a list", [new Date(0)]],
     ["NaN inside an operator", { $gt: NaN }],
@@ -656,6 +661,38 @@ describe("doc collection: find() with operators and paths", () => {
     ["undefined inside an operator beside another", { $gte: 1, $lt: undefined }],
   ])("refuses %s", (_name, asked) => {
     expect(refusal(() => doc(open(), "empty").find({ v: asked } as Predicate))).toBe(noJson);
+  });
+
+  test.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["a function, which filter() takes", () => false],
+    ["a list", [{ v: 1 }]],
+    ["an empty list", []],
+    ["a text", ""],
+    ["a number", 5],
+    ["true", true],
+    ["a Date", new Date(0)],
+    ["a RegExp", /^A/],
+    ["a Map", new Map([["v", 1]])],
+  ])("refuses %s in place of a predicate", (_name, asked) => {
+    const c = doc(open(), "c");
+    c.put("1", { v: 1 });
+    expect(refusal(() => c.find(asked as unknown as Predicate))).toBe(
+      "INVALID_ARGUMENT: libredb: a predicate is an object of fields",
+    );
+  });
+
+  test("a predicate can be an instance of a class, or an object without a prototype", () => {
+    class Asked {
+      v = { x: 1 };
+    }
+    const c = doc(open(), "c");
+    c.put("1", { v: { x: 1 } });
+    c.put("2", { v: { x: 2 } });
+    for (const asked of [new Asked(), Object.assign(Object.create(null) as Predicate, new Asked())]) {
+      expect([...c.find(asked as unknown as Predicate)].map((entry) => entry.id)).toEqual(["1"]);
+    }
   });
 
   const unknown = (key: string): string =>

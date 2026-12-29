@@ -8,11 +8,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32 } from "node:zlib";
 
-const { open, kv, doc, table, LibreDbError, nodeFileSystem } = await import("../dist/index.js");
+const { open, kv, doc, table, version, LibreDbError, nodeFileSystem } = await import("../dist/index.js");
 
 const dir = mkdtempSync(join(tmpdir(), "libredb-node-smoke-"));
 const path = join(dir, "smoke.libredb");
@@ -56,6 +57,9 @@ try {
     columns: { id: "string", name: "string" },
   }).get("p1"), { id: "p1", name: "Ada" });
   reopened.close();
+
+  // From CommonJS, which is what `npm init` makes of a project: Node can require() an ES module since 22.12.
+  assert.equal(createRequire(import.meta.url)("@libredb/libredb").version, version);
 
   // One pass of the CLI entry under Node, against the same database.
   const cli = (...args) => execFileSync(process.execPath, ["dist/cli/main.js", ...args], { encoding: "utf8" }).trim();

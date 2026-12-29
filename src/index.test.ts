@@ -47,6 +47,12 @@ test("open() with no path stays in-memory", () => {
   db.close();
 });
 
+test("open(path) from JavaScript is an error, not a database in memory that is gone with the process", () => {
+  expect(() => open("app.libredb" as unknown as { path: string })).toThrow(
+    expect.objectContaining({ code: "INVALID_ARGUMENT", message: "libredb: open() takes an object: open({ path })" }),
+  );
+});
+
 test("open({ path: '' }) throws the clean libredb error, not a raw node failure", () => {
   // The empty path is rejected by the kernel before the node:fs default is ever
   // exercised, so a public Node consumer sees the libredb message, not ENOENT.

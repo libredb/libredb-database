@@ -61,8 +61,8 @@ store.prefix("user:").toArray();
 ```
 
 A read returns a `Result`, which is **lazy and re-iterable**: nothing runs until you iterate it (or
-call `toArray()`), and each pass re-runs the scan against the current state. Iterate it directly or
-materialize it:
+call `toArray()`), and each pass re-runs the scan against the current state. It is no array: call
+`toArray()` before you send it as JSON. Iterate it directly or materialize it:
 
 ```ts
 for (const { key, value } of store.prefix("user:")) {
@@ -73,19 +73,20 @@ for (const { key, value } of store.prefix("user:")) {
 ## Multi-key atomicity
 
 Each `kv` operation auto-commits in its own transaction. When you need several writes to apply
-atomically, drop to the kernel's `transact` directly — it commits all of the body's writes together,
+atomically, put the lens inside one `transact()`: it commits all of the body's writes together,
 or nothing if the body throws:
 
 ```ts
-const encode = new TextEncoder();
-
 db.transact((tx) => {
-  tx.set(encode.encode("from"), encode.encode("90"));
-  tx.set(encode.encode("to"), encode.encode("110"));
+  const inside = kv({ transact: (run) => run(tx) });
+  inside.set("from", "90");
+  inside.set("to", "110");
 }); // both writes commit together, or neither does
 
 db.close();
 ```
+
+`tx` itself takes bytes: `tx.set(key, value)`, each a `Uint8Array`.
 
 The body must be synchronous. Load what you need first, then write it in one transaction. A callback
 that goes on after an `await` finds the transaction over, and its `tx.set()` or `tx.delete()` throws

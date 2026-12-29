@@ -1056,6 +1056,10 @@ export const open: Open = (options) => {
   let committed: Blocks;
   let log: Log | null;
   let releaseLock: (() => void) | null = null;
+  // From JavaScript, open("app.libredb") would be a database in memory, gone with the process.
+  if (typeof options === "string") {
+    throw new LibreDbError("INVALID_ARGUMENT", "open() takes an object: open({ path })");
+  }
   if (options?.path !== undefined) {
     // A path must actually name a file: reject the degenerate empty string here
     // with a clear error, rather than letting it reach the filesystem and
