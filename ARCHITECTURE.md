@@ -867,10 +867,10 @@ make a missing value mean one thing in the file and another in the schema.
 **Catalog.** Omitted: migrations that rewrite rows, per-collection statistics.
 *Why:* a catalog is the doorway to "real DBMS" features (system tables, DDL,
 migrations), and that is exactly the scope creep to resist. v1 keeps it to the
-minimum that unblocks faithful tooling views -- a registry, validate-on-reopen and an
-evolution that needs no row to be touched -- and nothing that requires growing the kernel. If a catalog feature cannot stay
-a thin reserved-prefix convention over the unchanged kernel, it does not belong in
-v1.
+minimum that unblocks faithful tooling views -- a registry, validate-on-reopen, and
+an evolution that touches no row -- and nothing that requires growing the kernel. If
+a catalog feature cannot stay a thin reserved-prefix convention over the unchanged
+kernel, it does not belong in v1.
 
 **Crash-test scope (DST).** Modeled: storage faults, torn writes, crash between
 append and fsync. Not modeled: directory-fsync / power-loss-of-directory-entry,

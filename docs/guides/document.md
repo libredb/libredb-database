@@ -38,10 +38,10 @@ field that is `undefined` is left out.
 const logs = doc(db, "logs");
 
 const first = logs.add({ message: "started" }); // { changed: 1, id: "01kb1m04s6..." }
-const second = logs.add({ message: "ready" });
+logs.add({ message: "ready" });
 
 logs.get(first.id); // { message: "started" }
-logs.all().toArray().map((entry) => entry.id === first.id || entry.id === second.id); // [true, true]
+logs.all().toArray().map((entry) => entry.doc.message); // ["started", "ready"]
 ```
 
 - **An id is 26 characters long and sorts behind the earlier ones**, so `all()` returns the documents in the

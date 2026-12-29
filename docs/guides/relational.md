@@ -149,7 +149,6 @@ users.join(orders, "id", "userId").select("users.name", "orders.total").toArray(
 //   { "users.name": "Ada Lovelace", "orders.total": 42 },
 //   { "users.name": "Ada Lovelace", "orders.total": 7 },
 // ]
-
 ```
 
 A `null` joins to nothing, as in SQL.
