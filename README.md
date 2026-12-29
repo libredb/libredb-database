@@ -138,6 +138,9 @@ keep types in step with the runtime, import the explicit `@libredb/libredb/brows
 in-memory vs durable (OPFS) storage, the Web Worker pattern, and React / Vite /
 Next.js / Astro setup — is in [`docs/BROWSER.md`](./docs/BROWSER.md).
 
+The built package is tested in Chromium, Firefox and WebKit, on real OPFS files:
+[what that covers and how to run it](./docs/BROWSER.md#9-what-is-tested-in-real-browsers).
+
 ## Command-line tool
 
 The package ships a `libredb` bin for inspecting and editing `.libredb` files — no code required:
@@ -355,8 +358,7 @@ the recommended home is still test/dev data.
   catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10));
-  the bar for production data ([#58](https://github.com/libredb/libredb-database/issues/58)).
+- **Next:** the bar for production data ([#58](https://github.com/libredb/libredb-database/issues/58)).
 
 ## The LibreDB family
 

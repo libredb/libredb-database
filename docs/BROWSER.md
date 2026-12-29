@@ -64,9 +64,8 @@ the handle's `flush()`, and the OPFS specification does not promise that
 storage layer decides when bytes reach stable media. In practice a committed
 write survives a tab crash, a page reload, and a browser restart; what a sudden
 power cut can lose is browser-and-OS dependent. Treat OPFS durability as "as
-strong as the browser's flush", not as a battery-backed guarantee (verifying
-this per engine is tracked in
-[#10](https://github.com/libredb/libredb-database/issues/10)). Storage may also
+strong as the browser's flush", not as a battery-backed guarantee (the tests in
+real browsers kill the browser, but cannot cut the power: §9). Storage may also
 be evicted under pressure unless you request persistence, and the database has
 size limits well below the browser's quota — both are in §7.
 
@@ -596,6 +595,44 @@ support.
 
 In all of these there is no backend: LibreDB is embedded in the browser, and the
 data never leaves the user's machine unless *you* send it somewhere.
+
+---
+
+## 9. What is tested in real browsers
+
+`bun run e2e` builds the package and runs it as an application does: imported as
+`@libredb/libredb/browser`, in a dedicated Worker, on a real OPFS file. CI does so
+on every pull request, in the three engines that Playwright 1.66.1 brings:
+Chromium 161, Firefox 162 and WebKit 27.2 (December 2026).
+
+Covered in each of them:
+
+- every lens in a Worker on OPFS, and in memory on the main thread;
+- hundreds of commits, and single values of up to 20 MB, read back after a reopen;
+- a torn end that is cut off, and damage in the middle that is refused;
+- `compact()`, and the exclusive handle that stands in for the lock file;
+- a used up quota and a full disk: the commit is taken back, and what was
+  acknowledged before is there after a reopen (§7.4);
+- the browser killed ten times during commits and compactions.
+
+Not covered: Safari itself, because Playwright's WebKit on Linux is Safari's engine
+with a quota and eviction rules of its own; eviction in any browser; and a power cut.
+
+To run it from a checkout:
+
+```sh
+bun install
+bunx playwright install --with-deps   # once; or only one: firefox. On Linux it asks
+                                      # for root, to install the libraries they need
+bun run e2e                           # all three; or: bun run e2e firefox
+```
+
+The full disk needs a small file system of its own. `E2E_SMALL_DISK` names a
+directory on one, and without it that scenario is reported as not run. CI mounts a
+tmpfs of 160 MB for it. Every run prints a seed, and `E2E_SEED` sets it: the
+browser is then killed after the same delays again.
+
+---
 
 See also: [`ARCHITECTURE.md`](../ARCHITECTURE.md) for how the WAL and recovery
 work under the hood, and the [lens guides](./guides/) for the query APIs.

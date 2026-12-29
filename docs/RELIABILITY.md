@@ -148,6 +148,10 @@ flush whether it got to the disk, in part or not at all. Power is lost in each c
 and again in each call of the open that follows. Every call is also made to fail, alone and together
 with those that would clean up after it, and a commit after that has to survive the next power loss.
 
+What a simulation cannot know is how the browsers themselves behave. So `bun run e2e` runs the built
+package on real OPFS files in Chromium, Firefox and WebKit, up to a full quota, a full disk and a
+browser that is killed: see [`BROWSER.md`](./BROWSER.md#9-what-is-tested-in-real-browsers).
+
 ## Running it
 
 The DST suite runs as part of the normal gate:
