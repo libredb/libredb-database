@@ -33,7 +33,8 @@ db.close();
 
 A column type is one of `"string"`, `"number"`, `"boolean"`, or `"object"` (a plain JSON object). A
 `"number"` column accepts only finite numbers — `NaN` and `Infinity` are rejected at insert (JSON
-cannot represent them, so they would round-trip as a schema-violating `null`). The `primaryKey` must
+cannot represent them, so they would round-trip as a schema-violating `null`). Inside an `"object"`
+column they are refused as well, at any depth. The `primaryKey` must
 name a declared `"string"` column — it becomes the kernel key.
 
 ## Validation is strict at insert
@@ -66,8 +67,9 @@ users.delete("2").changed; // 0 (already gone)
 ## Querying — where, select, join
 
 Reads return a chainable `Query` (which is itself a lazy, re-iterable `Result`). `where(predicate)`
-keeps the rows whose top-level fields all equal the predicate's — deep and type-sensitive, just like
-document `find`, so `36` does not match `"36"`. `select(...columns)` projects each row down to the
+takes the same predicates as document `find`: plain values, [operators](./document.md#operators) and
+[paths](./document.md#paths) into an object column. Nothing is converted, so `36` does not match `"36"`.
+`select(...columns)` projects each row down to the
 named columns. They compose in any order:
 
 ```ts
@@ -82,6 +84,29 @@ people.insert({ id: "3", name: "Edsger", team: "ops", active: true });
 
 people.where({ team: "research", active: true }).select("name").toArray();
 // [{ name: "Ada" }]
+
+people.where({ team: { $in: ["ops", "sales"] } }).select("name").toArray();
+// [{ name: "Edsger" }]
+```
+
+`select` and `join` take paths too. The projected row has the value under the text that was asked for:
+
+```ts
+const parcels = table(open(), "parcels", {
+  primaryKey: "id",
+  columns: { id: "string", address: "object" },
+});
+
+parcels.insert({ id: "p1", address: { city: "Ankara" } });
+parcels.insert({ id: "p2", address: { city: "Izmir" } });
+
+parcels.where({ "address.city": "Ankara" }).select("id", "address.city").toArray();
+// [{ id: "p1", "address.city": "Ankara" }]
+
+const depots = table(open(), "depots", { primaryKey: "id", columns: { id: "string", city: "string" } });
+depots.insert({ id: "d1", city: "Izmir" });
+depots.join(parcels, "city", "address.city").select("depots.id", "parcels.id").toArray();
+// [{ "depots.id": "d1", "parcels.id": "p2" }]
 ```
 
 `join(other, leftField, rightField)` is an inner equi-join via nested loop: it pairs each left row

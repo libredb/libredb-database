@@ -81,7 +81,12 @@ test("NaN and the infinities are rejected by number column validation", () => {
   const db = open();
   const t = table(db, "metrics", SCHEMA);
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-    expect(() => t.insert({ id: "m1", n: bad })).toThrow(/expected number/);
+    expect(() => t.insert({ id: "m1", n: bad })).toThrow(
+      expect.objectContaining({
+        code: "INVALID_ARGUMENT",
+        message: `libredb: field "n" is ${bad}, which JSON cannot hold`,
+      }),
+    );
   }
   // Nothing was stored by the rejected inserts.
   expect(t.get("m1")).toBeUndefined();

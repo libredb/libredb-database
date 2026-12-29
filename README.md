@@ -41,7 +41,7 @@ enough to learn how a database actually works, and serious enough to grow into m
   run.
 - **In-memory or durable** — `open()` for tests, `open({ path })` for a crash-safe, WAL-backed,
   fsync-on-commit file.
-- **TypeScript-native** — full types shipped, ESM-only, tree-shakeable, under 6.5 kB min+brotli.
+- **TypeScript-native**: full types shipped, ESM-only, tree-shakeable, under 8.75 kB min+brotli.
 - **Crash recovery you can trust** — 100% line coverage on the core, plus deterministic simulation
   testing that tortures the write-ahead log under a simulated crashing filesystem.
 - **Nothing hidden** — queries are plain in-engine scans, errors surface, and costs are obvious (O(n)
@@ -71,7 +71,7 @@ cache.get("user:1"); // "Ada"
 // 2. Document: a collection of JSON documents under string ids.
 const logs = doc(db, "logs");
 logs.put("l1", { level: "info", message: "started", at: 1 });
-logs.find({ level: "info" }).toArray(); // [{ id: "l1", doc: { ... } }]
+logs.find({ level: "info", at: { $gte: 1 } }).toArray(); // [{ id: "l1", doc: { ... } }]
 
 // 3. Relational: a schema-validated, typed table with where / select / join.
 const users = table(db, "users", {
@@ -337,7 +337,7 @@ the recommended home is still test/dev data.
   the key-value, document, and relational lenses; the self-describing catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** secondary indexes and a richer query surface; more query operators; additional lenses;
+- **Next:** secondary indexes; additional lenses;
   real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
 
 ## The LibreDB family

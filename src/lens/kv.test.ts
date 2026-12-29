@@ -133,6 +133,23 @@ test("keys and values round-trip arbitrary UTF-8 through the lens", () => {
   db.close();
 });
 
+// A TextDecoder takes U+FEFF at the beginning for a byte order mark and drops it, unless it is told not to.
+test.each(["\ufeff", "\ufeff\ufeff", "\ufffe", "\u0000", "\u{1f600}"])(
+  "a text that begins with %j comes back whole",
+  (first) => {
+    const db = open();
+    const store = kv(db);
+    store.set(`${first}key`, `${first}value`);
+    store.set("key", `${first}`);
+    const whole = { key: `${first}key`, value: `${first}value` };
+    expect(store.get(whole.key)).toBe(whole.value);
+    expect(store.get("key")).toBe(first);
+    expect(store.prefix(first).toArray()).toEqual([whole]);
+    expect(store.range(first, `${first}l`).toArray()).toEqual([whole]);
+    db.close();
+  },
+);
+
 test("writes through the lens are durable and survive a reopen", () => {
   const path = tempPath("durable");
   const first = open({ path });

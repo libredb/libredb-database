@@ -106,11 +106,13 @@ app.libredb  175 bytes  format v1
   application that had the file open before something went wrong with it still has
   the data in memory, and a restart loses that. So do not stop it. Copy the file
   elsewhere, and a leftover with it, because `db.compact()` deletes that one. Then let
-  the application call `db.compact()`, which writes a whole file. It refuses with
-  `FAILED` after a commit that failed on the disk: reopen then, which loses nothing
-  acknowledged unless the file is damaged as well. It also refuses when another file
-  has taken the place of the one it has open: the running application then holds the
-  only copy, so read it out there before it ends.
+  the application call `db.compact()`, which writes a whole file. An application on
+  0.2.x has no `compact()`: let it read its data in a `transact()` and write it into a
+  new file before it ends. Both refuse with `FAILED` after a commit that failed on the
+  disk: reopen then, which loses nothing acknowledged unless the file is damaged as
+  well. `compact()` also refuses when another file has taken the place of the one it
+  has open: the running application then holds the only copy, so read it out there
+  before it ends.
 - **leftover**: only there when a compaction was cut short, or is running. Its file
   may be the last whole copy when something is wrong with the database, or was: an open
   that cuts a damaged end off leaves a file that reads `ok` and has fewer commits.

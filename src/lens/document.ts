@@ -12,8 +12,9 @@
  * phases that follow.
  */
 import { result, type Result, type WriteResult } from "./types.ts";
+import { matcher, type Predicate } from "../query/match.ts";
 import { prefixRange } from "../query/range.ts";
-import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument } from "./catalog.ts";
+import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument, textFrom } from "./catalog.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
 
@@ -50,7 +51,19 @@ const fromUtf8 = new TextDecoder();
 
 /** Serialize a document to UTF-8 JSON bytes — the form the kernel stores. */
 export function encodeDoc(doc: Doc): Uint8Array {
-  return utf8.encode(JSON.stringify(doc));
+  // undefined for undefined, a function and a symbol, whatever the types say
+  const json = JSON.stringify(doc) as string | undefined;
+  if (json?.[0] !== "{") throw new LibreDbError("INVALID_ARGUMENT", "a document must be a JSON object");
+  // JSON writes null for NaN and the infinities, and nobody would notice.
+  if (json.includes("null")) JSON.stringify(doc, refuseWhatIsNoNumber);
+  return utf8.encode(json);
+}
+
+/** A replacer that changes nothing. JSON.stringify calls it with each field, at any
+ * depth and after `toJSON()`, and with the index as the field in a list. */
+function refuseWhatIsNoNumber(field: string, value: unknown): unknown {
+  if (typeof value !== "number" || Number.isFinite(value)) return value;
+  throw new LibreDbError("INVALID_ARGUMENT", `field ${JSON.stringify(field)} is ${value}, which JSON cannot hold`);
 }
 
 /**
@@ -58,75 +71,12 @@ export function encodeDoc(doc: Doc): Uint8Array {
  * bytes produced by it round-trip with full fidelity (numbers stay numbers,
  * nested objects and unicode survive), which the document lens relies on for
  * type-sensitive field matching.
+ *
+ * Unlike a key ({@link textFrom}), a document may begin with a byte order mark, which
+ * is no part of its JSON: the text of a file, written through kv, can have one.
  */
 export function decodeDoc(bytes: Uint8Array): Doc {
   return JSON.parse(fromUtf8.decode(bytes)) as Doc;
-}
-
-/**
- * Deep structural equality over {@link JsonValue}. This is what document
- * matching compares with, so it must be the JSON notion of "same value", not
- * reference identity and not `JSON.stringify` (which is sensitive to object key
- * order and so would call two equal objects unequal).
- *
- * - Primitives (string/number/boolean/null) compare by `===`, which is
- *   type-sensitive on purpose: `1` is not `"1"` and `true` is not `"true"`.
- * - Arrays are equal element-wise, in order (order is part of an array's value).
- * - Objects are equal when they have the same set of keys and every value is
- *   deeply equal; key *order* is irrelevant.
- *
- * The arguments are `JsonValue | undefined` so a missing field (`doc[key]` with
- * no such key) is handled directly: it is `undefined`, which equals nothing a
- * predicate can hold (predicate values are always defined {@link JsonValue}).
- */
-function deepEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
-  if (a === b) return true; // same primitive, same reference, or both undefined
-  if (a === null || b === null) return false; // one is null but not the other (=== caught both)
-  if (typeof a !== "object" || typeof b !== "object") return false; // unequal primitives/undefined
-  const aIsArray = Array.isArray(a);
-  if (aIsArray !== Array.isArray(b)) return false; // an array is never equal to a plain object
-  if (aIsArray) {
-    const bArr = b as JsonValue[];
-    if (a.length !== bArr.length) return false;
-    return a.every((item, i) => deepEqual(item, bArr[i]));
-  }
-  const aObj = a as { [key: string]: JsonValue };
-  const bObj = b as { [key: string]: JsonValue };
-  const aKeys = Object.keys(aObj);
-  if (aKeys.length !== Object.keys(bObj).length) return false;
-  return aKeys.every((key) => Object.prototype.hasOwnProperty.call(bObj, key) && deepEqual(aObj[key], bObj[key]));
-}
-
-/**
- * Whether `document` satisfies `predicate`: every top-level field named in the
- * predicate is present on the document and deeply equal to the predicate's value
- * (DESIGN.md section 6.1). Multiple fields are an implicit AND. An empty
- * predicate names no fields and so matches every document.
- *
- * Exported so the relational lens's `where` can reuse the exact same matching
- * semantics over rows (a row is a Doc), instead of re-deriving a second matcher.
- */
-export function matches(document: Doc, predicate: Doc): boolean {
-  return Object.keys(predicate).every((key) => deepEqual(document[key], predicate[key]));
-}
-
-/**
- * Reject a predicate carrying an explicit `undefined` field value. `undefined`
- * is not a {@link JsonValue} — no stored document can hold it — but an untyped
- * JS caller passing `{ status: maybeUndefined }` would otherwise match every
- * document MISSING the field (deepEqual's undefined === undefined), silently
- * inverting the query's meaning. Validated eagerly at find()/where() call time,
- * so the mistake surfaces even against an empty collection.
- */
-export function assertDefinedPredicate(predicate: Doc): void {
-  for (const key of Object.keys(predicate)) {
-    if (predicate[key] === undefined) {
-      throw new LibreDbError(
-        "INVALID_ARGUMENT",
-        `predicate field ${JSON.stringify(key)} is undefined — not a JSON value; omit the field to not filter by it`,
-      );
-    }
-  }
 }
 
 /**
@@ -152,7 +102,7 @@ function keyOf(collection: string, id: string): Uint8Array {
  */
 export interface DocCollection {
   /** Store `document` under `id`, overwriting any existing document at that id.
-   * Always reports one changed entry. */
+   * Always reports one changed entry. Refuses what JSON does not write as an object. */
   put(id: string, document: Doc): WriteResult;
   /** The document stored at `id`, decoded, or `undefined` if none is set. */
   get(id: string): Doc | undefined;
@@ -166,16 +116,18 @@ export interface DocCollection {
    * `<collection>:` prefix is a byte boundary, so a sibling whose name shares a
    * prefix (`users` vs `users2`) is never included. */
   all(): Result<DocEntry>;
-  /** Every document whose top-level fields match `predicate` by deep
-   * (structural) equality; multiple fields are an implicit AND, and an empty
-   * predicate matches everything (so `find({})` equals `all()`). Returns the
-   * same lazy, re-iterable {@link Result} as `all`, scoped to this collection.
+  /** Every document that `predicate` accepts: for each field or path it names, a
+   * value to be deeply equal to, or operators ({@link Predicate}). Multiple fields
+   * are an implicit AND, and an empty predicate matches everything (so `find({})`
+   * equals `all()`). Returns the same lazy, re-iterable {@link Result} as `all`,
+   * scoped to this collection. A predicate that cannot be asked throws here, not at
+   * the first row, and changing it afterwards does not change the result.
    *
    * Cost: O(n) in the collection size. `find` is a full collection scan with an
    * in-engine predicate — there are no secondary indexes (DESIGN.md section 6.1,
    * a deliberate v1 omission). Every document is decoded and tested on each
    * pass. */
-  find(predicate: Doc): Result<DocEntry>;
+  find(predicate: Predicate): Result<DocEntry>;
 }
 
 /**
@@ -250,7 +202,7 @@ export function collectionHandle(
           const document = decodeDoc(entry.value);
           if (keep(document)) {
             rows.push({
-              id: fromUtf8.decode(entry.key).slice(prefix.length),
+              id: textFrom(entry.key).slice(prefix.length),
               doc: document,
             });
           }
@@ -264,6 +216,7 @@ export function collectionHandle(
       // An id with a lone surrogate cannot round-trip through the UTF-8 key
       // encoding — two distinct malformed ids would silently share one key.
       assertWellFormedText(id, "document id");
+      const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
       store.transact((tx) => {
         ensure?.((key) => tx.get(key));
         // Register this collection in the catalog on its first write (DESIGN.md
@@ -272,7 +225,7 @@ export function collectionHandle(
         // also reach here, but recordDocument is write-if-absent and the
         // relational entry already exists, so it never downgrades that entry.
         recordDocument(tx, collection);
-        tx.set(keyOf(collection, id), encodeDoc(document));
+        tx.set(keyOf(collection, id), bytes);
       });
       return { changed: 1 };
     },
@@ -305,10 +258,10 @@ export function collectionHandle(
       return scan(() => true);
     },
     find(predicate) {
-      // Validated eagerly, so `{ field: undefined }` fails at the call site
-      // instead of silently matching documents that LACK the field.
-      assertDefinedPredicate(predicate);
-      return scan((document) => matches(document, predicate));
+      // Checked and copied here, outside the lazy scan, so a mistake fails at the
+      // call site and not at the first row.
+      const accepts = matcher(predicate);
+      return scan(accepts);
     },
   };
 }

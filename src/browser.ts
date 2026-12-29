@@ -59,6 +59,7 @@ import {
   type CatalogRegistry as LensCatalogRegistry,
 } from "./lens/catalog.ts";
 import type { Result as LensResult, WriteResult as LensWriteResult } from "./lens/types.ts";
+import type { Operators as MatchOperators, Predicate as MatchPredicate } from "./query/match.ts";
 
 /** The LibreDB package version. Kept in sync with package.json. */
 export const version: string = packageVersion;
@@ -140,6 +141,10 @@ export type Doc = LensDoc;
 export type DocEntry = LensDocEntry;
 /** Any value JSON can represent — the universe document fields live in. */
 export type JsonValue = LensJsonValue;
+/** What `find()` and `where()` take: a value or operators for each field or path. */
+export type Predicate = MatchPredicate;
+/** The operators of a predicate: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`. */
+export type Operators = MatchOperators;
 
 /** The relational lens: schema-validated tables with where/select/join. */
 export const table: typeof tableLens = tableLens;

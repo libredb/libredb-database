@@ -549,15 +549,20 @@ key. The lens adds a JSON codec and by-id CRUD, plus two scans:
 - `all()` -- every document in the collection, via a prefix scan over
   `<collection>:`. The colon is a sound byte boundary, so a sibling collection
   like `users2` never leaks into `users`.
-- `find(predicate)` -- documents whose top-level fields match the predicate by
-  **deep structural equality** (type-sensitive: `1` is not `"1"`). This is an
-  **O(n) full scan with an in-engine predicate** -- there are no secondary indexes
-  in v1.
+- `find(predicate)` -- documents whose fields all match the predicate: a value by
+  **deep structural equality** (type-sensitive: `1` is not `"1"`), or operators such
+  as `{ $gte: 18, $lt: 65 }`. A field can be a path into nested objects,
+  `address.city`. What a predicate means is decided in one place, `query/match.ts`,
+  for every lens. This is an **O(n) full scan with an in-engine predicate** -- there
+  are no secondary indexes in v1.
 
 ```ts
 const people = doc(open({ path: "data.libredb" }), "people");
 people.put("1", { name: "Ada", team: "research", active: true });
+people.put("2", { name: "Grace", age: 45, address: { city: "Arlington" } });
 people.find({ team: "research" }).toArray();
+people.find({ age: { $gte: 18, $lt: 65 } }).toArray();
+people.find({ "address.city": "Arlington" }).toArray();
 ```
 
 ### relational -- the reach lens
@@ -584,8 +589,9 @@ What it *adds* over the document lens is the **schema**:
 On top of that it offers a small chainable query surface, all evaluated in-engine
 over materialized rows:
 
-- `where(predicate)` -- field-equality filter (reuses the document lens's matcher).
-- `select(...columns)` -- column projection.
+- `where(predicate)` -- the predicates of the document lens's `find`, through the same
+  matcher.
+- `select(...columns)` -- projection to columns, or to paths into an object column.
 - `join(other, leftField, rightField)` -- inner equi-join by **nested loop**,
   O(n*m), producing rows with columns qualified as `table.column`.
 
@@ -786,12 +792,14 @@ protecting.
 These are features deliberately left out of v1. They are grouped by where they
 would live, and each group has a single governing reason.
 
-**Document lens.** Omitted: secondary indexes, nested / dot-path field queries
-(`a.b.c`), query operators (`$gt`, `$in`, ...), and auto-generated ids.
+**Document lens.** Omitted: secondary indexes, auto-generated ids, the operators
+`$nin`, `$exists`, `$or`, `$not` and `$regex`, and paths that step into an array.
 *Why:* the v1 promise is "real document querying, honestly minimal" -- a full
-scan with an in-engine equality predicate. Each operator or index is real value,
-but also real surface area; they are deferred so the lens stays small enough to
-read, not because they are unwanted.
+scan with an in-engine predicate. An index is real value, but also real surface
+area. The operators left out can be said with the seven there are, with two
+queries, or with a line of JavaScript over the rows, and a regular expression is no
+JSON. A step into an array would give one syntax two meanings: an index, or any
+element.
 
 **Relational lens.** Omitted: SQL (text, lexer, planner), secondary indexes,
 outer / non-equi joins, foreign keys, unique constraints, nullable / optional
@@ -877,6 +885,7 @@ by staying small and correct, not by absorbing every feature.
 | `core.ts`             | kernel       | ordered KV, transactions, WAL, recovery, IO seam     |
 | `adapter/store.ts`    | edge         | the narrow `transact` port a lens depends on         |
 | `query/range.ts`      | edge         | byte-correct prefix-range computation                |
+| `query/match.ts`      | edge         | what a predicate means: paths, equality, order, operators |
 | `lens/types.ts`       | edge         | shared `Result` / `WriteResult` envelope             |
 | `lens/kv.ts`          | lens         | string-keyed ordered map (proof lens)                |
 | `lens/document.ts`    | lens         | JSON documents, by-id CRUD, scan and find            |
