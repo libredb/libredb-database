@@ -41,7 +41,7 @@ enough to learn how a database actually works, and serious enough to grow into m
   run.
 - **In-memory or durable** — `open()` for tests, `open({ path })` for a crash-safe, WAL-backed,
   fsync-on-commit file.
-- **TypeScript-native**: full types shipped, ESM-only, tree-shakeable, under 8.75 kB min+brotli.
+- **TypeScript-native**: full types shipped, ESM-only, tree-shakeable, under 9 kB min+brotli.
 - **Crash recovery you can trust** — 100% line coverage on the core, plus deterministic simulation
   testing that tortures the write-ahead log under a simulated crashing filesystem.
 - **Nothing hidden**: queries are plain in-engine code, errors surface, and costs are obvious (O(n)
@@ -355,8 +355,8 @@ the recommended home is still test/dev data.
   catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** additional lenses;
-  real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
+- **Next:** real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10));
+  the bar for production data ([#58](https://github.com/libredb/libredb-database/issues/58)).
 
 ## The LibreDB family
 

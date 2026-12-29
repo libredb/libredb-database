@@ -102,13 +102,13 @@ The document lens is the differentiator milestone. Locked decisions:
 
 - **Document** = a JSON-serializable object, stored as UTF-8 JSON bytes (the value) in the kernel. What JSON does not write as an object is refused, and so is a number it would turn into `null` (NaN and the infinities, #119). The lens is the JSON-ergonomic face over the byte kernel, exactly as `kv` is the string face.
 - **Identity & storage** = an explicit string `id` per document; the kernel key is `<collection>:<id>` (UTF-8). A `doc(db, "<collection>")` handle scopes one collection. A collection scan is a prefix scan of `<collection>:` over the ordered-KV core (reuses `query/range`'s `prefixRange`).
-- **API** = `put(id, obj)`, `get(id)`, `delete(id)`, `all()`, and `find(predicate)`. `find` matches **by the matcher of `query/match.ts`**: for each field or path a value, compared by deep (structural) equality, or operators; multiple fields are an implicit AND. Reads return a lazy, re-iterable `Result<{ id, doc }>`; writes return `WriteResult { changed }`. No unified query language: only the shared envelope from `lens/types.ts` is reused.
+- **API** = `put(id, obj)`, `add(obj)`, `get(id)`, `delete(id)`, `all()`, and `find(predicate)`. `find` matches **by the matcher of `query/match.ts`**: for each field or path a value, compared by deep (structural) equality, or operators; multiple fields are an implicit AND. Reads return a lazy, re-iterable `Result<{ id, doc }>`; writes return `WriteResult { changed }`. No unified query language: only the shared envelope from `lens/types.ts` is reused.
 - **Querying** = `find` is a full collection scan with the matcher of `query/match.ts` as its in-engine predicate, unless an index answers it (#52, below). A scan is O(n) per query, by design and documented. This is the honest minimal that still delivers real document querying (the anti-MongoDB story).
 - **Collection isolation (correctness, not nicety)** = a `<collection>:` prefix scan must select exactly that collection's documents and nothing from a collection whose name shares a prefix (e.g. `users` vs `users2`). The prefix upper bound is computed on raw bytes — the same soundness rule `query/range` already enforces.
 - **Atomicity** = each operation auto-commits in its own kernel transaction (a file-backed write is fsync'd before returning); multi-document atomicity is a conscious omission: drop to the kernel's `transact`, with the lens inside it, `doc({ transact: (run) => run(tx), within: db }, name)`.
-- **Honest deferrals (later, not v1):** auto-generated ids.
 - **Resolved 2026-12-29 (#53):** operators and dot paths. An operator object, not a query language: seven operators, plain JSON, nothing converted, an unknown one is an error. The one definition is `src/query/match.ts`. Left out: `$nin`, `$exists`, `$or`, `$not`, `$regex`, and steps into arrays.
 - **Resolved 2026-12-29 (#52):** secondary indexes, as recorded in the issue on 2026-07-09, in `src/lens/index-store.ts`. Equality on one field, no planner. Two things differ from the record: the backfill is one transaction, and an index is compared with its documents before its first answer after an open, because a writer that knows nothing of indexes leaves them behind. Left out: range and composite indexes.
+- **Resolved 2026-12-29 (#56):** generated ids, `add(obj)`, which returns `{ changed, id }`. Ids are keys, so they sort: 48 bits of time and 80 random bits as in a ULID, written with the 26 digits `0-9a-v`, each larger than the last one of the process. So `all()` is in the order of insertion, where random UUIDs would scatter. A generator can be injected, `doc(db, name, { newId })`. `add` never overwrites and never tries a second id: a taken one is `NOT_UNIQUE`.
 - The kernel is **unchanged**; the lens is `lens/document.ts` reusing `lens/types.ts`, `adapter/store.ts`, and `query/`.
 
 ## 6.2 Relational lens — v1 locked design (ratified 2026-06-24)
@@ -244,6 +244,14 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   and it needs the handle closed); swapping the file inside the kernel (the platform's limits belong in
   its adapter); and holding the new log in memory (as much again as the live data, on the devices that
   have the least).
+- **A fourth lens. (RESOLVED 2026-12-30: none for now, #61.)** The candidates were time series, graph, queue and
+  search. The three lenses got indexes, operators, nullable columns, order and generated ids instead. What the
+  candidates need, ordered keys and atomic transactions, is there for an application today. The question opens
+  again with a job that the three cannot do.
+- **Group commit. (RESOLVED 2026-12-30: no, #62.)** It lets several commits share one fsync. LibreDB is
+  synchronous: a commit returns after its own fsync, so two never wait for the same one. All that a mode could do is
+  report a commit before it is on disk. A program that wants one fsync for many writes puts them into one
+  `transact()`.
 
 ## 8. Lineage of the idea
 
