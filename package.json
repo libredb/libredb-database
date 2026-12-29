@@ -55,11 +55,12 @@
     "node": ">=22"
   },
   "scripts": {
-    "typecheck": "bun scripts/check-bun-version.ts && bun check --no-script --incremental false",
-    "format": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config --check src",
-    "format:fix": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config src",
+    "typecheck": "bun scripts/check-bun-version.ts && bun check --no-script --incremental false && bun check --no-script --incremental false -p e2e",
+    "format": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config --check src e2e",
+    "format:fix": "bun scripts/check-bun-version.ts && bun fmt --no-script --no-config src e2e",
     "lint": "bun scripts/check-bun-version.ts && bun lint --no-script && bun lint --no-script -c .oxlintrc.type-aware.json",
     "test": "bun test --coverage",
+    "e2e": "bun run build && bun e2e/run.ts",
     "build": "tsc --project tsconfig.build.json",
     "compile": "bun build --compile src/cli/main.ts --outfile libredb",
     "size": "size-limit",
@@ -86,6 +87,7 @@
     "@size-limit/preset-small-lib": "^14.3.0",
     "@types/bun": "latest",
     "knip": "^6.59.0",
+    "playwright": "1.66.1",
     "publint": "^0.3.25",
     "secretlint": "15.4.0",
     "size-limit": "^14.3.0",
