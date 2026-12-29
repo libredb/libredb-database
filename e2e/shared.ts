@@ -101,6 +101,11 @@ export const everyLens = (db: Database): void => {
   same(notes.createIndex("author.name"), { changed: 2 }, "createIndex");
   same(notes.find({ "author.name": "Grace" }).toArray(), second, "doc find through the index");
 
+  // The ids are made of the clock and the random bytes of this engine.
+  const log = doc(db, "log");
+  const added = ["one", "two", "three"].map((text) => ({ id: log.add({ text }).id, doc: { text } }));
+  same(log.all().toArray(), added, "doc add keeps the order");
+
   const schema = { primaryKey: "id", columns: { id: "string", name: "string", age: "number" } } as const;
   const people = table(db, "people", schema);
   people.insert({ id: "p1", name: "Ada", age: 36 });
@@ -127,6 +132,7 @@ export const everyLens = (db: Database): void => {
     { field: "nick", unique: false },
   ];
   const kinds = [
+    ["log", { kind: "document" }],
     ["notes", { kind: "document", indexes: [{ field: "author.name", unique: false }] }],
     ["people", { kind: "relational", schema: grown, indexes: inPeople }],
   ];
