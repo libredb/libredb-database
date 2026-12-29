@@ -194,6 +194,12 @@ export function writeEntry(tx: Transaction, name: string, entry: CatalogEntry): 
   tx.set(catalogKey(name), utf8.encode(JSON.stringify(entry)));
 }
 
+/** The type `schema` declares for `column`, or undefined if it declares none: a column
+ * may be called `toString`, and what every object inherits is no column. */
+export function typeIn(schema: TableSchema, column: string): string | undefined {
+  return Object.hasOwn(schema.columns, column) ? schema.columns[column] : undefined;
+}
+
 /** Whether two table schemas are equal by structure: same primary key and the
  * same columns mapped to the same types. Declared column ORDER is irrelevant
  * (the comparison is over the key set), so reopening with the same schema
@@ -205,7 +211,7 @@ function schemasEqual(a: TableSchema, b: TableSchema): boolean {
   return (
     a.primaryKey === b.primaryKey &&
     aColumns.length === bColumns.length &&
-    aColumns.every((column) => a.columns[column] === b.columns[column])
+    aColumns.every((column) => typeIn(a, column) === typeIn(b, column))
   );
 }
 

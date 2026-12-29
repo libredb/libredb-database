@@ -631,6 +631,39 @@ describe("table()", () => {
   });
 });
 
+describe("an index on a nullable column", () => {
+  const schema: TableSchema = { primaryKey: "id", columns: { id: "string", nick: "string?", m: "object?" } };
+
+  test("knows that a row without the column has null there", () => {
+    const { store, documents } = counting(open());
+    const t = table(store, "c", schema);
+    t.insert({ id: "1" });
+    t.insert({ id: "2", nick: "a" });
+    t.insert({ id: "3", nick: null });
+    expect(t.createIndex("nick", { unique: true })).toEqual({ changed: 3 });
+    t.insert({ id: "4" });
+    t.where({ nick: null }).toArray();
+    documents();
+    for (const asked of [{ nick: null }, { nick: { $eq: null } }]) {
+      expect(t.where(asked).select("id").toArray()).toEqual([{ id: "1" }, { id: "3" }, { id: "4" }]);
+    }
+    expect(documents()).toBe(0);
+    expect(refusal(() => t.insert({ id: "5", nick: "a" }))).toStartWith("NOT_UNIQUE");
+    t.insert({ id: "1", nick: "b" });
+    t.delete("4");
+    expect(entries(store)).toEqual(['c:nick:3:"a":2', 'c:nick:3:"b":1', "c:nick:4:null:3"]);
+  });
+
+  test("a nullable object column is one with paths, and no column to index", () => {
+    const t = table(open(), "c", schema);
+    t.insert({ id: "1" });
+    t.insert({ id: "2", m: { city: "Izmir" } });
+    expect(t.createIndex("m.city")).toEqual({ changed: 1 });
+    expect(t.where({ "m.city": "Izmir" }).select("id").toArray()).toEqual([{ id: "2" }]);
+    expect(refusal(() => t.createIndex("m"))).toStartWith('INVALID_ARGUMENT: libredb: "m" cannot be indexed');
+  });
+});
+
 // --- 12a. a transaction of the caller, who catches what a write throws ---
 
 test.each([

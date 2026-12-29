@@ -193,11 +193,13 @@ export function doc(store: Store, collection: string): DocCollection {
  * The collection builder behind {@link doc} and the relational lens: a table IS this
  * handle plus schema validation. `guard` sees what the catalog says of the collection
  * at the start of every operation, and throws if the handle is not the one for it.
+ * `complete` makes what is stored into what a reader gets.
  */
 export function collectionHandle(
   store: Store,
   collection: string,
   guard?: (entry: CatalogEntry | undefined) => void,
+  complete: (document: Doc) => Doc = (document) => document,
 ): DocCollection {
   // The byte range covering every `<collection>:` key. prefixRange computes the
   // [start, end) bound on raw bytes so it agrees with the kernel's order, which
@@ -215,16 +217,18 @@ export function collectionHandle(
       return body(tx, entry?.indexes ?? [], entry);
     });
 
+  const decode = (bytes: Uint8Array): Doc => complete(decodeDoc(bytes));
+
   /** The collection's documents in id (byte) order. */
   function* rows(tx: Transaction): Iterable<DocEntry> {
     for (const { key, value } of tx.getRange(start, end)) {
-      yield { id: textFrom(key).slice(prefix.length), doc: decodeDoc(value) };
+      yield { id: textFrom(key).slice(prefix.length), doc: decode(value) };
     }
   }
 
   const read = (tx: Transaction, id: string): Doc | undefined => {
     const bytes = tx.get(keyOf(collection, id));
-    return bytes === undefined ? undefined : decodeDoc(bytes);
+    return bytes === undefined ? undefined : decode(bytes);
   };
 
   // Rows are materialized inside the transaction because the kernel's getRange is
@@ -244,7 +248,7 @@ export function collectionHandle(
       run((tx, indexes, entry) => {
         // Read once for all indexes, and not at all without one. A stored document that
         // cannot be read stops the write here.
-        const [before, after] = indexes.length > 0 ? [read(tx, id), decodeDoc(bytes)] : [];
+        const [before, after] = indexes.length > 0 ? [read(tx, id), decode(bytes)] : [];
         for (const index of indexes) {
           // A plain index can be wrong here and is only not made worse. A unique one
           // would let a duplicate through.

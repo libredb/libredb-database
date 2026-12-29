@@ -48,7 +48,7 @@ users.insert({ id: "3", name: "Edsger", age: "old", active: true });
 // throws: column "age" expected number, got string
 
 users.insert({ id: "3", name: "Edsger", age: 40, active: true, role: "ops" });
-// throws: unknown column "role" (not declared in the table schema)
+// throws: unknown column "role" (not declared in the schema of this handle)
 ```
 
 ## Writes report what they changed
