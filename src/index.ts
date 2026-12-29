@@ -60,7 +60,7 @@ export type { DocCollection, Doc, DocEntry, JsonValue } from "./lens/document.ts
 export type { Operators, Predicate } from "./query/match.ts";
 
 export { table } from "./lens/relational.ts";
-export type { Table, TableSchema, Row, ColumnType, Query } from "./lens/relational.ts";
+export type { Table, TableOptions, TableSchema, Row, ColumnType, Query } from "./lens/relational.ts";
 
 export { catalog, isReservedKey, CATALOG_PREFIX, RESERVED_MARKER } from "./lens/catalog.ts";
 export type { CatalogEntry, CatalogRegistry, IndexDefinition } from "./lens/catalog.ts";

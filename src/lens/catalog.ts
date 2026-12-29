@@ -200,12 +200,39 @@ export function typeIn(schema: TableSchema, column: string): string | undefined 
   return Object.hasOwn(schema.columns, column) ? schema.columns[column] : undefined;
 }
 
+/**
+ * Throw unless a table can go from the schema `from` to `to` with every row it has: the
+ * same primary key, every column still there with its type or that type made nullable,
+ * and only nullable columns added. What has no such type, from JavaScript, is refused
+ * too: a column can never be taken back.
+ */
+function assertEvolves(name: string, from: TableSchema, to: TableSchema): void {
+  const refuse = (what: string): never => {
+    throw new LibreDbError(
+      "INVALID_ARGUMENT",
+      `table ${JSON.stringify(name)} cannot evolve: ${what}; ` +
+        `possible are a new nullable column ("string?") and a column that becomes nullable`,
+    );
+  };
+  if (from.primaryKey !== to.primaryKey) refuse(`its primary key is ${JSON.stringify(from.primaryKey)}`);
+  for (const column of Object.keys({ ...from.columns, ...to.columns })) {
+    const before = typeIn(from, column);
+    const after = typeIn(to, column);
+    if (after !== undefined) {
+      if (after === before) continue;
+      const isNullable = /^(string|number|boolean|object)\?$/.test(after);
+      if (isNullable && (before === undefined || after === `${before}?`)) continue;
+    }
+    refuse(`column ${JSON.stringify(column)} is ${before ?? "not declared"} so far and ${after ?? "not declared"} now`);
+  }
+}
+
 /** Whether two table schemas are equal by structure: same primary key and the
  * same columns mapped to the same types. Declared column ORDER is irrelevant
  * (the comparison is over the key set), so reopening with the same schema
  * written differently still validates. Specialized to the schema shape on
  * purpose — the catalog has no arbitrary-JSON entries to compare. */
-function schemasEqual(a: TableSchema, b: TableSchema): boolean {
+export function schemasEqual(a: TableSchema, b: TableSchema): boolean {
   const aColumns = Object.keys(a.columns);
   const bColumns = Object.keys(b.columns);
   return (
@@ -216,10 +243,12 @@ function schemasEqual(a: TableSchema, b: TableSchema): boolean {
 }
 
 /**
- * Record a relational table's schema in the catalog on first creation, or — if
- * the namespace is already cataloged — validate that the passed schema equals
- * the persisted one, throwing on mismatch (DESIGN.md section 6.3: no schema
- * migration in v1). Called by {@link table} when a handle is built.
+ * Record a relational table's schema in the catalog on first creation. If the
+ * namespace is already cataloged, the passed schema has to equal the persisted one, or,
+ * with `evolve`, to be one that the table can evolve to, which is then recorded
+ * (DESIGN.md section 6.3). `evolve` is called in front of that write, so that whatever
+ * it takes back is taken back even if the transaction ends right behind the write.
+ * Called by {@link table} when a handle is built.
  *
  * The read and the conditional write run in ONE kernel transaction, so the
  * check-then-record is atomic and, on a file-backed database, the entry is
@@ -227,7 +256,7 @@ function schemasEqual(a: TableSchema, b: TableSchema): boolean {
  * value is JSON of a {@link CatalogEntry} — an ordinary KV value under the
  * reserved key, so the kv lens (the raw layer) can also read it.
  */
-export function recordRelational(store: Store, name: string, schema: TableSchema): void {
+export function recordRelational(store: Store, name: string, schema: TableSchema, evolve?: () => void): void {
   store.transact((tx) => {
     const persisted = entryAt(tx, name);
     if (persisted === undefined) {
@@ -240,12 +269,24 @@ export function recordRelational(store: Store, name: string, schema: TableSchema
         `${JSON.stringify(name)} is a ${persisted.kind} namespace; use its own lens instead of table()`,
       );
     }
-    if (persisted.schema === undefined || !schemasEqual(persisted.schema, schema)) {
-      throw new Error(
-        `libredb: table ${JSON.stringify(name)} was reopened with a schema that does not match ` +
-          `the persisted catalog entry; v1 does not support schema migration`,
+    if (persisted.schema === undefined) {
+      throw new LibreDbError(
+        "INVALID_ARGUMENT",
+        `the catalog entry of table ${JSON.stringify(name)} has no schema, so there is none to compare with: ` +
+          `something has written to the catalog past the lenses (kv, transact())`,
       );
     }
+    if (schemasEqual(persisted.schema, schema)) return;
+    if (evolve === undefined) {
+      throw new LibreDbError(
+        "INVALID_ARGUMENT",
+        `table ${JSON.stringify(name)} was reopened with a schema that does not match the persisted one; ` +
+          `add nullable columns or make columns nullable with table(db, name, schema, { evolve: true })`,
+      );
+    }
+    assertEvolves(name, persisted.schema, schema);
+    evolve();
+    writeEntry(tx, name, { ...persisted, schema });
   });
 }
 

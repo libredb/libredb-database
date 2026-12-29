@@ -25,7 +25,8 @@
  * kernel is unchanged.
  */
 import { collectionHandle, type Doc, type DocEntry, type JsonValue } from "./document.ts";
-import { assertUserName, recordRelational, typeIn } from "./catalog.ts";
+import { assertUserName, type CatalogEntry, entryAt, recordRelational, schemasEqual, typeIn } from "./catalog.ts";
+import { distrust } from "./index-store.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
@@ -301,16 +302,29 @@ export interface Table {
   dropIndex(column: string): WriteResult;
 }
 
+/** How {@link table} treats a schema that is not the persisted one. */
+export interface TableOptions {
+  /** Change the persisted schema to the given one, if every row fits it as it is: new
+   * columns must be nullable, and a column may become nullable. No row is rewritten.
+   * Without it, or with any other difference, `table()` throws. */
+  readonly evolve?: boolean;
+}
+
 /**
  * Build a {@link Table} handle for `name` with `schema` over a {@link Store}
  * (the kernel's `Database` satisfies it). The schema is validated immediately:
  * the `primaryKey` must name a declared column whose type is `"string"`, since
- * the primary key becomes the string kernel key.
+ * the primary key becomes the string kernel key. The handle is good for this schema: it
+ * throws at every operation once the table has another one.
  */
-export function table(store: Store, name: string, schema: TableSchema): Table {
+export function table(store: Store, name: string, declared: TableSchema, { evolve = false }: TableOptions = {}): Table {
   // A table name may not intrude on the reserved catalog namespace (DESIGN.md
   // section 6.3) — reject it before validating the schema or deriving any key.
   assertUserName(name);
+
+  // A copy: the caller may change the object, and pass it again to evolve the table. This
+  // handle would then take the new schema for its own, and know nothing of its columns.
+  const schema = { ...declared, columns: { ...declared.columns } };
 
   const pkType = typeIn(schema, schema.primaryKey);
   if (pkType === undefined) {
@@ -321,12 +335,33 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
   }
 
   // Record this table's schema in the catalog (DESIGN.md section 6.3) so a tool
-  // opening the file cold can show a faithful relational view, or — if the name
-  // is already cataloged — validate the schema matches the persisted one (no
-  // migration in v1). Runs after the schema is structurally valid, so a broken
-  // schema never reaches the catalog. The kernel stays unchanged: this is just a
-  // KV write under the reserved prefix.
-  recordRelational(store, name, schema);
+  // opening the file cold can show a faithful relational view, or, if the name is
+  // already cataloged, hold the schema against the persisted one. Runs after the schema
+  // is structurally valid, so a broken schema never reaches the catalog. The kernel
+  // stays unchanged: this is just a KV write under the reserved prefix.
+  //
+  // A new column can take over a name that was a path into an object column until now,
+  // `meta.city`, and then an index on the path has to be compared again.
+  recordRelational(store, name, schema, evolve ? () => distrust(name) : undefined);
+
+  // A handle knows one schema. Under another one it would refuse good rows, or store
+  // and index rows without the columns it has not heard of.
+  const guard = (entry: CatalogEntry | undefined): void => {
+    const quoted = JSON.stringify(name);
+    if (entry?.schema === undefined) {
+      throw new LibreDbError(
+        "INVALID_ARGUMENT",
+        `the catalog has no schema for table ${quoted} any more; call table() again`,
+      );
+    }
+    if (!schemasEqual(entry.schema, schema)) {
+      throw new LibreDbError(
+        "INVALID_ARGUMENT",
+        `table ${quoted} has another schema than this handle by now; ` +
+          `call table() again with that one, catalog(db).get(${quoted}).schema`,
+      );
+    }
+  };
 
   // A table is a schema-validated document collection: rows are stored, read,
   // deleted, and scanned through the document lens at `<table>:<pk>`. This is
@@ -339,7 +374,7 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
   // A nullable column that a row does not have, because it was left out or is younger
   // than the row, is null for every reader, and an index is a reader.
   const nullable = Object.keys(schema.columns).filter((column) => typeIn(schema, column)?.endsWith("?"));
-  const rows = collectionHandle(store, name, undefined, (row) => {
+  const rows = collectionHandle(store, name, guard, (row) => {
     for (const column of nullable) if (!Object.hasOwn(row, column)) row[column] = null;
     return row;
   });
@@ -389,10 +424,17 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
         ([name, t]) => t.startsWith("object") && column.startsWith(`${name}.`),
       );
       if (type?.startsWith("object") ?? !inside) {
+        // An index on a path stays when a new object column takes its name.
+        const isThere = store.transact((tx) => {
+          const entry = entryAt(tx, name);
+          guard(entry);
+          return entry?.indexes?.some(({ field }) => field === column);
+        });
+        const quoted = JSON.stringify(column);
         throw new LibreDbError(
           "INVALID_ARGUMENT",
-          `${JSON.stringify(column)} cannot be indexed: ` +
-            "it is no string, number or boolean column and no path into an object column",
+          `${quoted} cannot be indexed: it is no string, number or boolean column and no path into an object column` +
+            (isThere ? `; dropIndex(${quoted}) removes the index from before it was one` : ""),
         );
       }
       return rows.createIndex(column, options);

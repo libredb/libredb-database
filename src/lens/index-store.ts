@@ -223,7 +223,8 @@ export function staleIndex(collection: string, { field, unique }: IndexDefinitio
   return new LibreDbError(
     "STALE_INDEX",
     `the index on ${name} of ${JSON.stringify(collection)} does not agree with its documents: something that does ` +
-      `not maintain it has written to them (kv, transact(), the CLI, an older version); ` +
+      `not maintain it has written to them (kv, transact(), the CLI, an older version), or a new column has the name of the ` +
+      `indexed path; ` +
       `createIndex(${name}${unique ? ", { unique: true }" : ""}) builds it again`,
   );
 }
