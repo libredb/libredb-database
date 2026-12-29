@@ -690,6 +690,21 @@ describe("relational nullable columns", () => {
     ]);
   });
 
+  test.each(["null", "0", '"text"', "[1]"])("a stored %s is no row, and no column of it is null", (raw) => {
+    const db = open();
+    const t = table(db, "t", schema);
+    t.insert({ id: "1", n: 1 });
+    kv(db).set("t:2", raw); // only kv and the CLI can put that there
+    const one = { id: "1", n: 1, nick: null, m: null, toString: null };
+    expect(t.all().toArray()).toEqual([one, JSON.parse(raw) as Row]);
+    expect(t.get("2")).toEqual(JSON.parse(raw) as Row);
+    expect(t.where({ nick: null }).toArray()).toEqual([one]);
+    expect(t.createIndex("nick")).toEqual({ changed: 1 });
+    expect(t.where({ nick: null }).toArray()).toEqual([one]);
+    expect(t.select("nick").toArray()).toEqual([{ nick: null }, {}]);
+    expect(t.delete("2")).toEqual({ changed: 1 });
+  });
+
   test("the row that was checked is the one that is stored", () => {
     const db = open();
     const t = table(db, "t", schema);

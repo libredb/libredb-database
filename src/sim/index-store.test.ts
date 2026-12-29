@@ -332,11 +332,15 @@ function runTable(seed: number, tally: Tally): void {
   const indexes = (): readonly IndexDefinition[] => catalog(db).get("t")?.indexes ?? [];
   /** What can be indexed and asked for: every column but the object, and the path into it. */
   const names = (): string[] => [...new Set([...Object.keys(columns), "m.k"])].filter((name) => name !== "m");
+  /** Whether a stored value is a row at all, and not something else that kv put there. */
+  const isRow = (row: unknown): row is Row => typeof row === "object" && row !== null && !Array.isArray(row);
   /** What a reader finds under a name, or undefined. */
   const held = (row: Row, name: string): unknown =>
-    Object.hasOwn(columns, name)
-      ? (row[name] ?? (columns[name]?.endsWith("?") ? null : undefined))
-      : (row["m"] as Row | null | undefined)?.["k"];
+    !isRow(row)
+      ? undefined
+      : Object.hasOwn(columns, name)
+        ? (row[name] ?? (columns[name]?.endsWith("?") ? null : undefined))
+        : (row["m"] as Row | null | undefined)?.["k"];
   /** The fields whose index may be behind the rows, because of kv or of an evolution. */
   const suspect = new Set<string>();
 
@@ -345,8 +349,9 @@ function runTable(seed: number, tally: Tally): void {
     const dice = rng();
     if (dice < 0.05) {
       const id = pick(IDS);
-      kv(db).set(`t:${id}`, JSON.stringify({ id }));
-      model.set(id, { id });
+      const text = rng() < 0.3 ? pick(NO_DOCUMENTS) : JSON.stringify({ id });
+      kv(db).set(`t:${id}`, text);
+      model.set(id, JSON.parse(text) as Row);
       for (const { field } of indexes()) suspect.add(field);
     } else if (dice < 0.5) {
       const row: Row = { id: pick(IDS) };
@@ -373,7 +378,7 @@ function runTable(seed: number, tally: Tally): void {
       columns = { ...kept, ...(rng() < 0.3 ? { a: "string?" } : { [name]: kept[name] ?? added }) };
       const changed = kept["a"] !== columns["a"] || Object.keys(kept).length < Object.keys(columns).length;
       const known = indexes();
-      if (known.some(({ field }) => field === "a") && [...model.values()].some((row) => !("a" in row)))
+      if (known.some(({ field }) => field === "a") && [...model.values()].some((row) => isRow(row) && !("a" in row)))
         suspect.add("a");
       const takesOver = !Object.hasOwn(kept, "m.k") && Object.hasOwn(columns, "m.k");
       if (rng() < 0.3) {
@@ -437,7 +442,7 @@ function runTable(seed: number, tally: Tally): void {
 test(
   `an index on a column that is younger than the rows answers like a scan (${SEED_COUNT} seeds)`,
   () => {
-    const tally: Tally = { indexed: 0, stale: 0, refused: 0 };
+    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0 };
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) runTable(seed, tally);
     expect(tally.indexed).toBeGreaterThan(0);
     expect(tally.stale).toBeGreaterThan(0);

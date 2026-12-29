@@ -19,10 +19,10 @@
  * On top of the schema/row vocabulary, the {@link table} handle, insert-time
  * validation, and by-pk CRUD (`get`/`delete`/`all`), this lens adds a small
  * chainable query surface: `where` (the predicates of the document lens's `find`:
- * values, operators and paths), `select` (projection to columns or paths), and
- * `join` (inner equi-join via nested loop, producing rows with columns qualified as
- * `table.column`). All three read and compare fields through query/match.ts. The
- * kernel is unchanged.
+ * values, operators and paths), `select` (projection to columns or paths), `orderBy`
+ * (a sort by one column or path), and `join` (inner equi-join via nested loop, producing
+ * rows with columns qualified as `table.column`). All of them read and compare fields
+ * through query/match.ts. The kernel is unchanged.
  */
 import { collectionHandle, type Doc, type DocEntry, type JsonValue } from "./document.ts";
 import { assertUserName, type CatalogEntry, entryAt, recordRelational, schemasEqual, typeIn } from "./catalog.ts";
@@ -30,7 +30,7 @@ import { distrust } from "./index-store.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
-import { compare, deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
+import { compare, deepEqual, isObject, matcher, valueAt, type Predicate } from "../query/match.ts";
 
 /** The JSON shapes a column can hold: the three scalars, and an object. An array is no
  * column type. */
@@ -403,10 +403,11 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // collectionHandle, not doc(): doc() refuses relational names to protect
   // OUTSIDE callers from writing around the schema — this lens IS the schema.
   // A nullable column that a row does not have, because it was left out or is younger
-  // than the row, is null for every reader, and an index is a reader.
+  // than the row, is null for every reader, and an index is a reader. What kv stored here
+  // and is no object is no row: it has no columns, as in a table without nullable ones.
   const nullable = Object.keys(schema.columns).filter((column) => schema.columns[column]?.endsWith("?"));
   const rows = collectionHandle(store, name, guard, (row) => {
-    for (const column of nullable) if (!Object.hasOwn(row, column)) row[column] = null;
+    if (isObject(row)) for (const column of nullable) if (!Object.hasOwn(row, column)) row[column] = null;
     return row;
   });
 
