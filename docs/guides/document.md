@@ -150,6 +150,8 @@ members.find({ "address.city": "London" }).toArray(); // Ada
   second try. In `{ "a.b": 5, a: { b: { c: 1 } } }` the path `a.b.c` reads nothing.
 - **An array is a value, not a step.** `tags.0` reads nothing. Ask for the whole list, or filter the rows in
   JavaScript.
+- **A very long path is slow**: one with 10,000 dots took 16 milliseconds for each document under Bun and
+  130 under Node. Limit the length where strangers choose the names of the fields.
 
 Without an index `find` is an O(n) full collection scan with an in-engine predicate. Like every read it
 returns a lazy, re-iterable `Result`, so you can iterate it directly or call `toArray()`.
