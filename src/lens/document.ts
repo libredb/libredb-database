@@ -31,6 +31,7 @@ import {
   clear,
   idsUnder,
   indexText,
+  inherit,
   maintain,
   staleIndex,
 } from "./index-store.ts";
@@ -205,6 +206,7 @@ export function collectionHandle(
   // length is also where every key's id begins, so stripping it recovers the id.
   const prefix = `${collection}:`;
   const { start, end } = prefixRange(utf8.encode(prefix));
+  inherit(store, collection);
 
   const run = <T>(body: (tx: Transaction, indexes: readonly IndexDefinition[], entry?: CatalogEntry) => T): T =>
     store.transact((tx) => {

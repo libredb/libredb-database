@@ -70,7 +70,7 @@ export function assertUnique(
   collection: string,
   { field, unique }: IndexDefinition,
   id: string,
-  document: Doc,
+  document: Doc | undefined,
 ): void {
   const value = valueAt(document, field);
   // As in SQL, null is the absence of a value and no duplicate of another null.
@@ -106,8 +106,8 @@ export function maintain(
   before: Doc | undefined,
   after: Doc | undefined,
 ): 0 | 1 {
-  const old = before && indexText(valueAt(before, field));
-  const text = after && indexText(valueAt(after, field));
+  const old = indexText(valueAt(before, field));
+  const text = indexText(valueAt(after, field));
   if (old === text) return 0;
   if (old !== undefined) tx.delete(utf8.encode(prefixOf(collection, field, old) + id));
   if (text === undefined) return 0;
@@ -152,6 +152,19 @@ function agrees(
  * alone, because the transaction can be given up. */
 const checked = new Map<string, WeakMap<Store, Set<string>>>();
 
+/** Note that the indexes on `fields` agree with the documents, as `store` sees both. */
+function trust(store: Store, collection: string, fields: Iterable<string>): void {
+  const stores = checked.get(collection) ?? new WeakMap<Store, Set<string>>();
+  checked.set(collection, stores.set(store, new Set([...(stores.get(store) ?? []), ...fields])));
+}
+
+/** Let a new handle over one running transaction begin with what is known of its database.
+ * Then, and not at a lookup: an answer can be read after the transaction, and what is known
+ * by that time is about a later state than the one it shows. */
+export function inherit(store: Store, collection: string): void {
+  if (store.within) trust(store, collection, checked.get(collection)?.get(store.within) ?? []);
+}
+
 /** Compare the indexes of a namespace with its documents again before they answer. For
  * whoever writes past them in this process, or finds that somebody did. */
 export function distrust(collection: string): void {
@@ -185,8 +198,7 @@ export function check(
     distrust(collection);
     return false;
   }
-  const stores = checked.get(collection) ?? new WeakMap<Store, Set<string>>();
-  checked.set(collection, stores.set(store, (stores.get(store) ?? new Set()).add(definition.field)));
+  trust(store, collection, [definition.field]);
   return true;
 }
 
@@ -199,8 +211,7 @@ export function assertAgrees(
   definition: IndexDefinition,
   rows: Iterable<DocEntry>,
 ): void {
-  const stores = checked.get(collection);
-  if ([store, store.within].some((seen) => seen && stores?.get(seen)?.has(definition.field))) return;
+  if (checked.get(collection)?.get(store)?.has(definition.field)) return;
   if (!check(store, tx, collection, definition, rows)) throw staleIndex(collection, definition);
 }
 

@@ -766,9 +766,50 @@ describe("a lens over a transaction", () => {
     ).toThrow(enough);
     expect(refusal(() => ids(c, { v: "b" }))).toBe(STALE_PLAIN);
   });
+
+  test("that is given up has found out nothing about an index beside one that is known", () => {
+    const { db, c } = filled({ 1: { v: "a", w: 1 } });
+    for (const field of ["v", "w"]) c.createIndex(field);
+    kv(db).set("c:1", '{"v":"a","w":2}');
+    expect(ids(c, { v: "a" })).toEqual(["1"]); // compared, and right
+    const enough = new Error("given up");
+    expect(() =>
+      db.transact((tx) => {
+        const inside = doc({ transact: (run) => run(tx), within: db }, "c");
+        inside.dropIndex("w");
+        inside.createIndex("w");
+        expect(ids(inside, { w: 2 })).toEqual(["1"]);
+        throw enough;
+      }),
+    ).toThrow(enough);
+    expect(refusal(() => ids(c, { w: 2 }))).toStartWith("STALE_INDEX: ");
+  });
+
+  test("answers from its own transaction, also when the answer is read after it", () => {
+    const { db, c } = filled({ 1: { v: "a" } });
+    c.createIndex("v");
+    kv(db).set("c:2", '{"v":"a"}');
+    const late = db.transact((tx) => doc({ transact: (run) => run(tx), within: db }, "c").find({ v: "a" }));
+    expect(c.createIndex("v")).toEqual({ changed: 3 });
+    expect(ids(c, { v: "a" })).toEqual(["1", "2"]);
+    // The transaction goes on seeing the entries from before the repair.
+    expect(refusal(() => late.toArray())).toBe(STALE_PLAIN);
+  });
 });
 
 // --- 12c. and 12d. what kv does below the lenses ---
+
+test.each(["null", "0", "false", '""', '"text"', "7", "[1]"])("a stored %s is no document and has no entry", (raw) => {
+  const { db, c } = filled({ 1: { v: "a" } });
+  for (const id of ["2", "3"]) kv(db).set(`c:${id}`, raw);
+  expect(c.createIndex("v", { unique: true })).toEqual({ changed: 1 });
+  expect(entries(db)).toEqual(['c:v:3:"a":1']);
+  expect(ids(c, { v: "a" })).toEqual(["1"]);
+  c.put("2", { v: "b" });
+  expect(c.delete("3")).toEqual({ changed: 1 });
+  expect(entries(db)).toEqual(['c:v:3:"a":1', 'c:v:3:"b":2']);
+  expect(ids(c, { v: "b" })).toEqual(["2"]);
+});
 
 test("what kv writes under the reserved marker makes every index be asked again", () => {
   const { db, c } = filled({ 1: { v: "a" } });

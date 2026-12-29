@@ -39,13 +39,16 @@ const VALUES: unknown[] = [
 ];
 /** Half of all values are one of these, so that documents meet in a value often. */
 const FREQUENT: unknown[] = [1, "a"];
+/** What only a foreign writer can store: JSON, but no document. */
+const NO_DOCUMENTS = ["null", "0", "false", '""', '"a"', "[1]"];
 /** What is asked for: every value that a predicate can hold. */
 const QUESTIONS = VALUES.filter((value) => value !== undefined && !(value instanceof Date)) as JsonValue[];
 
-/** What a reader gets for a field, found without the code under test. */
-function modelValue(document: Doc, field: string): JsonValue | undefined {
-  if (field !== "n.v") return document[field];
-  return (document["n"] as Doc | undefined)?.["v"];
+/** What a reader gets for a field, found without the code under test. `document` is null
+ * where a foreign writer stored that. */
+function modelValue(document: Doc | null, field: string): JsonValue | undefined {
+  if (field !== "n.v") return document?.[field];
+  return (document?.["n"] as Doc | undefined)?.["v"];
 }
 
 /** Equality of JSON values, by a text in which 0 and -0 are one and an infinity, which a
@@ -59,6 +62,15 @@ interface Tally {
   indexed: number;
   stale: number;
   refused: number;
+  late: number;
+}
+
+/** What one reader sees: the documents, and the fields whose index a foreign writer may
+ * have left behind them. */
+interface View {
+  store: Store;
+  model: ReadonlyMap<string, Doc>;
+  suspect: ReadonlySet<string>;
 }
 
 function runSeed(seed: number, tally: Tally): void {
@@ -88,7 +100,11 @@ function runSeed(seed: number, tally: Tally): void {
   };
   /** Where the catalog is read: the database, or the transaction that is running. */
   let through!: Store;
-  const definitions = (): { field: string; unique: boolean }[] => [...(catalog(through).get("c")?.indexes ?? [])];
+  /** A handle of a transaction that is over, and what it goes on seeing. */
+  let late: (View & { handle: DocCollection }) | undefined;
+  const definitions = (store = through): { field: string; unique: boolean }[] => [
+    ...(catalog(store).get("c")?.indexes ?? []),
+  ];
   /** The id that keeps `id` from having `document`, by the rules of a unique index. */
   const inTheWay = (id: string, document: Doc): boolean =>
     definitions().some(({ field, unique }) => {
@@ -151,9 +167,9 @@ function runSeed(seed: number, tally: Tally): void {
     suspect.delete(field);
   };
   /** Ask for every value in every field, and compare with the model. */
-  const ask = (any: () => DocCollection, at: string): void => {
-    const indexed = new Set(definitions().map(({ field }) => field));
-    const sorted = [...model].sort(([a], [b]) => byBytes(a, b));
+  const ask = (any: () => DocCollection, at: string, seen: View = { store: through, model, suspect }): void => {
+    const indexed = new Set(definitions(seen.store).map(({ field }) => field));
+    const sorted = [...seen.model].sort(([a], [b]) => byBytes(a, b));
     for (const field of FIELDS) {
       const handle = any();
       for (const value of QUESTIONS) {
@@ -167,7 +183,7 @@ function runSeed(seed: number, tally: Tally): void {
         } catch (error) {
           const { code } = error as LibreDbError;
           expect(code, `${at}: ${String(error)}`).toBe("STALE_INDEX");
-          expect(suspect.has(field), `${at}: ${field} is stale without a foreign writer`).toBe(true);
+          expect(seen.suspect.has(field), `${at}: ${field} is stale without a foreign writer`).toBe(true);
           tally.stale++;
           continue;
         }
@@ -195,6 +211,7 @@ function runSeed(seed: number, tally: Tally): void {
           else if (dice < 0.9) drop(handle);
           else ask(() => handle, at);
         }
+        late = { handle, store: inside, model: new Map(model), suspect: new Set(suspect) };
         if (rng() < 0.4) throw enough;
       });
     } catch (error) {
@@ -239,13 +256,13 @@ function runSeed(seed: number, tally: Tally): void {
         for (let i = 0; i < 1 + Math.floor(rng() * 3); i++) {
           const id = pick(IDS);
           const literal = pick(["1e999", "1", '"a"', "null", "-0"]);
+          const text = rng() < 0.2 ? pick(NO_DOCUMENTS) : `{"v":${literal}}`;
           const key = `c:${id}`;
           if (rng() < 0.3) {
             if (byKv) raw.delete(key);
             else db.transact((tx) => tx.delete(utf8.encode(key)));
             model.delete(id);
           } else {
-            const text = `{"v":${literal}}`;
             if (byKv) raw.set(key, text);
             else db.transact((tx) => tx.set(utf8.encode(key), utf8.encode(text)));
             model.set(id, JSON.parse(text) as Doc);
@@ -268,18 +285,24 @@ function runSeed(seed: number, tally: Tally): void {
     }
 
     ask(() => pick(handles), at);
+    if (late && rng() < 0.6) {
+      const { handle } = late;
+      ask(() => handle, `${at}, read after its transaction`, late);
+      tally.late++;
+    }
   }
 }
 
 test(
   `an indexed answer is the answer of a scan, whatever happened before (${SEED_COUNT} seeds)`,
   () => {
-    const tally: Tally = { indexed: 0, stale: 0, refused: 0 };
+    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0 };
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) runSeed(seed, tally);
-    // The runs are only worth something if they met all three.
+    // The runs are only worth something if they met all of it.
     expect(tally.indexed).toBeGreaterThan(0);
     expect(tally.stale).toBeGreaterThan(0);
     expect(tally.refused).toBeGreaterThan(0);
+    expect(tally.late).toBeGreaterThan(0);
     if (process.env.LIBREDB_DST_TALLY) console.log(tally);
   },
   TIMEOUT,
