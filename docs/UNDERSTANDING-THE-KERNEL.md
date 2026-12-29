@@ -626,11 +626,10 @@ kernel small; see [`ARCHITECTURE.md` section 10.2/10.3](../ARCHITECTURE.md) and
   project explicitly refuses (see [`MANIFESTO.md`](../MANIFESTO.md)).
 - **mmap and OS-coupled memory.** Explicit hand-coded sync is chosen over
   memory-mapped files for clarity and control over the durability point.
-- **Group-commit / fsync-batching.** An exploratory durability-hardening direction
-  tracked in issue [#9](https://github.com/libredb/libredb-database/issues/9);
-  intentionally not in the current core. (Two other directions from #9 have since
-  landed: the on-disk format now carries a versioned file header, and the DST
-  harness has fault-injection profiles.)
+- **Group commit / fsync batching.** Decided against on 2026-12-30
+  ([#62](https://github.com/libredb/libredb-database/issues/62)): a commit returns
+  after its own fsync, so no two ever wait for the same one, and a mode could only
+  report a commit before it is on disk. Many writes in one `transact()` have one fsync.
 
 The unifying rule: **durability hardening lands inside the guarded core under
 heavy review; scaling features are pushed above the trust boundary wherever the
