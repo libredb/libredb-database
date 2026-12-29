@@ -839,7 +839,8 @@ element.
 
 **Relational lens.** Omitted: SQL (text, lexer, planner), outer / non-equi joins,
 foreign keys, a unique constraint in the schema (`createIndex(column, { unique: true })`
-is the one way to say it), nullable / optional columns, aggregation / group-by, and order-by beyond primary-key order.
+is the one way to say it), nullable / optional columns, aggregation / group-by, and
+order-by beyond primary-key order.
 *Why:* this is the **identity-risk lens**. A SQL engine would betray "small,
 readable, conscious omission" and put LibreDB head-to-head with SQLite -- a
 competition the project explicitly refuses. So v1 is a relational *view*, not a

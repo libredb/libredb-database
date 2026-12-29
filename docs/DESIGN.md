@@ -209,6 +209,8 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   with values of 100 B, and about a third on Node and a fifth on Bun with 8 B), and
   some memory: 122 MiB instead of 100 on Node and 45 instead of 35 on Bun for 100,000 records of 100 B,
   and for 1,000,000 the same on Node and 311 instead of 273 on Bun.
+  **Update (2026-12-29, the codes of the indexes):** `core.ts` is 1,210 physical lines, 574 of them
+  code. The two new ones are the error codes `NOT_UNIQUE` and `STALE_INDEX`, which only the lenses throw.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded
