@@ -41,6 +41,11 @@ export const version = "0.3.1";
  *   - INCOMPLETE_WRITE     a browser wrote fewer bytes than it was given: its storage is full, or the disk failed
  *   - LOCKED               another writer holds the database open
  *   - INVALID_ARGUMENT     a malformed argument (empty path, missing or unfit fs), or a transaction of 2 GiB or more
+ *
+ * Two are thrown by the lenses alone, and are here because a code belongs to one list:
+ *
+ *   - NOT_UNIQUE           another document has the value or the id that was to be unique
+ *   - STALE_INDEX          an index does not agree with its documents; createIndex() builds it again
  */
 export type ErrorCode =
   | "CLOSED"
@@ -54,7 +59,9 @@ export type ErrorCode =
   | "INCOMPLETE_READ"
   | "INCOMPLETE_WRITE"
   | "LOCKED"
-  | "INVALID_ARGUMENT";
+  | "INVALID_ARGUMENT"
+  | "NOT_UNIQUE"
+  | "STALE_INDEX";
 
 /**
  * The error type of the kernel (and of the adapters that implement its

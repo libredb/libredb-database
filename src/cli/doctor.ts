@@ -12,9 +12,11 @@
 import { statSync } from "node:fs";
 
 import { type Liveness, type LockState, probeLock, probeRewrite } from "../adapter/node-fs.ts";
-import { type ErrorCode, type FileSystem, LibreDbError, MAGIC } from "../core.ts";
+import { type Database, type ErrorCode, type FileSystem, LibreDbError, MAGIC } from "../core.ts";
 import { open } from "../index.ts";
-import { isReservedKey, textFrom } from "../lens/catalog.ts";
+import { catalog, isReservedKey, textFrom } from "../lens/catalog.ts";
+import { doc } from "../lens/document.ts";
+import { table } from "../lens/relational.ts";
 import { readonlyFileSystem } from "./readonly-fs.ts";
 
 /** What there is to say, and the exit code: 0 when nothing is wrong, 1 when the file
@@ -36,6 +38,14 @@ interface Finding {
   readonly keys: number;
   /** The size that compact() would give the file. */
   readonly compacted: number;
+  readonly indexes: IndexFinding;
+}
+
+/** What the lenses make of the indexes. */
+interface IndexFinding {
+  readonly count: number;
+  /** One text for each index that cannot be used, or for what kept them from being asked. */
+  readonly complaints: readonly string[];
 }
 
 /** What lies beside the file. */
@@ -60,10 +70,47 @@ const REFUSALS: Partial<Record<ErrorCode, string>> = {
 /** Above every key but one that begins with 64 KiB of 0xff, which no text does. */
 const LAST_KEY = new Uint8Array(2 ** 16).fill(0xff);
 
+/** Ask every index one question. The lenses compare an index with its documents before
+ * its first answer, and say what they find. */
+function examineIndexes(db: Database): IndexFinding {
+  const complaints: string[] = [];
+  let count = 0;
+  const attempt = (what: string, body: () => void): void => {
+    try {
+      body();
+    } catch (error) {
+      const { message } = error as Error;
+      complaints.push(
+        error instanceof LibreDbError ? message.replace(/^libredb: /, "") : `${what} cannot be read: ${message}`,
+      );
+    }
+  };
+  attempt("the catalog", () => {
+    for (const [name, { schema, indexes = [] }] of catalog(db)) {
+      for (const { field } of indexes) {
+        count++;
+        attempt(`${JSON.stringify(name)}, which has an index,`, () => {
+          const question = { [field]: { $eq: null } }; // a bare null would not do for every name, see match.ts
+          if (schema === undefined) doc(db, name).find(question).toArray();
+          else table(db, name, schema).where(question).toArray();
+        });
+      }
+    }
+  });
+  return { count, complaints };
+}
+
 /** Let the kernel open the file. What compact() would leave of it, the kernel says as
  * well, by writing that into nothing. */
 function examine(path: string, fs: FileSystem): Finding {
-  const found = { size: 0, headed: false, torn: 0, keys: 0, compacted: 0 };
+  const found = {
+    size: 0,
+    headed: false,
+    torn: 0,
+    keys: 0,
+    compacted: 0,
+    indexes: { count: 0, complaints: [] } as IndexFinding,
+  };
   const watched: FileSystem = {
     open(name) {
       const file = fs.open(name);
@@ -87,6 +134,7 @@ function examine(path: string, fs: FileSystem): Finding {
         if (!isReservedKey(textFrom(key))) found.keys++;
       }
     });
+    found.indexes = examineIndexes(db);
     db.compact();
     db.close();
     return { ...found, refusal: undefined };
@@ -251,8 +299,15 @@ function describeLeftover(wrong: boolean, lock: LockState): string {
   return `of a compaction that a crash cut short; ${ask}; if nothing is missing, you can delete it`;
 }
 
+/** What there is to say of the indexes, a text for each line. */
+function describeIndexes({ count, complaints }: IndexFinding, wrong: boolean): string[] {
+  if (complaints.length === 0) return [count === 0 ? "none" : `${count}, in step with the documents`];
+  // createIndex() needs an open that can write, and such an open cuts a torn tail off.
+  return complaints.map((complaint) => (wrong ? `copy the file first; ${complaint}` : complaint));
+}
+
 function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, rewrite }: Surroundings): string[] {
-  const { size, refusal, headed, torn, keys, compacted } = file.seen;
+  const { size, refusal, headed, torn, keys, compacted, indexes } = file.seen;
   const dead = size - torn - compacted;
   const line = (what: string, text: string): string => `  ${`${what}:`.padEnd(11)} ${text}`;
   // What db.compact() is good for is said only where nothing has to be copied before it. For
@@ -281,6 +336,7 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
       `${path}  ${size} bytes  format ${headed ? "v1" : `v0.1.x${mayCompact ? upgrade : ""}`}`,
       line("integrity", `ok, ${keys} keys`),
       line("torn tail", describeTail(file, wrong)),
+      ...describeIndexes(indexes, wrong).map((text) => line("indexes", text)),
       line(
         "dead bytes",
         dead > 0 ? `${dead}${hint(", which db.compact() frees")}` : `none${hint(" that db.compact() could free")}`,
@@ -315,7 +371,7 @@ export function diagnose(
     doubtOfSurroundings,
     pause,
   );
-  const { refusal, torn } = file.seen;
+  const { refusal, torn, indexes } = file.seen;
   if (!file.settled && (torn === 0 || !mayBeInUse(beside.lock))) {
     return { lines: [`${path}  kept changing while it was read, so there is nothing to say; ask again`], code: 2 };
   }
@@ -324,6 +380,11 @@ export function diagnose(
   const wrong = file.settled ? doubtOfFile(file.seen) !== undefined : places.size === 1;
   return {
     lines: describe(path, file, wrong, beside),
-    code: refusal !== undefined ? 2 : wrong || doubtOfSurroundings(beside) !== undefined ? 1 : 0,
+    code:
+      refusal !== undefined
+        ? 2
+        : wrong || indexes.complaints.length > 0 || doubtOfSurroundings(beside) !== undefined
+          ? 1
+          : 0,
   };
 }

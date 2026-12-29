@@ -130,37 +130,50 @@ const OPERATORS = new Map<string, Operator>([
   ["$in", (found, wanted) => (wanted as JsonValue[]).some((one) => deepEqual(found, one))],
 ]);
 
+/** One thing a predicate asks: whether an operator holds between what a document has in a
+ * field and an operand. */
+type Question = readonly [field: string, operand: JsonValue, holds: Operator];
+
+/** A predicate that was read and checked, once. */
+interface Matcher {
+  /** The test that a scan applies to each document. */
+  readonly accepts: (document: Doc) => boolean;
+  /** The only question of the predicate, when it is whether a field is equal to a value.
+   * That is the one an index can answer. */
+  readonly equality: Question | undefined;
+}
+
 /**
- * Check `predicate` and turn it into the test that a scan applies to each document.
+ * Check `predicate` and turn it into what a lens asks its documents.
  *
  * It happens at the call of `find()` or `where()`, not at the first row, so a mistake
  * surfaces even against an empty collection. What the test compares with is a copy:
- * a caller who changes the predicate afterwards does not change a lazy result.
+ * a caller who changes the predicate afterwards does not change a lazy result. Nobody
+ * reads the predicate a second time, because it could say something else by then.
  */
-export function matcher(predicate: Predicate): (document: Doc) => boolean {
+export function matcher(predicate: Predicate): Matcher {
   const refuse = (message: string): never => {
     throw new LibreDbError("INVALID_ARGUMENT", message);
   };
-  const tests = Object.entries(predicate).map(([field, asked]) => {
+  // One for each operator of each field, and a bare value is short for $eq.
+  const questions = Object.entries(predicate).flatMap(([field, value]) => {
     // A value is what JSON makes of it, because no document can hold anything else.
     // NaN would never match, a Date would match {}, and undefined, without this check,
     // every document that lacks the field.
-    const text = JSON.stringify(asked) as string | undefined;
+    const text = JSON.stringify(value) as string | undefined;
     const wanted = text === undefined ? undefined : (JSON.parse(text) as JsonValue);
-    if (wanted === undefined || !deepEqual(wanted, asked as JsonValue)) {
+    if (wanted === undefined || !deepEqual(wanted, value as JsonValue)) {
       return refuse(
         `predicate field ${JSON.stringify(field)} holds a value that JSON cannot (undefined, NaN, a Date, a function). ` +
           `Dates are stored as text: use toISOString(). To not filter by the field, omit it.`,
       );
     }
-    if (!isObject(wanted) || !Object.keys(wanted).some((key) => key.startsWith("$"))) {
-      // { $or: [...] } or { $gt: 5 }: no document has such a field, so the answer would be "no rows".
-      if (field.startsWith("$")) {
-        return refuse(`${field} stands where a field is named; if a field is called that, ask for it with $eq`);
-      }
-      return (document: Doc) => deepEqual(valueAt(document, field), wanted);
+    const isBare = !isObject(wanted) || !Object.keys(wanted).some((key) => key.startsWith("$"));
+    // { $or: [...] } or { $gt: 5 }: no document has such a field, so the answer would be "no rows".
+    if (isBare && field.startsWith("$")) {
+      return refuse(`${field} stands where a field is named; if a field is called that, ask for it with $eq`);
     }
-    const operators = Object.entries(wanted).map(([name, operand]) => {
+    return Object.entries(isBare ? { $eq: wanted } : wanted).map(([name, operand]): Question => {
       const holds = OPERATORS.get(name);
       const where = `${name} in predicate field ${JSON.stringify(field)}`;
       if (holds === undefined) return refuse(`unknown operator ${where}; a value with such a key goes into $eq`);
@@ -168,12 +181,12 @@ export function matcher(predicate: Predicate): (document: Doc) => boolean {
       if (/^\$[gl]/.test(name) && compare(operand, operand) !== 0) {
         return refuse(`${where} needs a string, a number or a boolean`);
       }
-      return (found: JsonValue | undefined) => holds(found, operand);
+      return [field, operand, holds];
     });
-    return (document: Doc) => {
-      const found = valueAt(document, field);
-      return operators.every((holds) => holds(found));
-    };
   });
-  return (document) => tests.every((test) => test(document));
+  const [first, ...more] = questions;
+  return {
+    accepts: (document) => questions.every(([field, operand, holds]) => holds(valueAt(document, field), operand)),
+    equality: more.length === 0 && first?.[2] === deepEqual ? first : undefined,
+  };
 }

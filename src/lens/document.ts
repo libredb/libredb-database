@@ -14,9 +14,29 @@
 import { result, type Result, type WriteResult } from "./types.ts";
 import { matcher, type Predicate } from "../query/match.ts";
 import { prefixRange } from "../query/range.ts";
-import { assertUserName, assertWellFormedText, catalogKindAt, recordDocument, textFrom } from "./catalog.ts";
+import {
+  assertUserName,
+  assertWellFormedText,
+  type CatalogEntry,
+  entryAt,
+  type IndexDefinition,
+  textFrom,
+  writeEntry,
+} from "./catalog.ts";
+import {
+  assertAgrees,
+  assertUnique,
+  changing,
+  check,
+  clear,
+  idsUnder,
+  indexText,
+  inherit,
+  maintain,
+  staleIndex,
+} from "./index-store.ts";
 import type { Store } from "../adapter/store.ts";
-import { LibreDbError } from "../core.ts";
+import { LibreDbError, type Transaction } from "../core.ts";
 
 /**
  * Any value JSON can represent: the closure of the primitives under arrays and
@@ -97,8 +117,9 @@ function keyOf(collection: string, id: string): Uint8Array {
  * behaves like a durable map of documents — a write is atomic and, on a
  * file-backed database, fsync'd before it returns. Multi-document atomicity is a
  * conscious omission (DESIGN.md section 6.1): a caller that needs it drops to the
- * kernel's `transact`. The handle is a view — it depends only on the
- * {@link Store} seam and never touches the store's lifecycle.
+ * kernel's `transact`, with this lens inside it (see {@link Store.within}). The handle
+ * is a view: it depends only on the {@link Store} seam and never touches the store's
+ * lifecycle.
  */
 export interface DocCollection {
   /** Store `document` under `id`, overwriting any existing document at that id.
@@ -123,11 +144,23 @@ export interface DocCollection {
    * scoped to this collection. A predicate that cannot be asked throws here, not at
    * the first row, and changing it afterwards does not change the result.
    *
-   * Cost: O(n) in the collection size. `find` is a full collection scan with an
-   * in-engine predicate — there are no secondary indexes (DESIGN.md section 6.1,
-   * a deliberate v1 omission). Every document is decoded and tested on each
-   * pass. */
+   * Cost: a predicate that asks one field for one string, number, boolean or null uses
+   * the index on that field, if there is one. Every other one is a full scan: each
+   * document is decoded and tested on each pass. The first use of an index after an
+   * open compares it with all documents, and throws STALE_INDEX if they disagree. */
   find(predicate: Predicate): Result<DocEntry>;
+  /** Index `field` (a top-level name, or a path like `address.city`), and from then on
+   * keep the index in step with every write through `doc()` and `table()`. With
+   * `unique`, no two documents may have the same value in the field: a `put` that
+   * would make it so is refused with code NOT_UNIQUE. A missing value and null are no
+   * duplicates.
+   *
+   * When it returns, the index is there and agrees with the documents, so it is also
+   * the way out of STALE_INDEX. Reports how many index entries it removed and wrote, 0
+   * when they were right. It reads every document, in one transaction. */
+  createIndex(field: string, options?: { readonly unique?: boolean }): WriteResult;
+  /** Remove the index on `field`. Reports how many entries it had. */
+  dropIndex(field: string): WriteResult;
 }
 
 /**
@@ -142,43 +175,29 @@ export function doc(store: Store, collection: string): DocCollection {
   // A collection name may not intrude on the reserved catalog namespace and
   // must be isolatable in the key layout — reject it before any key is derived.
   assertUserName(collection);
-  // The relational-kind guard runs INSIDE each operation's own transaction
-  // (lazily, memoized after the first pass) rather than here: a construction-
-  // time check would need a transaction of its own, which would break the
-  // established pattern of building a handle inside a transact() body.
-  let checked = false;
-  const ensure = (read: (key: Uint8Array) => Uint8Array | undefined): void => {
-    if (checked) return;
-    const kind = catalogKindAt(read, collection);
-    if (kind === "relational") {
+  // Asked inside each operation's own transaction rather than here: a check at
+  // construction would need a transaction of its own, and handles are built inside
+  // transact() bodies too. Asked every time, because a later table() can take a name
+  // that nobody had used yet.
+  return collectionHandle(store, collection, (entry) => {
+    if (entry?.kind === "relational") {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
         `${JSON.stringify(collection)} is a relational table; use table() instead of doc()`,
       );
     }
-    // Memoize ONLY the settled state. Once cataloged as a document collection
-    // the name can never become relational (recordRelational refuses a name of
-    // another kind), so the check is done for good. An UNCATALOGED name must
-    // keep re-checking: a later table() could catalog it as relational, and a
-    // handle whose guard went quiet on a stale "uncataloged" answer would
-    // write around that table's schema validation.
-    if (kind === "document") checked = true;
-  };
-  return collectionHandle(store, collection, ensure);
+  });
 }
 
 /**
- * The unguarded collection builder behind {@link doc}. The relational lens uses
- * it directly: a table IS this handle plus schema validation, so the "is this
- * name relational?" guard that protects doc() callers must not apply there.
- * `ensure` (when given) runs at the start of every operation's transaction —
- * doc() uses it to refuse a relational table's name without needing its own
- * transaction at construction time.
+ * The collection builder behind {@link doc} and the relational lens: a table IS this
+ * handle plus schema validation. `guard` sees what the catalog says of the collection
+ * at the start of every operation, and throws if the handle is not the one for it.
  */
 export function collectionHandle(
   store: Store,
   collection: string,
-  ensure?: (read: (key: Uint8Array) => Uint8Array | undefined) => void,
+  guard?: (entry: CatalogEntry | undefined) => void,
 ): DocCollection {
   // The byte range covering every `<collection>:` key. prefixRange computes the
   // [start, end) bound on raw bytes so it agrees with the kernel's order, which
@@ -187,29 +206,34 @@ export function collectionHandle(
   // length is also where every key's id begins, so stripping it recovers the id.
   const prefix = `${collection}:`;
   const { start, end } = prefixRange(utf8.encode(prefix));
+  inherit(store, collection);
 
-  // The shared collection scan behind both all() and find(): walk the prefix
-  // range in id (byte) order and return the documents `keep` accepts. The thunk
-  // re-runs per iteration, so the Result stays lazy and re-iterable; rows are
-  // materialized inside the transaction because the kernel's getRange is only
-  // valid in the tx body.
-  const scan = (keep: (document: Doc) => boolean): Result<DocEntry> =>
-    result(() =>
-      store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const rows: DocEntry[] = [];
-        for (const entry of tx.getRange(start, end)) {
-          const document = decodeDoc(entry.value);
-          if (keep(document)) {
-            rows.push({
-              id: textFrom(entry.key).slice(prefix.length),
-              doc: document,
-            });
-          }
-        }
-        return rows;
-      }),
-    );
+  const run = <T>(body: (tx: Transaction, indexes: readonly IndexDefinition[], entry?: CatalogEntry) => T): T =>
+    store.transact((tx) => {
+      const entry = entryAt(tx, collection);
+      guard?.(entry);
+      return body(tx, entry?.indexes ?? [], entry);
+    });
+
+  /** The collection's documents in id (byte) order. */
+  function* rows(tx: Transaction): Iterable<DocEntry> {
+    for (const { key, value } of tx.getRange(start, end)) {
+      yield { id: textFrom(key).slice(prefix.length), doc: decodeDoc(value) };
+    }
+  }
+
+  const read = (tx: Transaction, id: string): Doc | undefined => {
+    const bytes = tx.get(keyOf(collection, id));
+    return bytes === undefined ? undefined : decodeDoc(bytes);
+  };
+
+  // Rows are materialized inside the transaction because the kernel's getRange is
+  // only valid in the tx body.
+  const scan = (tx: Transaction, accepts: (document: Doc) => boolean): DocEntry[] => {
+    const found: DocEntry[] = [];
+    for (const row of rows(tx)) if (accepts(row.doc)) found.push(row);
+    return found;
+  };
 
   return {
     put(id, document) {
@@ -217,15 +241,25 @@ export function collectionHandle(
       // encoding — two distinct malformed ids would silently share one key.
       assertWellFormedText(id, "document id");
       const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
-      store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        // Register this collection in the catalog on its first write (DESIGN.md
-        // section 6.3). Idempotent and inside the write's own transaction, so the
-        // registration and the document are durable together. A table's inserts
-        // also reach here, but recordDocument is write-if-absent and the
-        // relational entry already exists, so it never downgrades that entry.
-        recordDocument(tx, collection);
-        tx.set(keyOf(collection, id), bytes);
+      run((tx, indexes, entry) => {
+        // Read once for all indexes, and not at all without one. A stored document that
+        // cannot be read stops the write here.
+        const [before, after] = indexes.length > 0 ? [read(tx, id), decodeDoc(bytes)] : [];
+        for (const index of indexes) {
+          // A plain index can be wrong here and is only not made worse. A unique one
+          // would let a duplicate through.
+          if (index.unique) assertAgrees(store, tx, collection, index, rows(tx));
+          assertUnique(tx, collection, index, id, after);
+        }
+        // Nothing is refused from here on.
+        changing(collection, () => {
+          for (const { field } of indexes) maintain(tx, collection, field, id, before, after);
+          // Register this collection in the catalog on its first write (DESIGN.md
+          // section 6.3), inside the write's own transaction, so the registration and
+          // the document are durable together.
+          if (entry === undefined) writeEntry(tx, collection, { kind: "document" });
+          tx.set(keyOf(collection, id), bytes);
+        });
       });
       return { changed: 1 };
     },
@@ -235,33 +269,81 @@ export function collectionHandle(
       // stored under "\ufffd" — reading (and below, deleting) someone else's
       // document instead of failing loudly.
       assertWellFormedText(id, "document id");
-      return store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const bytes = tx.get(keyOf(collection, id));
-        return bytes === undefined ? undefined : decodeDoc(bytes);
-      });
+      return run((tx) => read(tx, id));
     },
     delete(id) {
       // Read-before-delete in one transaction: the kernel's delete is a silent
       // no-op on a missing key, so this is how the lens tells 1 from 0 changes.
       assertWellFormedText(id, "document id"); // same aliasing hazard as get()
-      const changed = store.transact((tx) => {
-        ensure?.((key) => tx.get(key));
-        const k = keyOf(collection, id);
-        const existed = tx.get(k) !== undefined;
-        tx.delete(k);
-        return existed ? 1 : 0;
+      return run((tx, indexes) => {
+        const key = keyOf(collection, id);
+        if (tx.get(key) === undefined) return { changed: 0 };
+        const before = indexes.length > 0 ? read(tx, id) : undefined;
+        return changing(collection, () => {
+          for (const { field } of indexes) maintain(tx, collection, field, id, before, undefined);
+          tx.delete(key);
+          return { changed: 1 };
+        });
       });
-      return { changed };
     },
     all() {
-      return scan(() => true);
+      return result(() => run((tx) => scan(tx, () => true)));
     },
     find(predicate) {
       // Checked and copied here, outside the lazy scan, so a mistake fails at the
       // call site and not at the first row.
-      const accepts = matcher(predicate);
-      return scan(accepts);
+      const { accepts, equality: [asked, value] = [] } = matcher(predicate);
+      // The one rule for indexes: one field is asked for one value that an index can hold.
+      const text = indexText(value);
+      return result(() =>
+        run((tx, indexes) => {
+          const index = indexes.find(({ field }) => field === asked);
+          if (index === undefined || text === undefined) return scan(tx, accepts);
+          assertAgrees(store, tx, collection, index, rows(tx));
+          return Array.from(idsUnder(tx, collection, index.field, text), (id) => {
+            const found = read(tx, id);
+            // Cheap to ask, and the one sign of a raw write since the comparison.
+            if (found === undefined || !accepts(found)) throw staleIndex(collection, index);
+            return { id, doc: found };
+          });
+        }),
+      );
+    },
+    createIndex(field, { unique = false } = {}) {
+      assertUserName(field, "index field"); // the same place in a key as a collection's name
+      return run((tx, indexes, entry) => {
+        const definition = { field, unique };
+        const others = indexes.filter((index) => index.field !== field);
+        if (others.length < indexes.length) {
+          if (!indexes.some((index) => index.field === field && index.unique === unique)) {
+            const name = JSON.stringify(field);
+            throw new LibreDbError(
+              "INVALID_ARGUMENT",
+              `the index on ${name} is ${unique ? "not unique: leave out" : "unique: pass"} { unique: true } ` +
+                `to keep it so, or call dropIndex(${name}) first`,
+            );
+          }
+          if (check(store, tx, collection, definition, rows(tx))) return { changed: 0 };
+        }
+        // Emptied first: an entry left from an earlier state would lead to a document
+        // that no longer has the value.
+        let changed = clear(tx, collection, field);
+        for (const { id, doc } of rows(tx)) {
+          assertUnique(tx, collection, definition, id, doc);
+          changed += maintain(tx, collection, field, id, undefined, doc);
+        }
+        writeEntry(tx, collection, { kind: "document", ...entry, indexes: [...others, definition] });
+        return { changed };
+      });
+    },
+    dropIndex(field) {
+      return run((tx, indexes, entry) => {
+        const rest = indexes.filter((index) => index.field !== field);
+        if (entry === undefined || rest.length === indexes.length) return { changed: 0 };
+        // The definition first: should this end half way, entries without one mislead nobody.
+        writeEntry(tx, collection, { ...entry, indexes: rest });
+        return { changed: clear(tx, collection, field) };
+      });
     },
   };
 }

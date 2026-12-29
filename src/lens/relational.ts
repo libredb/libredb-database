@@ -24,10 +24,11 @@
  * `table.column`). All three read and compare fields through query/match.ts. The
  * kernel is unchanged.
  */
-import { collectionHandle, type Doc, type JsonValue } from "./document.ts";
+import { collectionHandle, type Doc, type DocEntry, type JsonValue } from "./document.ts";
 import { assertUserName, recordRelational } from "./catalog.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
+import { LibreDbError } from "../core.ts";
 import { deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
 
 /**
@@ -209,16 +210,20 @@ function joinRows(
  * Wrap a lazy row source as a {@link Query}. `where`/`select`/`join` build new
  * Queries over the materialized rows of this one, so they re-run the source each
  * pass (laziness and re-iterability carry through the whole chain). All filtering,
- * projection, and joining happen in-engine over the rows — there are no indexes,
- * so a `where` is O(n) in the table size and a `join` is O(n*m), the same cost as
- * the underlying scans.
+ * projection, and joining happen in-engine over the rows, so a `where` is O(n) in
+ * their number and a `join` is O(n*m). `narrow` is there while the rows are those of
+ * the whole table: it gives the ones a predicate accepts, and it knows about indexes.
  *
  * `name` is the qualifier the rows belong to — the table name. It is carried so
  * a later `join` can prefix this side's columns as `<name>.<column>`; `where` and
  * `select` do not use it (they find a column by the name it has in the row), so it
  * rides through them unchanged.
  */
-function query(name: string, source: () => Iterable<Row>): Query {
+function query(
+  name: string,
+  source: () => Iterable<Row>,
+  narrow?: (predicate: Predicate) => () => Iterable<Row>,
+): Query {
   const base = result(source);
   return {
     [Symbol.iterator]() {
@@ -228,8 +233,9 @@ function query(name: string, source: () => Iterable<Row>): Query {
       return base.toArray();
     },
     where(predicate) {
+      if (narrow !== undefined) return query(name, narrow(predicate as Predicate));
       // Checked and copied at the call, as in the document lens's find().
-      const accepts = matcher(predicate as Predicate);
+      const { accepts } = matcher(predicate as Predicate);
       return query(name, () => base.toArray().filter((row) => accepts(row as unknown as Doc)));
     },
     select(...columns) {
@@ -286,6 +292,11 @@ export interface Table {
    * `all().join(other, leftField, rightField)`; returns a chainable {@link Query}
    * of qualified `table.column` rows. */
   join(other: Table, leftField: string, rightField: string): Query;
+  /** Index a column, or a path into an object column. As
+   * {@link import("./document.ts").DocCollection.createIndex}. */
+  createIndex(column: string, options?: { readonly unique?: boolean }): WriteResult;
+  /** Remove the index on `column`. Reports how many entries it had. */
+  dropIndex(column: string): WriteResult;
 }
 
 /**
@@ -329,13 +340,8 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
   // drop the document lens's DocEntry id wrapper (the pk lives in the row), then
   // let where/select compose over it. Each call rebuilds the Query so laziness
   // and re-iterability carry through from the document scan.
-  const allRows = (): Query =>
-    query(name, () =>
-      rows
-        .all()
-        .toArray()
-        .map((entry) => entry.doc as unknown as Row),
-    );
+  const rowsOf = (found: Result<DocEntry>) => (): Row[] => found.toArray().map((entry) => entry.doc as unknown as Row);
+  const allRows = (): Query => query(name, rowsOf(rows.all()), (predicate) => rowsOf(rows.find(predicate)));
 
   return {
     name,
@@ -363,6 +369,25 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
     },
     join(other, leftField, rightField) {
       return allRows().join(other, leftField, rightField);
+    },
+    createIndex(column, options) {
+      // A column nobody declared would be an index without entries, and with `unique` a
+      // promise that nothing keeps. An object column has no value that an index holds.
+      const type = Object.hasOwn(schema.columns, column) ? schema.columns[column] : undefined;
+      const inside = Object.entries(schema.columns).some(
+        ([name, t]) => t === "object" && column.startsWith(`${name}.`),
+      );
+      if (type === "object" || (type === undefined && !inside)) {
+        throw new LibreDbError(
+          "INVALID_ARGUMENT",
+          `${JSON.stringify(column)} cannot be indexed: ` +
+            "it is no string, number or boolean column and no path into an object column",
+        );
+      }
+      return rows.createIndex(column, options);
+    },
+    dropIndex(column) {
+      return rows.dropIndex(column);
     },
   };
 }

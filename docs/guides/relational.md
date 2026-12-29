@@ -27,8 +27,6 @@ users.insert({ id: "2", name: "Grace", age: 45, active: false });
 
 users.get("1"); // { id: "1", name: "Ada", age: 36, active: true }
 users.get("missing"); // undefined
-
-db.close();
 ```
 
 A column type is one of `"string"`, `"number"`, `"boolean"`, or `"object"` (a plain JSON object). A
@@ -128,8 +126,30 @@ users.join(orders, "id", "userId").select("users.name", "orders.total").toArray(
 //   { "users.name": "Ada Lovelace", "orders.total": 42 },
 //   { "users.name": "Ada Lovelace", "orders.total": 7 },
 // ]
+
+db.close();
 ```
 
-`where` is O(n) in the table size and `join` is O(n*m) — nested-loop, no indexes (the same deliberate
-v1 omission as the document lens). Unmatched rows on either side are dropped (inner join), and a left
+`where` is O(n) in the table size, unless an index answers it, and `join` is O(n*m), a nested loop that
+uses no index. Unmatched rows on either side are dropped (inner join), and a left
 key matching several right rows fans out to several result rows.
+
+## Indexes
+
+A table has the same indexes as a collection:
+
+```ts
+people.createIndex("name", { unique: true });
+people.createIndex("team");
+
+people.where({ team: "research" }).where({ active: true }).toArray(); // the first where() uses the index
+
+people.insert({ id: "4", name: "Ada", team: "ops", active: true });
+// throws NOT_UNIQUE: "name" is unique in "people": "4" cannot have "Ada", which "1" has
+```
+
+The first `where` on the table uses an index if it asks one column for one value. What follows it,
+and what stands behind `select` or `join`, filters the rows it is given. A string, number or boolean column
+can be indexed, and a path into an `"object"` column. Anything else is refused with `INVALID_ARGUMENT`. The
+[document guide](./document.md#indexes) says the rest: what an index holds, what `STALE_INDEX` means, and
+when an index does not pay.

@@ -18,24 +18,25 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 
 | File | Responsibility | Total | Code |
 |---|---|---:|---:|
-| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1203 | 572 |
-| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 368 | 158 |
-| `src/cli/run.ts` | CLI command implementations | 411 | 294 |
-| `src/lens/document.ts` | Document lens | 267 | 116 |
+| `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1210 | 574 |
+| `src/lens/relational.ts` | Relational lens (CRUD, query, joins) | 393 | 178 |
+| `src/cli/run.ts` | CLI command implementations | 412 | 295 |
+| `src/lens/document.ts` | Document lens | 349 | 187 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 567 | 318 |
-| `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 295 | 117 |
-| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 329 | 244 |
-| `src/lens/kv.ts` | KV lens (the proof layer) | 133 | 63 |
+| `src/lens/index-store.ts` | Secondary indexes: keys, upkeep, comparison with the documents | 229 | 147 |
+| `src/lens/catalog.ts` | Catalog / reserved-namespace contract | 274 | 112 |
+| `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 390 | 296 |
+| `src/lens/kv.ts` | KV lens (the proof layer) | 141 | 67 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
-| `src/query/match.ts` | What a predicate means: paths, equality, order, operators | 179 | 90 |
+| `src/query/match.ts` | What a predicate means: paths, equality, order, operators | 192 | 93 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
 | `src/lens/types.ts` | Shared types | 70 | 16 |
-| `src/browser.ts` | Browser entry / export surface | 180 | 84 |
+| `src/browser.ts` | Browser entry / export surface | 183 | 86 |
 | `src/index.ts` | Public entry / export surface | 68 | 34 |
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
-| `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
+| `src/adapter/store.ts` | FS/store adapter interface | 42 | 5 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4564** | **2353** |
+| **Subtotal** | | **4979** | **2651** |
 
 ## Simulation / test-running harness (DST)
 
@@ -55,9 +56,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4564 | 2353 |
+| Shipped engine | 4979 | 2651 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5523** | **2888** |
+| **All production source** | **5938** | **3186** |
 
 ## Shipped size
 
@@ -66,9 +67,9 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.708 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~76 kB | The download (`bun pm pack`): 37 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~238 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| Public entry, bundled | **7.981 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| npm tarball | ~81 kB | The download (`bun pm pack`): 39 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~257 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
 under a **8.75 kB** budget (and the browser entry under **8 kB**) as part of
@@ -78,7 +79,7 @@ byte-level analog of the core line-count discipline.
 
 ## Notes
 
-- The entire durability core lives in a single file (`src/core.ts`, 572 lines of
+- The entire durability core lives in a single file (`src/core.ts`, 574 lines of
   code), with everything else being thin lenses, adapters, and tooling layered
   on top — consistent with the FoundationDB-style architecture described in
   `DESIGN.md`.

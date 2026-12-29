@@ -73,6 +73,11 @@ collection appear alongside any raw `kv` prefix groups. You still read and edit 
 editor through their underlying keys (`users:1`, `people:1`, …) with the usual `get` / `put` /
 `prefix` / `range` commands.
 
+The editor of Studio 2.8.0 writes through `kv`, so a `put` or `delete` on a row leaves the
+[indexes](./guides/document.md#stale_index) of its collection as they were. If a row and its index then
+disagree, the next lookup through that index throws `STALE_INDEX` in your application, and `createIndex()`
+with the arguments the index was created with builds it again.
+
 ## How the sidebar tree is built
 
 A `.libredb` file is raw ordered key-value bytes; the bytes alone do not say which lens a namespace

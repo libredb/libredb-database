@@ -25,8 +25,6 @@ store.set("user:2", "Grace");
 
 store.get("user:1"); // "Ada"
 store.get("missing"); // undefined
-
-db.close();
 ```
 
 ## Writes report what they changed
@@ -85,6 +83,8 @@ db.transact((tx) => {
   tx.set(encode.encode("from"), encode.encode("90"));
   tx.set(encode.encode("to"), encode.encode("110"));
 }); // both writes commit together, or neither does
+
+db.close();
 ```
 
 The body must be synchronous. Load what you need first, then write it in one transaction. A callback
@@ -103,3 +103,7 @@ db.transact((tx) => {
 ```
 
 The kernel speaks raw bytes on purpose; the `kv` lens is the string-ergonomic face over it.
+
+A document or a row that you write through `kv`, under its key `<collection>:<id>`, does not reach the
+[indexes](./document.md#stale_index) of its collection: the next lookup through one of them then throws
+`STALE_INDEX` if they disagree.
