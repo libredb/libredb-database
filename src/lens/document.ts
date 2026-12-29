@@ -242,16 +242,18 @@ export function collectionHandle(
       assertWellFormedText(id, "document id");
       const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
       run((tx, indexes, entry) => {
+        // Read once for all indexes, and not at all without one. A stored document that
+        // cannot be read stops the write here.
+        const [before, after] = indexes.length > 0 ? [read(tx, id), decodeDoc(bytes)] : [];
         for (const index of indexes) {
           // A plain index can be wrong here and is only not made worse. A unique one
           // would let a duplicate through.
           if (index.unique) assertAgrees(store, tx, collection, index, rows(tx));
-          assertUnique(tx, collection, index, id, decodeDoc(bytes));
+          assertUnique(tx, collection, index, id, after);
         }
-        // Nothing is refused from here on. A stored document that cannot be read stops the
-        // first maintain(), in front of the first write.
+        // Nothing is refused from here on.
         changing(collection, () => {
-          for (const { field } of indexes) maintain(tx, collection, field, id, read(tx, id), decodeDoc(bytes));
+          for (const { field } of indexes) maintain(tx, collection, field, id, before, after);
           // Register this collection in the catalog on its first write (DESIGN.md
           // section 6.3), inside the write's own transaction, so the registration and
           // the document are durable together.
@@ -276,8 +278,9 @@ export function collectionHandle(
       return run((tx, indexes) => {
         const key = keyOf(collection, id);
         if (tx.get(key) === undefined) return { changed: 0 };
+        const before = indexes.length > 0 ? read(tx, id) : undefined;
         return changing(collection, () => {
-          for (const { field } of indexes) maintain(tx, collection, field, id, read(tx, id), undefined);
+          for (const { field } of indexes) maintain(tx, collection, field, id, before, undefined);
           tx.delete(key);
           return { changed: 1 };
         });
@@ -337,10 +340,9 @@ export function collectionHandle(
       return run((tx, indexes, entry) => {
         const rest = indexes.filter((index) => index.field !== field);
         if (entry === undefined || rest.length === indexes.length) return { changed: 0 };
-        return changing(collection, () => {
-          writeEntry(tx, collection, { ...entry, indexes: rest });
-          return { changed: clear(tx, collection, field) };
-        });
+        // The definition first: should this end half way, entries without one mislead nobody.
+        writeEntry(tx, collection, { ...entry, indexes: rest });
+        return { changed: clear(tx, collection, field) };
       });
     },
   };
