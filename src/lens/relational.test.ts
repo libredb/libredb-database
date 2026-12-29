@@ -717,6 +717,7 @@ describe("relational nullable columns", () => {
     const one = { id: "1", n: 1, nick: null, m: null, toString: null };
     expect(t.all().toArray()).toEqual([one, JSON.parse(raw) as Row]);
     expect(t.get("2")).toEqual(JSON.parse(raw) as Row);
+    expect(Object.keys(Object(t.get("2")) as object)).not.toContain("nick"); // toEqual does not see it on a list
     expect(t.where({ nick: null }).toArray()).toEqual([one]);
     expect(t.createIndex("nick")).toEqual({ changed: 1 });
     expect(t.where({ nick: null }).toArray()).toEqual([one]);

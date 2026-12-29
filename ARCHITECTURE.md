@@ -609,8 +609,9 @@ What it *adds* over the document lens is the **schema**:
 - `validateRow` is strict: missing column, wrong type, or unknown field is a loud
   error on insert -- no silent coercion or dropping.
 - A nullable column that a stored row does not have is null for every reader. One
-  function, `complete` in `table()`, sees to that where a row is decoded, for the
-  queries and for the indexes alike. The stored bytes stay as they are.
+  function, which `table()` hands to `collectionHandle()` as `complete`, sees to that
+  where a row is decoded, for the queries and for the indexes alike. The stored bytes
+  stay as they are.
 
 On top of that it offers a small chainable query surface, all evaluated in-engine
 over materialized rows:
