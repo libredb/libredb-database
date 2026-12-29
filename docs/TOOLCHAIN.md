@@ -410,7 +410,7 @@ least-privilege `permissions: contents: read`. Bump the pins by resolving the ne
   fork-triggered runs, so the scan would fail through no fault of the contributor. Fork contributions are
   analyzed after they merge to main; the `gate` (ci.yml) still runs on their PR.
 - **Publish** (`.github/workflows/publish.yml`): triggers ONLY on `release: [published]` (never on push/PR),
-  runs the full gate, then `npm publish` authenticated via npm trusted publishing: npmjs.com trusts this
+  runs the full gate and `scripts/node-smoke.mjs`, then `npm publish` authenticated via npm trusted publishing: npmjs.com trusts this
   repository and this workflow file, so there is no npm token to store or renew. It needs npm 11.5.1 or
   later, hence Node 24 in that job. npm runs `prepublishOnly` (build + attw + publint) automatically.
   Releasing = create a tag + GitHub Release.

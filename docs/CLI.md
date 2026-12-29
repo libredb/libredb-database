@@ -25,7 +25,7 @@ bunx @libredb/libredb <command> <path> [args]    # bun
 npm install -g @libredb/libredb        # then: libredb <command> ...
 ```
 
-Run with no arguments (or `--help`) to print usage:
+Run with no arguments (or `--help`) to print usage, with `--version` to print the version:
 
 ```sh
 $ libredb
@@ -45,6 +45,7 @@ Usage:
 Options:
   --force                            Remove a write lock whose holder is no longer alive
   --raw                              Print values verbatim (default escapes control characters)
+  --version                          Print the version of libredb
 ```
 
 ---

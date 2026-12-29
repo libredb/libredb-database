@@ -20,7 +20,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 |---|---|---:|---:|
 | `src/core.ts` | Durability core (ordered KV, transactions, WAL/recovery, on-disk format) | 1210 | 574 |
 | `src/lens/relational.ts` | Relational lens (CRUD, query, joins, order) | 488 | 236 |
-| `src/cli/run.ts` | CLI command implementations | 412 | 295 |
+| `src/cli/run.ts` | CLI command implementations | 418 | 301 |
 | `src/lens/document.ts` | Document lens | 393 | 215 |
 | `src/adapter/node-fs.ts` | Node/Bun file-system adapter (fd reads, fsync, lock) | 572 | 322 |
 | `src/lens/index-store.ts` | Secondary indexes: keys, upkeep, comparison with the documents | 230 | 148 |
@@ -37,7 +37,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 42 | 5 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **5198** | **2784** |
+| **Subtotal** | | **5204** | **2790** |
 
 ## Simulation / test-running harness (DST)
 
@@ -57,9 +57,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 5198 | 2784 |
+| Shipped engine | 5204 | 2790 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **6157** | **3319** |
+| **All production source** | **6163** | **3325** |
 
 ## Shipped size
 

@@ -71,6 +71,9 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      # The gate runs on Bun. This is what it built, under Node, before anybody can
+      # install it: files, the lock, the CLI, and the types without @types/node.
+      - run: env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL node scripts/node-smoke.mjs
       # npm publish runs prepublishOnly (build + attw + publint) automatically.
       # --provenance attaches a signed attestation binding the tarball to this
       # repo, commit, and workflow (verifiable via `npm audit signatures`).
