@@ -91,10 +91,15 @@ describe("relational insert-time row validation", () => {
     expect(() => users.insert({ ...validUser, profile: [1, 2, 3] } as Row)).toThrow(/profile.*object/i);
   });
 
-  test("rejects null for any column (no nullable columns in v1)", () => {
-    const users = table(open(), "users", userSchema);
-    expect(() => users.insert({ ...validUser, profile: null } as unknown as Row)).toThrow(/profile.*object/i);
-  });
+  test.each(["id", "age", "active", "profile"])(
+    "rejects null for any column (no nullable columns in v1): %s",
+    (column) => {
+      const users = table(open(), "users", userSchema);
+      expect(() => users.insert({ ...validUser, [column]: null } as unknown as Row)).toThrow(
+        `column "${column}" expected ${userSchema.columns[column]}, got object`,
+      );
+    },
+  );
 
   // The example of issue #119: it was stored as { weight: null, nested: { ok: null } }.
   test("refuses a number that JSON cannot hold inside an object column, at any depth", () => {

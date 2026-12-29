@@ -673,6 +673,25 @@ describe("doc collection: find() with operators and paths", () => {
     );
   });
 
+  test.each([
+    [{ $or: [{ v: 1 }, { v: 2 }] }, "$or"],
+    [{ $not: { v: 1 } }, "$not"],
+    [{ $gt: 1 }, "$gt"],
+    [{ v: 1, $schema: "a" }, "$schema"],
+  ] as [Predicate, string][])("refuses %j: what begins with $ is no field", (asked, name) => {
+    expect(refusal(() => doc(open(), "empty").find(asked))).toBe(
+      `INVALID_ARGUMENT: libredb: ${name} stands where a field is named; if a field is called that, ask for it with $eq`,
+    );
+  });
+
+  test("a field that is called so is asked for with an operator, and as a step of a path like any other", () => {
+    const c = doc(open(), "c");
+    c.put("1", { $id: "a", ref: { $id: "x" } });
+    c.put("2", { $id: "b", ref: { $id: "y" } });
+    expect([...c.find({ $id: { $eq: "a" } })].map((entry) => entry.id)).toEqual(["1"]);
+    expect([...c.find({ "ref.$id": "y" })].map((entry) => entry.id)).toEqual(["2"]);
+  });
+
   test("a name every object inherits is no operator", () => {
     expect(refusal(() => doc(open(), "empty").find({ v: { $eq: 1, toString: 1 } } as Predicate))).toBe(
       `INVALID_ARGUMENT: libredb: ${unknown("toString")}`,

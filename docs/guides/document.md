@@ -29,8 +29,8 @@ document — and the boundary is exact, so `users` and `users2` stay fully separ
 A document is a JSON object. `put()` refuses anything that JSON does not write as one (`null`, a text,
 an array, a `Date`) with `code: "INVALID_ARGUMENT"`, and stores nothing. It refuses `NaN` and the
 infinities inside a document in the same way, because JSON would store `null` for them. The rest is what
-`JSON.stringify` makes of it: a `Date` in a field becomes its text, and a field that is `undefined` is
-left out.
+`JSON.stringify` makes of it: a `Date` in a field becomes its text (an invalid one becomes `null`), and a
+field that is `undefined` is left out.
 
 ## Writes report what they changed
 
@@ -101,10 +101,12 @@ members.find({ age: { $ne: 36 } }).toArray(); // Grace and Edsger, who has no ag
 - **Nothing is converted.** `{ $gt: 1 }` does not match the text `"2"`. Text is ordered by code point, as
   the keys are.
 - **A missing field matches only `$ne`.** It is not `null` either: `{ age: null }` finds a stored `null`.
-- **A value that has a key with `$` itself is asked for with `$eq`:** `{ ref: { $eq: { $id: "a" } } }`.
-- **What cannot be asked is an error**, at the call and not at the first row: an unknown operator, or a value
-  that JSON cannot hold (`undefined`, `NaN`, a `Date`), throws `code: "INVALID_ARGUMENT"`. A `Date` is
-  stored as its text, so ask with the text: `{ at: { $gte: since.toISOString() } }`.
+- **A value that has a key with `$` itself is asked for with `$eq`:** `{ ref: { $eq: { $id: "a" } } }`. So is a
+  field whose name begins with it: `{ $id: { $eq: "a" } }`.
+- **What cannot be asked is an error**, at the call and not at the first row: an unknown operator, one that
+  stands where a field is named (there is no `{ $or: [...] }`), or a value that JSON cannot hold (`undefined`,
+  `NaN`, a `Date`), throws `code: "INVALID_ARGUMENT"`. A `Date` is stored as its text, so ask with the text:
+  `{ at: { $gte: since.toISOString() } }`.
 
 ### Paths
 

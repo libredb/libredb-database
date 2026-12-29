@@ -27,7 +27,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/doctor.ts` | The CLI's diagnosis of a file and its lock | 329 | 244 |
 | `src/lens/kv.ts` | KV lens (the proof layer) | 133 | 63 |
 | `src/adapter/opfs.ts` | Browser OPFS adapter, with compaction inside its one file | 322 | 189 |
-| `src/query/match.ts` | What a predicate means: paths, equality, order, operators | 173 | 87 |
+| `src/query/match.ts` | What a predicate means: paths, equality, order, operators | 179 | 90 |
 | `src/query/range.ts` | Range-query helpers | 70 | 19 |
 | `src/lens/types.ts` | Shared types | 70 | 16 |
 | `src/browser.ts` | Browser entry / export surface | 180 | 84 |
@@ -35,7 +35,7 @@ model lenses on top of it, the file-system adapters, the browser entry, and the 
 | `src/cli/readonly-fs.ts` | Read-only file system for CLI reads | 51 | 29 |
 | `src/adapter/store.ts` | FS/store adapter interface | 35 | 4 |
 | `src/cli/main.ts` | CLI entry point | 16 | 6 |
-| **Subtotal** | | **4557** | **2350** |
+| **Subtotal** | | **4563** | **2353** |
 
 ## Simulation / test-running harness (DST)
 
@@ -55,9 +55,9 @@ ship in the product. Kept separate from the shipped engine.
 
 | Category | Total | Code |
 |---|---:|---:|
-| Shipped engine | 4557 | 2350 |
+| Shipped engine | 4563 | 2353 |
 | Simulation harness | 959 | 535 |
-| **All production source** | **5516** | **2885** |
+| **All production source** | **5522** | **2888** |
 
 ## Shipped size
 
@@ -66,7 +66,7 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 
 | What | Size | Meaning |
 |---|---:|---|
-| Public entry, bundled | **6.667 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
+| Public entry, bundled | **6.697 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
 | npm tarball | ~76 kB | The download (`bun pm pack`): 37 files including `.js`, `.d.ts` types, README, and LICENSE. |
 | Unpacked `dist/` | ~238 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 

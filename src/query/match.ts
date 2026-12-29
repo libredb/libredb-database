@@ -40,7 +40,8 @@ export interface Operators {
  * What `find()` and `where()` take: a value or {@link Operators} for each field, all
  * of which must hold. A field is a top-level name or a path into nested objects,
  * `address.city` (see {@link valueAt}). An object whose keys begin with `$` is read as
- * operators, any other value as itself.
+ * operators, any other value as itself. A field whose own name begins with `$` takes
+ * operators only, `{ $id: { $eq: "a" } }`: a bare `{ $or: [...] }` is a mistake.
  */
 export type Predicate = { readonly [field: string]: JsonValue | Operators };
 
@@ -108,10 +109,11 @@ export function compare(a: JsonValue | undefined, b: JsonValue | undefined): num
   if (a === b) return typeof a === "undefined" ? NaN : 0; // also for two infinities, whose difference is none
   if (typeof a !== "string") return Number(a) - Number(b);
   // Up to the first difference both texts have the same units, so walking them unit by
-  // unit meets the first pair of code points that differ.
+  // unit meets the first pair of code points that differ. There is one, at the end of the
+  // shorter text at the latest, because they are not equal.
   for (let i = 0; ; i++) {
     const order = (a.codePointAt(i) ?? -1) - ((b as string).codePointAt(i) ?? -1);
-    if (order !== 0 || i >= a.length) return order;
+    if (order !== 0) return order;
   }
 }
 
@@ -152,6 +154,10 @@ export function matcher(predicate: Predicate): (document: Doc) => boolean {
       );
     }
     if (!isObject(wanted) || !Object.keys(wanted).some((key) => key.startsWith("$"))) {
+      // { $or: [...] } or { $gt: 5 }: no document has such a field, so the answer would be "no rows".
+      if (field.startsWith("$")) {
+        return refuse(`${field} stands where a field is named; if a field is called that, ask for it with $eq`);
+      }
       return (document: Doc) => deepEqual(valueAt(document, field), wanted);
     }
     const operators = Object.entries(wanted).map(([name, operand]) => {
