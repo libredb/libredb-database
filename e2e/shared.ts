@@ -112,9 +112,23 @@ export const everyLens = (db: Database): void => {
   const taken = thrownBy(() => people.insert({ id: "p3", name: "Ada", age: 1 }), "a second row with a unique value");
   same(nameOf(taken), "NOT_UNIQUE", "a second row with a unique value");
 
+  // A column that came later: the rows from before have null there, for a scan and for an index.
+  const grown = { primaryKey: "id", columns: { ...schema.columns, nick: "string?" } } as const;
+  const later = table(db, "people", grown, { evolve: true });
+  later.insert({ id: "p4", name: "Edsger", age: 72, nick: "ewd" });
+  const nameless = [{ name: "Grace" }, { name: "Ada" }];
+  const byAge = () => later.where({ nick: null }).orderBy("age", "desc").select("name").toArray();
+  same(byAge(), nameless, "rows without the later column, the oldest first");
+  same(later.createIndex("nick"), { changed: 3 }, "createIndex on the later column");
+  same(byAge(), nameless, "rows without the later column, through the index");
+
+  const inPeople = [
+    { field: "name", unique: true },
+    { field: "nick", unique: false },
+  ];
   const kinds = [
     ["notes", { kind: "document", indexes: [{ field: "author.name", unique: false }] }],
-    ["people", { kind: "relational", schema, indexes: [{ field: "name", unique: true }] }],
+    ["people", { kind: "relational", schema: grown, indexes: inPeople }],
   ];
   same([...catalog(db)], kinds, "catalog");
 };
