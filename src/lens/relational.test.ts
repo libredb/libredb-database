@@ -5,9 +5,9 @@ import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { kv, open } from "../index.ts";
+import { type Database, kv, open } from "../index.ts";
 import { collectionHandle, type Doc } from "./document.ts";
-import { table, type TableSchema, type Row } from "./relational.ts";
+import { table, type Table, type TableSchema, type Row } from "./relational.ts";
 
 // A schema exercising every column type, so type validation is checked across
 // the full string|number|boolean|object set, not just one.
@@ -725,6 +725,105 @@ describe("relational nullable columns", () => {
     const pair = { "l.id": "3", "l.k": "a", "r.id": "6", "r.k": "a" };
     expect(left.join(right, "k", "k").toArray()).toEqual([pair]);
   });
+});
+
+describe("relational orderBy", () => {
+  const schema: TableSchema = {
+    primaryKey: "id",
+    columns: { id: "string", v: "string?", n: "number?", b: "boolean?", m: "object?" },
+  };
+  const filled = (...rows: Row[]): { db: Database; t: Table } => {
+    const db = open();
+    const t = table(db, "t", schema);
+    for (const row of rows) t.insert(row);
+    return { db, t };
+  };
+  const ids = (query: Iterable<Row>): string => [...query].map((row) => row["id"]).join(" ");
+  const five = (): Table =>
+    filled(
+      { id: "1", v: "b" },
+      { id: "2", v: null },
+      { id: "3", v: "\u{10000}" },
+      { id: "4", v: "\ue000" },
+      { id: "5", v: "b" },
+    ).t;
+
+  test("null first, text by code point, and equal rows in the order they had", () => {
+    const t = five();
+    expect(ids(t.orderBy("v"))).toBe("2 1 5 4 3");
+    expect(ids(t.orderBy("v", "asc"))).toBe("2 1 5 4 3");
+    expect(ids(t.orderBy("v", "desc"))).toBe("3 4 1 5 2");
+    expect(ids(t.orderBy("id", "desc").orderBy("v"))).toBe("2 5 1 4 3");
+  });
+
+  test("numbers as numbers, false before true, and a path into an object column", () => {
+    const { t } = filled(
+      { id: "1", n: 10, b: true, m: { city: "Izmir" } },
+      { id: "2", n: 9, b: false, m: { city: "Ankara" } },
+      { id: "3", n: -1 },
+    );
+    expect(ids(t.orderBy("n"))).toBe("3 2 1");
+    expect(ids(t.orderBy("b", "desc"))).toBe("1 2 3");
+    expect(ids(t.where({ "m.city": { $gte: "" } }).orderBy("m.city"))).toBe("2 1");
+  });
+
+  test("two infinities that somebody stored raw are equal", () => {
+    const { db, t } = filled({ id: "3", n: 5 });
+    kv(db).set("t:1", '{"id":"1","n":1e999}');
+    kv(db).set("t:2", '{"id":"2","n":1e999}');
+    expect(ids(t.orderBy("n"))).toBe("3 1 2");
+    expect(ids(t.orderBy("n", "desc"))).toBe("1 2 3");
+  });
+
+  test("works on what comes before it in the chain, joined rows too", () => {
+    const t = five();
+    expect(ids(t.where({ v: "b" }).orderBy("id", "desc"))).toBe("5 1");
+    expect(() => t.select("v").orderBy("id").toArray()).toThrow('cannot order by "id"');
+    const joined = t.join(t, "id", "id").orderBy("t.v", "desc").select("t.id").toArray();
+    expect(joined.map((row) => row["t.id"]).join(" ")).toBe("3 4 1 5 2");
+  });
+
+  test("is lazy and sees what was inserted later", () => {
+    const { t } = filled({ id: "1", n: 2 });
+    const sorted = t.orderBy("n");
+    t.insert({ id: "2", n: 1 });
+    expect(ids(sorted)).toBe("2 1");
+  });
+
+  test.each<[direction: unknown, said: string]>([
+    ["up", '"up"'],
+    [null, "null"],
+    ["toString", '"toString"'],
+  ])("a direction of %p is refused at the call", (direction, said) => {
+    const { t } = filled();
+    expect(() => t.orderBy("n", direction as "asc")).toThrow(refused(`orderBy() takes "asc" or "desc", not ${said}`));
+  });
+
+  test("what has no order is refused when it is iterated, and an empty table has nothing to refuse", () => {
+    const none = (column: string): object =>
+      refused(`cannot order by "${column}": a row has no string, number, boolean or null there`);
+    const { t } = filled({ id: "1", n: 1, m: { a: [1], k: 1 } });
+    for (const column of ["nope", "m", "m.a", "toString"]) {
+      expect(() => t.orderBy(column).toArray()).toThrow(none(column));
+    }
+    expect(filled().t.orderBy("nope").toArray()).toEqual([]);
+  });
+
+  test("two types are refused wherever they stand, and named in the order of the rows", () => {
+    for (const between of [[], [{ id: "2", m: { k: null } }]]) {
+      const { t } = filled({ id: "1", m: { k: "a" } }, ...between, { id: "3", m: { k: 1 } });
+      for (const direction of ["asc", "desc"] as const) {
+        expect(() => t.orderBy("m.k", direction).toArray()).toThrow(
+          refused('cannot order by "m.k": it holds a string and a number'),
+        );
+      }
+    }
+  });
+
+  /** The error of a refusal with this text. */
+  function refused(text: string): object {
+    return expect.objectContaining({ code: "INVALID_ARGUMENT", message: `libredb: ${text}` });
+  }
 });
 
 describe("relational insert durability", () => {

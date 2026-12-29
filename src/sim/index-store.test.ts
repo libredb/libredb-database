@@ -15,9 +15,10 @@ import { expect, test } from "bun:test";
 
 import { type Database, LibreDbError, open, type Transaction } from "../core.ts";
 import type { Store } from "../adapter/store.ts";
-import { catalog } from "../lens/catalog.ts";
+import { catalog, type IndexDefinition } from "../lens/catalog.ts";
 import { type Doc, doc, type DocCollection, type JsonValue } from "../lens/document.ts";
 import { kv } from "../lens/kv.ts";
+import { type ColumnType, type Row, table, type TableSchema } from "../lens/relational.ts";
 import { mulberry32 } from "./prng.ts";
 import { SimFS } from "./simfs.ts";
 
@@ -303,6 +304,127 @@ test(
     expect(tally.stale).toBeGreaterThan(0);
     expect(tally.refused).toBeGreaterThan(0);
     expect(tally.late).toBeGreaterThan(0);
+    if (process.env.LIBREDB_DST_TALLY) console.log(tally);
+  },
+  TIMEOUT,
+);
+
+/** A table that gains columns while it is used. The rows from before have no value in the
+ * file for them, and an index on such a column has to know what a reader gets. One of the
+ * columns takes the name of a path, `m.k`, on which there may be an index already. */
+function runTable(seed: number, tally: Tally): void {
+  const rng = mulberry32(seed ^ 0x2f6e2b1);
+  const pick = <T>(from: readonly T[]): T => from[Math.floor(rng() * from.length)] as T;
+  const fs = new SimFS(seed);
+  let db = open({ path: "wal", fs });
+  const model = new Map<string, Row>();
+  const values: { readonly [type: string]: readonly Row[string][] } = {
+    "string?": ["1", "a", null],
+    "number?": [1, 0, null],
+    "boolean?": [true, null],
+    "object?": [{ k: "1" }, { k: 1 }, { k: null }, {}, null],
+    string: ["1", "a"],
+  };
+  let columns: { [name: string]: ColumnType } = { id: "string", a: "string", m: "object?" };
+  const schema = (): TableSchema => ({ primaryKey: "id", columns });
+  let handle = table(db, "t", schema());
+  const indexes = (): readonly IndexDefinition[] => catalog(db).get("t")?.indexes ?? [];
+  /** What can be indexed and asked for: every column but the object, and the path into it. */
+  const names = (): string[] => [...new Set([...Object.keys(columns), "m.k"])].filter((name) => name !== "m");
+  /** What a reader finds under a name, or undefined. */
+  const held = (row: Row, name: string): unknown =>
+    Object.hasOwn(columns, name) ? (row[name] ?? null) : (row["m"] as Row | null | undefined)?.["k"];
+  /** Whether the index on `m.k` is still the one on the path, and there is a column now. */
+  let behind = false;
+
+  for (let step = 0; step < STEPS; step++) {
+    const at = `table, seed ${seed}, step ${step}`;
+    const dice = rng();
+    if (dice < 0.5) {
+      const row: Row = { id: pick(IDS) };
+      for (const [name, type] of Object.entries(columns)) {
+        if (name !== "id" && (type === "string" || rng() < 0.7)) row[name] = pick(values[type] ?? []);
+      }
+      handle.insert(row);
+      model.set(row["id"] as string, row);
+    } else if (dice < 0.6) {
+      const id = pick(IDS);
+      expect(handle.delete(id), at).toEqual({ changed: model.delete(id) ? 1 : 0 });
+    } else if (dice < 0.75) {
+      const name = pick(names());
+      handle.createIndex(name);
+      if (name === "m.k") behind = false;
+    } else if (dice < 0.8) {
+      const name = pick(names());
+      handle.dropIndex(name);
+      if (name === "m.k") behind = false;
+    } else if (dice < 0.9) {
+      const [before, kept, known] = [handle, columns, indexes()];
+      const added: ColumnType = pick(["string?", "number?", "boolean?"]);
+      const name = rng() < 0.3 ? "m.k" : `c${Object.keys(kept).length}`;
+      columns = { ...kept, ...(rng() < 0.3 ? { a: "string?" } : { [name]: kept[name] ?? added }) };
+      const changed = kept["a"] !== columns["a"] || Object.keys(kept).length < Object.keys(columns).length;
+      if (rng() < 0.3) {
+        // In a transaction of a caller who gives up. Nothing has happened then.
+        const enough = new Error("the caller gives up");
+        expect(() =>
+          db.transact((tx) => {
+            const inside = table({ transact: (run) => run(tx), within: db }, "t", schema(), { evolve: true });
+            for (const one of names()) inside.createIndex(one);
+            inside.insert({ id: "1", a: "a" });
+            throw enough;
+          }),
+        ).toThrow(enough);
+        columns = kept;
+      } else {
+        handle = table(db, "t", schema(), { evolve: true });
+        if (changed) expect(() => before.get("1"), at).toThrow("call table() again");
+        const isNew = !Object.hasOwn(kept, "m.k") && Object.hasOwn(columns, "m.k");
+        if (isNew && known.some(({ field }) => field === "m.k")) behind = true;
+      }
+      expect(indexes(), at).toEqual(known);
+      expect(catalog(db).get("t")?.schema, at).toEqual(schema());
+    } else {
+      if (dice < 0.93) db.compact();
+      else fs.crash();
+      db = open({ path: "wal", fs });
+      handle = table(db, "t", schema());
+    }
+
+    const sorted = [...model].sort(([a], [b]) => byBytes(a, b));
+    for (const name of names()) {
+      for (const value of ["1", "a", 1, 0, true, null]) {
+        const what = `${at}: ${name} = ${JSON.stringify(value)}`;
+        let found: Row[];
+        try {
+          found = handle.where({ [name]: value }).toArray();
+        } catch (error) {
+          expect([behind && name === "m.k", (error as LibreDbError).code], `${what}: ${String(error)}`).toEqual([
+            true,
+            "STALE_INDEX",
+          ]);
+          tally.stale++;
+          continue;
+        }
+        const expected = sorted.filter(([, row]) => held(row, name) === value).map(([id]) => id);
+        expect(
+          found.map((row) => row["id"]),
+          what,
+        ).toEqual(expected);
+        for (const row of found) expect(Object.keys(row).sort(), what).toEqual(Object.keys(columns).sort());
+        if (value === null && expected.length > 0 && indexes().some(({ field }) => field === name)) tally.indexed++;
+      }
+    }
+  }
+}
+
+test(
+  `an index on a column that is younger than the rows answers like a scan (${SEED_COUNT} seeds)`,
+  () => {
+    const tally: Tally = { indexed: 0, stale: 0, refused: 0 };
+    for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) runTable(seed, tally);
+    expect(tally.indexed).toBeGreaterThan(0);
+    expect(tally.stale).toBeGreaterThan(0);
     if (process.env.LIBREDB_DST_TALLY) console.log(tally);
   },
   TIMEOUT,

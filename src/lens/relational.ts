@@ -30,7 +30,7 @@ import { distrust } from "./index-store.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
-import { deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
+import { compare, deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
 
 /** The JSON shapes a column can hold: the three scalars, and an object. An array is no
  * column type. */
@@ -129,6 +129,14 @@ export interface Query extends Result<Row> {
    * a joined result the columns are the qualified `table.column` names, so
    * projecting `"users.id"` works the same as any column. */
   select(...columns: string[]): Query;
+  /** The rows sorted by `column`, which can be a path into an object column. Ascending
+   * unless `direction` is `"desc"`, in the order of `$lt` and `$gt`, with null before
+   * every value. Rows that are equal there keep the order they had, also with `"desc"`,
+   * so the last `orderBy` of a chain is the first criterion.
+   *
+   * A row without a value there, an object or an array, and values of two types have no
+   * order and are an error. Cost: O(n log n) over all rows, with or without an index. */
+  orderBy(column: string, direction?: "asc" | "desc"): Query;
   /**
    * Inner equi-join this query's rows against `other`'s on `this[leftField]`
    * deeply equal to `other[rightField]`, returning a chainable {@link Query} of
@@ -168,6 +176,28 @@ function project(row: Row, columns: readonly string[]): Row {
     }
   }
   return out;
+}
+
+/** `rows` in the order of `column`; see {@link Query.orderBy}. */
+function sortRows(rows: readonly Row[], column: string, sign: 1 | -1): Row[] {
+  const refuse = (what: string): never => {
+    throw new LibreDbError("INVALID_ARGUMENT", `cannot order by ${JSON.stringify(column)}: ${what}`);
+  };
+  let type: string | undefined;
+  const keyed = rows.map((row) => {
+    const key = columnAt(row, column);
+    if (key !== null) {
+      if (compare(key, key) !== 0) refuse("a row has no string, number, boolean or null there");
+      type ??= typeof key;
+      if (type !== typeof key) refuse(`it holds a ${type} and a ${typeof key}`);
+    }
+    return { row, key };
+  });
+  keyed.sort(
+    ({ key: a }, { key: b }) =>
+      sign * (a === null || b === null ? Number(a !== null) - Number(b !== null) : compare(a, b)),
+  );
+  return keyed.map(({ row }) => row);
 }
 
 /** Combine a matched left/right pair into one row whose columns are qualified by
@@ -244,6 +274,14 @@ function query(
     select(...columns) {
       return query(name, () => base.toArray().map((row) => project(row, columns)));
     },
+    orderBy(column, direction = "asc") {
+      // whatever the types say
+      // oxlint-disable-next-line typescript/no-unnecessary-condition
+      if (direction !== "asc" && direction !== "desc") {
+        throw new LibreDbError("INVALID_ARGUMENT", `orderBy() takes "asc" or "desc", not ${JSON.stringify(direction)}`);
+      }
+      return query(name, () => sortRows(base.toArray(), column, direction === "asc" ? 1 : -1));
+    },
     join(other, leftField, rightField) {
       return query(name, () => joinRows(name, base.toArray(), other, leftField, rightField));
     },
@@ -290,6 +328,9 @@ export interface Table {
   /** Every row projected to only `columns`. Sugar for `all().select(...columns)`;
    * returns a chainable {@link Query}. */
   select(...columns: string[]): Query;
+  /** Every row, sorted. Sugar for `all().orderBy(column, direction)`; returns a
+   * chainable {@link Query}. */
+  orderBy(column: string, direction?: "asc" | "desc"): Query;
   /** Inner equi-join every row of this table against `other` on
    * `this[leftField]` equal to `other[rightField]`. Sugar for
    * `all().join(other, leftField, rightField)`; returns a chainable {@link Query}
@@ -412,6 +453,9 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
     },
     select(...columns) {
       return allRows().select(...columns);
+    },
+    orderBy(column, direction) {
+      return allRows().orderBy(column, direction);
     },
     join(other, leftField, rightField) {
       return allRows().join(other, leftField, rightField);
