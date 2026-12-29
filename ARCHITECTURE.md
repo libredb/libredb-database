@@ -544,8 +544,7 @@ store.prefix("config:").toArray();      // every key under "config:"
 ### document -- the differentiator lens
 
 A document is a JSON object stored as UTF-8 JSON bytes under a `<collection>:<id>`
-key. The lens adds a JSON codec and by-id CRUD, `add()`, which stores a document under
-a new id that sorts behind the earlier ones (`lens/new-id.ts`), plus two scans:
+key. The lens adds a JSON codec and by-id CRUD, plus two scans:
 
 - `all()` -- every document in the collection, via a prefix scan over
   `<collection>:`. The colon is a sound byte boundary, so a sibling collection
@@ -841,7 +840,7 @@ protecting.
 These are features deliberately left out of v1. They are grouped by where they
 would live, and each group has a single governing reason.
 
-**Document lens.** Omitted: range and composite indexes, the
+**Document lens.** Omitted: range and composite indexes, auto-generated ids, the
 operators `$nin`, `$exists`, `$or`, `$not` and `$regex`, and paths that step into an
 array.
 *Why:* the v1 promise is "real document querying, honestly minimal" -- a full
@@ -943,7 +942,6 @@ by staying small and correct, not by absorbing every feature.
 | `lens/types.ts`       | edge         | shared `Result` / `WriteResult` envelope             |
 | `lens/kv.ts`          | lens         | string-keyed ordered map (proof lens)                |
 | `lens/document.ts`    | lens         | JSON documents, by-id CRUD, scan and find            |
-| `lens/new-id.ts`      | edge         | ids for `add()`, which sort in the order they were made |
 | `lens/relational.ts`  | lens         | schema-validated tables, where/select/orderBy/join   |
 | `lens/index-store.ts` | edge         | secondary indexes: their keys, upkeep, and comparison with the documents |
 | `lens/catalog.ts`     | edge         | reserved namespace, registry, validate-on-reopen, evolution |

@@ -30,36 +30,6 @@ infinities inside a document in the same way, because JSON would store `null` fo
 `JSON.stringify` makes of it: a `Date` in a field becomes its text (an invalid one becomes `null`), and a
 field that is `undefined` is left out.
 
-## Generated ids
-
-`add()` stores a document under a new id and tells you which:
-
-```ts
-const logs = doc(db, "logs");
-
-const first = logs.add({ message: "started" }); // { changed: 1, id: "01kb1m04s6..." }
-logs.add({ message: "ready" });
-
-logs.get(first.id); // { message: "started" }
-logs.all().toArray().map((entry) => entry.doc.message); // ["started", "ready"]
-```
-
-- **An id is 26 characters long and sorts behind the earlier ones**, so `all()` returns the documents in the
-  order in which they were added. That holds within one process, also if its clock is set back. After a
-  restart it holds as long as the clock was not set back.
-- **It never overwrites.** If the id is taken, `add()` throws `code: "NOT_UNIQUE"` and stores nothing.
-- **An id is no secret**: the time is in it, and two of the same millisecond can be neighbours.
-
-For another scheme, or for ids that a test can expect, pass a generator:
-
-```ts
-let n = 0;
-const events = doc(db, "events", { newId: () => `e${++n}` });
-events.add({ kind: "click" }); // { changed: 1, id: "e1" }
-
-const tokens = doc(db, "tokens", { newId: () => crypto.randomUUID() });
-```
-
 ## Writes report what they changed
 
 Like the kv lens, every write returns a `WriteResult` (`{ changed }`):
