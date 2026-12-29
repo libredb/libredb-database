@@ -219,8 +219,10 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   **Update (2026-12-30, blocks that shrink):** recovery changes its blocks in place, and an array that
   shrinks keeps its room. Where most keys of a log are deleted again, a record that stayed took up to
   2,071 bytes of the heap on Node 26 and 1,427 on Bun, instead of 507 and 171 in full blocks. A block is
-  now copied each time its length falls to a power of two: 593 and 237, and no difference in time that we
-  could measure. `core.ts` is 1,216 physical lines and still 577 of code.
+  now copied each time its length falls to a power of two: 593 and 237. An open takes longer where a log
+  brings a block to such a length again and again: 3 to 8% for a queue with 8 jobs waiting, and 9% on
+  Node 26 and 19% on Bun where every second record leaves 64 entries. `core.ts` is 1,216 physical lines
+  and still 577 of code.
 - **Reliability tooling. (RESOLVED 2026-06-24 — DST built and green.)** The open question "how is
   deterministic simulation testing actually implemented in a TS project" is now answered by shipped,
   green code, exactly per the §6.4 locked design: an injectable FS seam in `core.ts` (S1), a seeded

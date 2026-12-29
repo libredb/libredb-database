@@ -101,10 +101,12 @@ test("recovery copies a block only to cut it in two, and at each power of two wh
   expect(blocks.length).toBeGreaterThan(1000 / BLOCK_SIZE);
   expect(copies).toBe(2 * (blocks.length - 1)); // a cut takes two and makes one block more
   // Overwrites copy nothing, and these deletes leave no block empty.
-  db.transact((tx) => span(0, 1000).forEach((n) => (n % 8 === 0 ? tx.set(key(n), key(7)) : tx.delete(key(n)))));
+  db.transact((tx) => span(0, 1000).forEach((n) => (n % 64 === 0 ? tx.set(key(n), key(7)) : tx.delete(key(n)))));
   const after = recovered();
   expect(after.blocks.length).toBe(blocks.length);
-  const passed = blocks.flatMap((from, i) => [64, 32, 16, 8].filter((n) => n < from && n >= (after.blocks[i] ?? 0)));
+  const passed = blocks.flatMap((from, i) =>
+    [64, 32, 16, 8, 4, 2, 1].filter((n) => n < from && n >= (after.blocks[i] ?? 0)),
+  );
   expect(after.copies).toBe(copies + passed.length);
 });
 
@@ -135,7 +137,7 @@ test("what is left of a block does not keep the memory of a full one", () => {
   const child = Bun.spawnSync([process.execPath, "-e", run], { timeout: 60_000, killSignal: "SIGKILL" });
   expect(child.stderr.toString()).toBe("");
   const [dense, sparse] = JSON.parse(child.stdout.toString()) as [number, number];
-  expect(sparse).toBeLessThan(2 * dense); // 3.5 times as much when an array keeps the room it had
+  expect(sparse).toBeLessThan(2 * dense); // 4.3 times as much when an array keeps the room it had
 });
 
 // --- the model ---
