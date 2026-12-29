@@ -36,6 +36,7 @@ export interface Store {
    * the database whose transaction it is. What was found out about the indexes of the database
    * counts there too, so they are not compared with their documents in every transaction.
    * A store is a database or one transaction. An object that lives on and joins whatever
-   * transaction is running would remember what it saw in one that was given up. */
+   * transaction is running would remember what it saw in one that was given up, and one that
+   * outlives its database what it saw before others wrote to the file. */
   readonly within?: Store;
 }

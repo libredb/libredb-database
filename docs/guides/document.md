@@ -178,15 +178,20 @@ two documents. Then call `dropIndex()`, correct one of them with `put()`, and cr
 this order, because `put()` is refused as long as a unique index is stale.
 
 What `kv` writes in the same process is noticed. **What a raw `db.transact()` writes after the comparison
-is not**, until the next open: a lookup can then miss a document. Write with the lens inside the
-transaction instead (below), or call `createIndex()` again afterwards for every index of the collection.
+is not**, until the next open: a lookup can then miss a document, and a unique index can let a second one
+with the same value in. Nor is what a second copy of this package writes to the same database object, if it
+uses `kv` or is older than indexes: a dependency can bring such a copy, and a bundler can make one. Write
+with the lens inside the transaction instead (below), or call `createIndex()` again afterwards for every
+index of the collection.
 
 ### When an index does not pay
 
 The first lookup after an open costs about two to five scans: in our measurements two to three when the
 documents were written in ascending order of their ids, and four to five in random order. After that a
 lookup takes a fraction of a millisecond. So a short process that asks once is faster without an index. An
-index is also one more record for each document, in memory and in the file, and every open reads it.
+index is also one more record for each document, in memory and in the file, and every open reads it. And a
+value that most documents have is no faster through an index: where all 100,000 had it, a lookup took up to
+one and a half times as long as a scan.
 
 ## Several documents in one transaction
 
@@ -207,5 +212,6 @@ db.close();
   nothing, and what you wrote before and after it is committed.
 - **`within` names the database the transaction belongs to.** An index that was compared for the database is
   then not compared again. Without it every transaction that needs an index compares it with all documents.
-- **Such an object is for this one transaction.** A store is a database or one transaction: do not keep one
-  that joins whatever transaction is running.
+- **Such an object is for this one transaction.** A store is a database or one transaction. Do not keep one
+  that joins whatever transaction is running, nor one that stands for a database you close and open again: it
+  would count as compared, whatever was written in between. Make a new one for each open.
