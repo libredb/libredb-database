@@ -758,7 +758,10 @@ describe("doc collection: add()", () => {
   test("a taken id is refused before the collection is recorded", () => {
     const db = open();
     kv(db).set("c:x", "{}");
-    expect(refusal(() => doc(db, "c", { newId: () => "x" }).add({}))).toStartWith("NOT_UNIQUE");
+    db.transact((tx) => {
+      const c = doc({ transact: (run) => run(tx), within: db }, "c", { newId: () => "x" });
+      expect(refusal(() => c.add({}))).toStartWith("NOT_UNIQUE"); // caught, and the transaction goes on
+    });
     expect(catalog(db).size).toBe(0);
   });
 
