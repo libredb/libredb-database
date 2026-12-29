@@ -449,6 +449,9 @@ const fromOutside: Record<string, Scenario> = {
   },
 };
 
+/** By title. In a map, because an object would also find a "constructor". */
+const byTitle = new Map(Object.entries({ ...scenarios, ...fromOutside }));
+
 /** What the page's run() gave this Worker. */
 const task = (self as unknown as { name: string }).name;
 if (task === "") {
@@ -456,8 +459,8 @@ if (task === "") {
 } else {
   const [title, args] = JSON.parse(task) as [string, Args];
   const body: Scenario = async (file) => {
-    const scenario = scenarios[title] ?? fromOutside[title];
-    check(scenario !== undefined, `there is no scenario "${title}"`);
+    const scenario = byTitle.get(title);
+    if (typeof scenario !== "function") throw new Error(`there is no scenario "${title}"`);
     const note = await scenario(file, args);
     // This throws if the scenario left the file open.
     await withFile(file, () => {});
