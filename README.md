@@ -327,7 +327,7 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 
 ## Project status & roadmap
 
-LibreDB is an **early beta** (`0.1.x`). The architecture is in place, every line of the core is
+LibreDB is an **early beta** (`0.x`). The architecture is in place, every line of the core is
 tested, and the durability contract above is enforced — but the API may still change before 1.0, and
 the recommended home is still test/dev data.
 
