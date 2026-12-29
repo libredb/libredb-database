@@ -310,8 +310,9 @@ test(
 );
 
 /** A table that gains columns while it is used. The rows from before have no value in the
- * file for them, and an index on such a column has to know what a reader gets. One of the
- * columns takes the name of a path, `m.k`, on which there may be an index already. */
+ * file for them, and an index on such a column has to know what a reader gets. One new
+ * column has the name of a path, `m.k`, on which there may be an index already, and kv
+ * writes rows without the column `a`, which may become nullable. */
 function runTable(seed: number, tally: Tally): void {
   const rng = mulberry32(seed ^ 0x2f6e2b1);
   const pick = <T>(from: readonly T[]): T => from[Math.floor(rng() * from.length)] as T;
@@ -333,14 +334,21 @@ function runTable(seed: number, tally: Tally): void {
   const names = (): string[] => [...new Set([...Object.keys(columns), "m.k"])].filter((name) => name !== "m");
   /** What a reader finds under a name, or undefined. */
   const held = (row: Row, name: string): unknown =>
-    Object.hasOwn(columns, name) ? (row[name] ?? null) : (row["m"] as Row | null | undefined)?.["k"];
-  /** Whether the index on `m.k` is still the one on the path, and there is a column now. */
-  let behind = false;
+    Object.hasOwn(columns, name)
+      ? (row[name] ?? (columns[name]?.endsWith("?") ? null : undefined))
+      : (row["m"] as Row | null | undefined)?.["k"];
+  /** The fields whose index may be behind the rows, because of kv or of an evolution. */
+  const suspect = new Set<string>();
 
   for (let step = 0; step < STEPS; step++) {
     const at = `table, seed ${seed}, step ${step}`;
     const dice = rng();
-    if (dice < 0.5) {
+    if (dice < 0.05) {
+      const id = pick(IDS);
+      kv(db).set(`t:${id}`, JSON.stringify({ id }));
+      model.set(id, { id });
+      for (const { field } of indexes()) suspect.add(field);
+    } else if (dice < 0.5) {
       const row: Row = { id: pick(IDS) };
       for (const [name, type] of Object.entries(columns)) {
         if (name !== "id" && (type === "string" || rng() < 0.7)) row[name] = pick(values[type] ?? []);
@@ -353,17 +361,21 @@ function runTable(seed: number, tally: Tally): void {
     } else if (dice < 0.75) {
       const name = pick(names());
       handle.createIndex(name);
-      if (name === "m.k") behind = false;
+      suspect.delete(name);
     } else if (dice < 0.8) {
       const name = pick(names());
       handle.dropIndex(name);
-      if (name === "m.k") behind = false;
+      suspect.delete(name);
     } else if (dice < 0.9) {
-      const [before, kept, known] = [handle, columns, indexes()];
+      const [before, kept] = [handle, columns];
       const added: ColumnType = pick(["string?", "number?", "boolean?"]);
       const name = rng() < 0.3 ? "m.k" : `c${Object.keys(kept).length}`;
       columns = { ...kept, ...(rng() < 0.3 ? { a: "string?" } : { [name]: kept[name] ?? added }) };
       const changed = kept["a"] !== columns["a"] || Object.keys(kept).length < Object.keys(columns).length;
+      const known = indexes();
+      if (known.some(({ field }) => field === "a") && [...model.values()].some((row) => !("a" in row)))
+        suspect.add("a");
+      const takesOver = !Object.hasOwn(kept, "m.k") && Object.hasOwn(columns, "m.k");
       if (rng() < 0.3) {
         // In a transaction of a caller who gives up. Nothing has happened then.
         const enough = new Error("the caller gives up");
@@ -378,9 +390,9 @@ function runTable(seed: number, tally: Tally): void {
         columns = kept;
       } else {
         handle = table(db, "t", schema(), { evolve: true });
+        // The index on the path is now asked for the column.
+        if (takesOver && known.some(({ field }) => field === "m.k")) suspect.add("m.k");
         if (changed) expect(() => before.get("1"), at).toThrow("call table() again");
-        const isNew = !Object.hasOwn(kept, "m.k") && Object.hasOwn(columns, "m.k");
-        if (isNew && known.some(({ field }) => field === "m.k")) behind = true;
       }
       expect(indexes(), at).toEqual(known);
       expect(catalog(db).get("t")?.schema, at).toEqual(schema());
@@ -399,7 +411,7 @@ function runTable(seed: number, tally: Tally): void {
         try {
           found = handle.where({ [name]: value }).toArray();
         } catch (error) {
-          expect([behind && name === "m.k", (error as LibreDbError).code], `${what}: ${String(error)}`).toEqual([
+          expect([suspect.has(name), (error as LibreDbError).code], `${what}: ${String(error)}`).toEqual([
             true,
             "STALE_INDEX",
           ]);
@@ -411,7 +423,11 @@ function runTable(seed: number, tally: Tally): void {
           found.map((row) => row["id"]),
           what,
         ).toEqual(expected);
-        for (const row of found) expect(Object.keys(row).sort(), what).toEqual(Object.keys(columns).sort());
+        for (const row of found) {
+          const without = model.get(row["id"] as string)?.["a"] === undefined && columns["a"] === "string";
+          const has = Object.keys(columns).filter((column) => column !== "a" || !without);
+          expect(Object.keys(row).sort(), what).toEqual(has.sort());
+        }
         if (value === null && expected.length > 0 && indexes().some(({ field }) => field === name)) tally.indexed++;
       }
     }

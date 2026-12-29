@@ -827,6 +827,59 @@ describe("a new column with the name of an indexed path", () => {
   });
 });
 
+describe("a column that becomes nullable", () => {
+  const V1: TableSchema = { primaryKey: "id", columns: { id: "string", a: "string" } };
+  const V2: TableSchema = { primaryKey: "id", columns: { id: "string", a: "string?" } };
+  const row = { id: "1", a: "x" };
+
+  // A row without a column that it had to have, which only somebody who writes past the
+  // lenses makes, has no entry. When the column becomes nullable, it reads as null.
+  test.each(["", "before the write", "right behind the write", "behind all of it"])(
+    "an index on a column that becomes nullable is compared again, also when the evolution is cut off %s",
+    (where) => {
+      const db = open();
+      const old = table(db, "c", V1);
+      old.insert(row);
+      kv(db).set("c:2", '{"id":"2"}');
+      old.createIndex("a");
+      expect(old.where({ a: "x" }).toArray()).toEqual([row]); // from here on it is trusted
+      const cut = new RangeError("Maximum call stack size exceeded");
+      const act = (tx: Transaction): void => {
+        const cutOff: Transaction = {
+          get: (key) => tx.get(key),
+          delete: (key) => tx.delete(key),
+          getRange: (start, end) => tx.getRange(start, end),
+          set(key, value) {
+            if (where !== "before the write") tx.set(key, value);
+            if (where.endsWith("the write")) throw cut;
+          },
+        };
+        const inside: Store = {
+          within: db,
+          transact(run) {
+            const result = run(cutOff);
+            if (where !== "") throw cut;
+            return result;
+          },
+        };
+        table(inside, "c", V2, { evolve: true });
+      };
+      db.transact((tx) => {
+        if (where === "") act(tx);
+        else expect(() => act(tx)).toThrow(cut);
+      });
+      if (where === "before the write") {
+        expect(old.where({ a: "x" }).toArray()).toEqual([row]);
+        return;
+      }
+      const t = table(db, "c", V2);
+      expect(refusal(() => t.where({ a: null }).toArray())).toBe(`${STALE.replace('"v"', '"a"')}"a") builds it again`);
+      t.createIndex("a");
+      expect(t.where({ a: null }).select("id").toArray()).toEqual([{ id: "2" }]);
+    },
+  );
+});
+
 test("evolving to an equal schema does not make an index be compared again", () => {
   const { store, documents } = counting(open());
   const schema: TableSchema = { primaryKey: "id", columns: { id: "string", n: "number" } };
