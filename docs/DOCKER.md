@@ -53,6 +53,11 @@ docker run --rm -v "$PWD:/data" ghcr.io/libredb/libredb set /data/app.libredb us
 - `--rm` removes the container after it exits (the CLI is one-shot).
 - `-v "$PWD:/data"` maps your current directory to `/data` inside the container,
   so files and any `<path>.lock` live on *your* disk, not in the container.
+- **Mount the folder, never the database file alone**, here and in a container of your
+  own application. The lock lies beside the file. If only the file is mounted, the lock
+  stays inside the container, a writer outside does not see it, and two writers can
+  corrupt the file. `db.compact()` fails there as well (`EBUSY`), because it puts a new
+  file in the place of the old one.
 - Everything after the image name is passed straight to the CLI.
 
 For a bulk import, mount the JSON file too (it's in the same `/data` mount):

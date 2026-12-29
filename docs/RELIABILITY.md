@@ -35,7 +35,9 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   pid/host recorded); a second open — same process or another — throws `code: "LOCKED"` instead of
   silently diverging two in-memory stores over one log. The lock belongs to the file, so a symbolic
   link is followed first: a second open through a link is refused too, and the lock lies beside the
-  file, not beside the link. A lock whose holder is verifiably dead is reclaimed automatically, also
+  file, not beside the link. So a container needs the folder of the database mounted, not the file
+  alone: otherwise the lock stays inside, and nobody outside sees it.
+  A lock whose holder is verifiably dead is reclaimed automatically, also
   after a power loss, and of several openers that find one exactly one gets the file: a dead lock is
   only ever removed under a lock of its own, and a live one is never touched. A pid alone does not
   verify a death, because pids are reused (a container killed and restarted hands out the same ones),
