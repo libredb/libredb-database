@@ -30,6 +30,36 @@ infinities inside a document in the same way, because JSON would store `null` fo
 `JSON.stringify` makes of it: a `Date` in a field becomes its text (an invalid one becomes `null`), and a
 field that is `undefined` is left out.
 
+## Generated ids
+
+`add()` stores a document under a new id and tells you which:
+
+```ts
+const logs = doc(db, "logs");
+
+const first = logs.add({ message: "started" }); // { changed: 1, id: "01kb1m04s6..." }
+const second = logs.add({ message: "ready" });
+
+logs.get(first.id); // { message: "started" }
+logs.all().toArray().map((entry) => entry.id === first.id || entry.id === second.id); // [true, true]
+```
+
+- **An id is 26 characters long and sorts behind the earlier ones**, so `all()` returns the documents in the
+  order in which they were added. That holds within one process, also if its clock is set back. After a
+  restart it holds as long as the clock was not set back.
+- **It never overwrites.** If the id is taken, `add()` throws `code: "NOT_UNIQUE"` and stores nothing.
+- **An id is no secret**: the time is in it, and two of the same millisecond can be neighbours.
+
+For another scheme, or for ids that a test can expect, pass a generator:
+
+```ts
+let n = 0;
+const events = doc(db, "events", { newId: () => `e${++n}` });
+events.add({ kind: "click" }); // { changed: 1, id: "e1" }
+
+const tokens = doc(db, "tokens", { newId: () => crypto.randomUUID() });
+```
+
 ## Writes report what they changed
 
 Like the kv lens, every write returns a `WriteResult` (`{ changed }`):
@@ -176,6 +206,9 @@ The way out is in the message: `createIndex()` with the arguments the index was 
 index again. If a value is there twice by now under a unique index, it throws `NOT_UNIQUE` and names the
 two documents. Then call `dropIndex()`, correct one of them with `put()`, and create the index again. In
 this order, because `put()` is refused as long as a unique index is stale.
+
+For a table there is one more cause: a new column that took over the name of an indexed path, see
+[changing a schema](./relational.md#changing-a-schema).
 
 What `kv` writes in the same process is noticed. **What a raw `db.transact()` writes after the comparison
 is not**, until the next open: a lookup can then miss a document, and a unique index can let a second one

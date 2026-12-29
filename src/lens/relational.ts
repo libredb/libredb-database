@@ -378,7 +378,8 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // stays unchanged: this is just a KV write under the reserved prefix.
   //
   // A new column can take over a name that was a path into an object column until now,
-  // `meta.city`, and then an index on the path has to be compared again.
+  // `meta.city`, and a row that kv wrote without a required column reads as null once the
+  // column is nullable. So the indexes are compared with the rows again.
   recordRelational(store, name, schema, evolve ? () => distrust(name) : undefined);
 
   // A handle knows one schema. Under another one it would refuse good rows, or store

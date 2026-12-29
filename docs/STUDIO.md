@@ -84,7 +84,8 @@ A `.libredb` file is raw ordered key-value bytes; the bytes alone do not say whi
 belongs to. Studio renders the tree from the **catalog** (`catalog(db)`):
 
 - A namespace registered as a **relational table** (the `table` lens) shows its real columns and
-  types, primary key marked.
+  types, primary key marked. A [nullable](./guides/relational.md#nullable-columns) column has a `?` behind
+  its type, `string?`, which Studio 2.8.0 shows as a part of the type.
 - A namespace registered as a **document collection** (the `doc` lens) shows as an `id` + `document`
   pair.
 - Everything else is **raw `kv`**, grouped by the `:`-prefix into pseudo-tables

@@ -544,7 +544,8 @@ store.prefix("config:").toArray();      // every key under "config:"
 ### document -- the differentiator lens
 
 A document is a JSON object stored as UTF-8 JSON bytes under a `<collection>:<id>`
-key. The lens adds a JSON codec and by-id CRUD, plus two scans:
+key. The lens adds a JSON codec and by-id CRUD, `add()`, which stores a document under
+a new id that sorts behind the earlier ones (`lens/new-id.ts`), plus two scans:
 
 - `all()` -- every document in the collection, via a prefix scan over
   `<collection>:`. The colon is a sound byte boundary, so a sibling collection
@@ -604,9 +605,13 @@ What it *adds* over the document lens is the **schema**:
 
 - `TableSchema` declares the columns, their types
   (`string | number | boolean | object`), and the primary-key column (which must
-  be a declared `string` column, since the PK becomes the kernel key).
+  be a declared `string` column, since the PK becomes the kernel key). A type with a
+  `?` behind it, `"string?"`, is nullable: the column may hold null or be left out.
 - `validateRow` is strict: missing column, wrong type, or unknown field is a loud
   error on insert -- no silent coercion or dropping.
+- A nullable column that a stored row does not have is null for every reader. One
+  function, `complete` in `table()`, sees to that where a row is decoded, for the
+  queries and for the indexes alike. The stored bytes stay as they are.
 
 On top of that it offers a small chainable query surface, all evaluated in-engine
 over materialized rows:
@@ -614,8 +619,11 @@ over materialized rows:
 - `where(predicate)` -- the predicates of the document lens's `find`, through the same
   matcher. The first one on a table uses an index as `find` does.
 - `select(...columns)` -- projection to columns, or to paths into an object column.
+- `orderBy(column, direction)` -- the rows sorted in memory, in the order of `$lt` and
+  `$gt` with null first. The sort is stable, and no index serves it.
 - `join(other, leftField, rightField)` -- inner equi-join by **nested loop**,
-  O(n*m), producing rows with columns qualified as `table.column`.
+  O(n*m), producing rows with columns qualified as `table.column`. Null joins to
+  nothing.
 
 ```ts
 const db = open({ path: "data.libredb" });
@@ -693,25 +701,35 @@ its inserts through an internal document `put`, but its `{"kind":"relational"}`
 entry was already recorded at construction, so the document registration no-ops
 there and never downgrades it.
 
-### Validate-on-reopen (no migration in v1)
+### Validate-on-reopen, and evolution when asked
 
 Opening a table whose name is already cataloged validates the schema instead of
 overwriting it:
 
 ```
-  table(db, "users", schema):
+  table(db, "users", schema, { evolve }):
       existing = catalog entry for "users"
       if none:                  record { kind: "relational", schema }    # first time
       else if schemas equal:    accept (no-op)                           # column order ignored
-      else:                     throw "no schema migration in v1"        # fail fast
+      else if not evolve:       throw "does not match"                   # fail fast
+      else if every row fits:   distrust the indexes, record the schema  # no row is read or written
+      else:                     throw "cannot evolve", and name the column
 ```
 
 The mismatch throws at *handle construction*, before any data operation -- you
 never get a `Table` with a schema that disagrees with the bytes on disk. This is a
 guard, not a missing feature: the engine refuses to silently reinterpret existing
-data under a new schema. Changing a schema in v1 means using a new name or
-rewriting the data by hand (the raw kv lens can even reach the catalog key
-directly, since it is unguarded).
+data under a new schema.
+
+With `{ evolve: true }` the schema changes if every row fits the new one as it is. That
+can be said without looking at a row: each column is still there with its type or that
+type made nullable, and each new column is nullable. The entry keeps its indexes. They
+are compared with the rows again before their next answer, because a new column can have
+the name of an indexed path (`meta.city`), and a row that `kv` wrote without a required
+column reads as null once the column is nullable. A handle from before the evolution
+throws at every operation: it would store rows without the columns it has not heard of.
+Anything else, a column dropped or renamed or of another type, means using a new name
+or rewriting the data.
 
 ---
 
@@ -737,7 +755,7 @@ wrapping a scan does not force it to materialize. Re-iterable: iterating twice r
 the read twice against current state, instead of the classic generator footgun
 where the second pass silently yields nothing. Because of that, the `Result` *is*
 the deferred query -- there is no separate query object. The relational `Query`
-extends `Result` with `where`/`select`/`join`, so a chain stays lazy end to end.
+extends `Result` with `where`/`select`/`orderBy`/`join`, so a chain stays lazy end to end.
 
 `WriteResult.changed` keeps writes visible by default: a caller can always see what
 a write actually did (a set is 1, deleting an absent key is 0).
@@ -806,7 +824,7 @@ what reopening each decision would entail, not a committed roadmap.
 | ------------------- | ------------------------------------ | ---------------------------------------- |
 | Secondary indexes   | equality on one field                | everything else is an O(n) scan; the first use after an open compares all documents |
 | Joins               | nested loop                          | a join is O(n*m)                         |
-| Query ordering      | primary-key (byte) order only        | no `ORDER BY` on arbitrary columns       |
+| Query ordering      | any column, sorted in memory         | `orderBy` is O(n log n) over all rows    |
 | Concurrency         | single process, synchronous, serial   | one writer; no concurrent transactions   |
 | Working set         | the whole store lives in memory      | bounded by RAM, not disk                 |
 | Log growth          | append-only, compacted on request    | the file grows with write *history* until `compact()` |
@@ -823,7 +841,7 @@ protecting.
 These are features deliberately left out of v1. They are grouped by where they
 would live, and each group has a single governing reason.
 
-**Document lens.** Omitted: range and composite indexes, auto-generated ids, the
+**Document lens.** Omitted: range and composite indexes, the
 operators `$nin`, `$exists`, `$or`, `$not` and `$regex`, and paths that step into an
 array.
 *Why:* the v1 promise is "real document querying, honestly minimal" -- a full
@@ -839,18 +857,18 @@ element.
 
 **Relational lens.** Omitted: SQL (text, lexer, planner), outer / non-equi joins,
 foreign keys, a unique constraint in the schema (`createIndex(column, { unique: true })`
-is the one way to say it), nullable / optional columns, aggregation / group-by, and
-order-by beyond primary-key order.
+is the one way to say it), default values, and aggregation / group-by.
 *Why:* this is the **identity-risk lens**. A SQL engine would betray "small,
 readable, conscious omission" and put LibreDB head-to-head with SQLite -- a
 competition the project explicitly refuses. So v1 is a relational *view*, not a
-SQL engine, on purpose. The line is deliberately drawn before SQL.
+SQL engine, on purpose. The line is deliberately drawn before SQL. A default value would
+make a missing value mean one thing in the file and another in the schema.
 
-**Catalog.** Omitted: schema migration / evolution, per-collection statistics.
+**Catalog.** Omitted: migrations that rewrite rows, per-collection statistics.
 *Why:* a catalog is the doorway to "real DBMS" features (system tables, DDL,
 migrations), and that is exactly the scope creep to resist. v1 keeps it to the
-minimum that unblocks faithful tooling views -- a registry plus validate-on-reopen
--- and nothing that requires growing the kernel. If a catalog feature cannot stay
+minimum that unblocks faithful tooling views -- a registry, validate-on-reopen and an
+evolution that needs no row to be touched -- and nothing that requires growing the kernel. If a catalog feature cannot stay
 a thin reserved-prefix convention over the unchanged kernel, it does not belong in
 v1.
 
@@ -925,9 +943,10 @@ by staying small and correct, not by absorbing every feature.
 | `lens/types.ts`       | edge         | shared `Result` / `WriteResult` envelope             |
 | `lens/kv.ts`          | lens         | string-keyed ordered map (proof lens)                |
 | `lens/document.ts`    | lens         | JSON documents, by-id CRUD, scan and find            |
-| `lens/relational.ts`  | lens         | schema-validated tables, where/select/join           |
+| `lens/new-id.ts`      | edge         | ids for `add()`, which sort in the order they were made |
+| `lens/relational.ts`  | lens         | schema-validated tables, where/select/orderBy/join   |
 | `lens/index-store.ts` | edge         | secondary indexes: their keys, upkeep, and comparison with the documents |
-| `lens/catalog.ts`     | edge         | reserved namespace, registry, validate-on-reopen     |
+| `lens/catalog.ts`     | edge         | reserved namespace, registry, validate-on-reopen, evolution |
 | `adapter/node-fs.ts`  | edge         | the real `node:fs` WAL adapter (fd reads, directory fsync, lock file) |
 | `adapter/opfs.ts`     | edge         | the browser OPFS WAL adapter, which compacts inside its one file |
 | `cli/`                | tooling      | the libredb CLI (inspect, stats, doctor, get, scan, export, set, delete, import) and the read-only filesystem |
@@ -946,7 +965,7 @@ Putting it together -- what happens when you insert a row into a file-backed tab
       -> catalog: record {"kind":"relational", schema}  (own txn, fsynced)
 
   users.insert({ id: "1", name: "Ada", age: 36, active: true })
-      -> validateRow(schema, row)                 # strict: types, required, no extras
+      -> validateRow(schema, row)                 # strict: types, required unless nullable, no extras
       -> document put at key "users:1"
            -> transact:
                 read the catalog entry (kind, indexes)  # none to maintain here

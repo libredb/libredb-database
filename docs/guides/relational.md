@@ -32,8 +32,10 @@ users.get("missing"); // undefined
 A column type is one of `"string"`, `"number"`, `"boolean"`, or `"object"` (a plain JSON object). A
 `"number"` column accepts only finite numbers — `NaN` and `Infinity` are rejected at insert (JSON
 cannot represent them, so they would round-trip as a schema-violating `null`). Inside an `"object"`
-column they are refused as well, at any depth. The `primaryKey` must
-name a declared `"string"` column — it becomes the kernel key.
+column they are refused as well, at any depth. What JSON makes of a value decides whether it is an
+object, so a `Date` is refused there: store its text. A type with a `?` behind it is
+[nullable](#nullable-columns). The `primaryKey` must name a declared `"string"` column, which becomes the
+kernel key.
 
 ## Validation is strict at insert
 
@@ -50,6 +52,27 @@ users.insert({ id: "3", name: "Edsger", age: "old", active: true });
 users.insert({ id: "3", name: "Edsger", age: 40, active: true, role: "ops" });
 // throws: unknown column "role" (not declared in the schema of this handle)
 ```
+
+## Nullable columns
+
+A column whose type ends in `?` may hold `null`, and an insert may leave it out:
+
+```ts
+const members = table(db, "members", {
+  primaryKey: "id",
+  columns: { id: "string", name: "string", nick: "string?" },
+});
+
+members.insert({ id: "1", name: "Ada", nick: "countess" });
+members.insert({ id: "2", name: "Grace" });
+
+members.get("2"); // { id: "2", name: "Grace", nick: null }
+members.where({ nick: null }).select("name").toArray(); // [{ name: "Grace" }]
+```
+
+A row that does not have the column reads as `null` there, for every query and for an
+[index](#indexes). `undefined` is no value: leave the column out. The primary key cannot be nullable, and
+there are no default values.
 
 ## Writes report what they changed
 
@@ -127,12 +150,74 @@ users.join(orders, "id", "userId").select("users.name", "orders.total").toArray(
 //   { "users.name": "Ada Lovelace", "orders.total": 7 },
 // ]
 
-db.close();
 ```
+
+A `null` joins to nothing, as in SQL.
 
 `where` is O(n) in the table size, unless an index answers it, and `join` is O(n*m), a nested loop that
 uses no index. Unmatched rows on either side are dropped (inner join), and a left
 key matching several right rows fans out to several result rows.
+
+### Ordering
+
+`orderBy(column, direction)` sorts the rows of a query, `"asc"` unless you say `"desc"`:
+
+```ts
+people.orderBy("name").select("name").toArray();
+// [{ name: "Ada" }, { name: "Edsger" }, { name: "Grace" }]
+
+people.where({ active: true }).orderBy("name", "desc").select("name").toArray();
+// [{ name: "Edsger" }, { name: "Ada" }]
+
+people.orderBy("name").orderBy("team").select("team", "name").toArray();
+// [{ team: "ops", name: "Edsger" }, { team: "research", name: "Ada" }, { team: "research", name: "Grace" }]
+
+people.orderBy("nmae").toArray();
+// throws INVALID_ARGUMENT: cannot order by "nmae": a row has no string, number, boolean or null there
+```
+
+- **The order is that of `$lt` and `$gt`**, with `null` before every value: first with `"asc"`, last with
+  `"desc"`.
+- **Rows that are equal there keep the order they had**, so the last `orderBy` of a chain is the first
+  criterion.
+- **A path works too.** Where some rows have nothing under it, ask for those that do first:
+  `parcels.where({ "address.city": { $gte: "" } }).orderBy("address.city")`.
+- **It works on what stands before it**: after `select("name")` there is no `id` to order by.
+- All rows are sorted in memory, O(n log n), with or without an index.
+
+## Changing a schema
+
+`table()` refuses a schema that is not the one in the file. To change it, say so:
+
+```ts
+const v1 = { primaryKey: "id", columns: { id: "string", title: "string" } } as const;
+const v2 = { primaryKey: "id", columns: { id: "string", title: "string", done: "boolean?" } } as const;
+
+table(db, "tasks", v1).insert({ id: "1", title: "write" });
+
+table(db, "tasks", v2);
+// throws INVALID_ARGUMENT: table "tasks" was reopened with a schema that does not match the persisted one
+
+const tasks = table(db, "tasks", v2, { evolve: true });
+tasks.get("1"); // { id: "1", title: "write", done: null }
+
+table(db, "tasks", v1, { evolve: true });
+// throws INVALID_ARGUMENT: table "tasks" cannot evolve: column "done" is boolean? so far and not declared now
+
+db.close();
+```
+
+- **Two changes are possible**: a new column that is nullable, and a column that becomes nullable. Every row
+  fits then as it is, and none is rewritten.
+- **Everything else is refused** and changes nothing: dropping or renaming a column, another type, a column
+  that is nullable no longer.
+- **There is no way back.** A program that still has the old schema cannot open the table any more, and nor
+  can version 0.3.1. Bring all programs that use the file up to date together.
+- **`{ evolve: true }` may stay in the code.** With the schema that is in the file it does nothing.
+- **A handle from before throws** at every operation. Call `table()` again with the current schema.
+- **The indexes stay**, and are compared with the rows once more. A new column can take the name of an indexed
+  path: with a column `address.city` the index on that path is `STALE_INDEX`, and `createIndex()` builds it
+  for the column.
 
 ## Indexes
 

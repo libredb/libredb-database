@@ -26,6 +26,10 @@ registry.get("logs");
 // ["logs", "users"]
 ```
 
+A column type that ends in `?` is [nullable](./relational.md#nullable-columns): `"string?"`. A row in the
+file may lack such a column, and `table()` reads it as `null`, so a tool that reads the raw JSON should show
+`null` there. The schema is the one the table has now; [it can gain columns](./relational.md#changing-a-schema).
+
 An entry also lists the [indexes](./document.md#indexes) of its namespace, once `createIndex()` was called:
 
 ```ts
