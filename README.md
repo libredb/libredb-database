@@ -73,10 +73,10 @@ const logs = doc(db, "logs");
 logs.put("l1", { level: "info", message: "started", at: 1 });
 logs.find({ level: "info", at: { $gte: 1 } }).toArray(); // [{ id: "l1", doc: { ... } }]
 
-// 3. Relational: a schema-validated, typed table with where / select / join.
+// 3. Relational: a schema-validated, typed table with where / select / orderBy / join.
 const users = table(db, "users", {
   primaryKey: "id",
-  columns: { id: "string", name: "string", age: "number" },
+  columns: { id: "string", name: "string", age: "number", nick: "string?" }, // nick may be null or left out
 });
 users.insert({ id: "1", name: "Ada", age: 36 });
 users.where({ name: "Ada" }).select("id", "age").toArray(); // [{ id: "1", age: 36 }]

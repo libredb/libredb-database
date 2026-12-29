@@ -120,6 +120,8 @@ members.find({ "address.city": "London" }).toArray(); // Ada
   second try. In `{ "a.b": 5, a: { b: { c: 1 } } }` the path `a.b.c` reads nothing.
 - **An array is a value, not a step.** `tags.0` reads nothing. Ask for the whole list, or filter the rows in
   JavaScript.
+- **A very long path is slow**: one with 10,000 dots took 16 milliseconds for each document under Bun and
+  130 under Node. Limit the length where strangers choose the names of the fields.
 
 Without an index `find` is an O(n) full collection scan with an in-engine predicate. Like every read it
 returns a lazy, re-iterable `Result`, so you can iterate it directly or call `toArray()`.
@@ -176,6 +178,9 @@ The way out is in the message: `createIndex()` with the arguments the index was 
 index again. If a value is there twice by now under a unique index, it throws `NOT_UNIQUE` and names the
 two documents. Then call `dropIndex()`, correct one of them with `put()`, and create the index again. In
 this order, because `put()` is refused as long as a unique index is stale.
+
+For a table there is one more cause: a new column that took over the name of an indexed path, see
+[changing a schema](./relational.md#changing-a-schema).
 
 What `kv` writes in the same process is noticed. **What a raw `db.transact()` writes after the comparison
 is not**, until the next open: a lookup can then miss a document, and a unique index can let a second one

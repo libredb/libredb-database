@@ -116,12 +116,14 @@ The document lens is the differentiator milestone. Locked decisions:
 The relational lens is the reach lens. It is the identity-risk lens: a SQL engine would betray "small, readable, conscious omission" and put LibreDB head-to-head with SQLite, which DESIGN section 2 explicitly refuses. So v1 is a deliberately minimal **relational view**, not a SQL engine. Locked decisions:
 
 - **Programmatic, typed tables — NO SQL.** `table(db, name, schema)`. There is no SQL lexer/parser/planner; SQL text is a deliberate omission (it is "Level 3", refused).
-- **Schema (the relational value over documents)** = `{ primaryKey, columns: { name: type } }`, `type` in `string | number | boolean | object`. `insert` strictly validates: declared columns required, types checked, unknown fields rejected. The `primaryKey` column must be a string (it becomes the kernel key).
+- **Schema (the relational value over documents)** = `{ primaryKey, columns: { name: type } }`, `type` in `string | number | boolean | object`, with a `?` behind it if the column is nullable. `insert` strictly validates: declared columns required unless nullable, types checked, unknown fields rejected. The `primaryKey` column must be a string (it becomes the kernel key).
 - **Storage** = a row is a JSON object under `<table>:<pk>`, reusing the document lens's JSON codec, `query/range` prefix scan, and the collection-isolation soundness rule. Primary-key lookup is free (it is the kernel key).
-- **Operations (chainable, lazy, returning the shared `Result`)**: `insert(row)`, `get(pk)`, `delete(pk)`, `all()`, `where(predicate)` (by the matcher of `query/match.ts`, like the document lens's `find`), `select(...columns)` (projection to columns or paths; qualified `table.column` after a join), and `join(other, leftField, rightField)`, an **inner equi-join, nested-loop, O(n*m), documented**; no index serves a join. `toArray()` / iteration are the terminals.
+- **Operations (chainable, lazy, returning the shared `Result`)**: `insert(row)`, `get(pk)`, `delete(pk)`, `all()`, `where(predicate)` (by the matcher of `query/match.ts`, like the document lens's `find`), `select(...columns)` (projection to columns or paths; qualified `table.column` after a join), `orderBy(column, direction)` (sorted in memory, O(n log n)), and `join(other, leftField, rightField)`, an **inner equi-join, nested-loop, O(n*m), documented**; no index serves a join. `toArray()` / iteration are the terminals.
 - **No unified query language** — it is a programmatic builder over the shared envelope, not parsed text.
-- **Honest deferrals (later, not v1):** SQL, outer / non-equi joins, foreign keys, nullable/optional columns, aggregation / group-by, and order-by beyond primary-key order.
+- **Honest deferrals (later, not v1):** SQL. Aggregation / group-by, outer / non-equi joins, foreign keys and default values stay out until somebody needs them (#54).
 - **Resolved 2026-12-29 (#52, part of #54):** secondary indexes, those of the document lens. A unique constraint is an option of the index, `createIndex(column, { unique: true })`, and not a word in the schema; null and a missing value are no duplicates.
+- **Resolved 2026-12-29 (#54):** nullable columns, `"string?"`. Such a column may hold null and may be left out, and a row that does not have it reads as null for every reader, an index included; the stored bytes stay as they are. Null joins to nothing. There are no default values: a missing value would then mean one thing in the file and another in the schema.
+- **Resolved 2026-12-29 (#54):** `orderBy`, by the order of `$lt` and `$gt` with null first, stable in both directions. What has no order is an error, not the order the rows came in. No index serves it: an index holds JSON text, in which `10` sorts before `9`.
 - The kernel is **unchanged**; the lens is `lens/relational.ts`, built on top of the document lens and reusing `lens/types.ts`, `adapter/store.ts`, and `query/`.
 
 ## 6.3 Catalog — v1 locked design (built as `lens/catalog.ts`; see section 7)
@@ -137,9 +139,10 @@ The relational lens is the reach lens. It is the identity-risk lens: a SQL engin
   - `doc(db, name)` records `{ kind: "document" }` on first write (documents are schemaless; only kind/existence is recorded).
   - `kv` namespaces are NOT cataloged — kv is the raw layer.
   - `createIndex` and `dropIndex` record `indexes` in the entry of their namespace, in the transaction that writes or removes the index entries (#52).
-- **Validate-on-reopen.** Opening `table(db, name, schema)` against a name already in the catalog validates the passed schema equals the persisted one; a mismatch is a loud error. No schema migration in v1.
+- **Validate-on-reopen.** Opening `table(db, name, schema)` against a name already in the catalog validates the passed schema equals the persisted one; a mismatch is a loud error. With `{ evolve: true }` the persisted schema becomes the passed one if every row fits it as it is. There is no migration that rewrites a row, and none without being asked.
 - **A read API for tools:** `catalog(db)` returns the registry so Studio (and any tool) can enumerate tables/collections with their kinds and schemas.
-- **Honest deferrals:** schema migration/evolution, per-collection statistics.
+- **Honest deferrals:** per-collection statistics.
+- **Resolved 2026-12-29 (#55):** evolution. A new column must be nullable, and a column may become nullable. Dropping, renaming, narrowing and changing a type stay refused, because each needs rows to be rewritten or reinterpreted. The indexes stay, and are compared with the rows again. A handle is good for the schema it was built with: afterwards it throws, because it would store rows without the columns it has not heard of.
 
 **Scope-creep guard.** A catalog is the doorway to "real DBMS" features (system tables, DDL, migrations). Keep v1 to the minimum that unblocks faithful tooling views — registry + validate-on-reopen — and resist the rest. If it cannot stay a thin reserved-prefix convention over the unchanged kernel, it does not belong in v1.
 

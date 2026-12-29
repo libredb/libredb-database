@@ -46,7 +46,7 @@ export interface Operators {
 export type Predicate = { readonly [field: string]: JsonValue | Operators };
 
 /** Whether `value` is an object with fields: no array, not null. */
-function isObject(value: JsonValue | undefined): value is Doc {
+export function isObject(value: JsonValue | undefined): value is Doc {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

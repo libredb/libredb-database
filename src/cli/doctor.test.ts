@@ -177,7 +177,7 @@ const indexLines = ({ lines, code }: Diagnosis): [string[], number] => [
 ];
 const stale = (index: string, call: string): string =>
   `the index on ${index} does not agree with its documents: something that does not maintain it has written to them ` +
-  `(kv, transact(), the CLI, an older version); ${call} builds it again`;
+  `(kv, transact(), the CLI, an older version), or a new column took over the path; ${call} builds it again`;
 const STALE_C = stale('"v" of "c"', 'createIndex("v")');
 const STALE_T = stale('"email" of "t"', 'createIndex("email", { unique: true })');
 

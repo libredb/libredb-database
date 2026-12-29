@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { open } from "../index.ts";
+import { LibreDbError, open } from "../index.ts";
 import { CATALOG_PREFIX, RESERVED_MARKER, assertUserName, catalog, isReservedKey } from "./catalog.ts";
 import * as publicSurface from "../index.ts";
 import { doc } from "./document.ts";
@@ -164,7 +164,7 @@ describe("relational schema catalog and validate-on-reopen (C2)", () => {
     ).not.toThrow();
   });
 
-  test("reopening a table with a different schema throws (no migration in v1)", () => {
+  test("reopening a table with a different schema throws unless it is asked to evolve", () => {
     const db = open();
     table(db, "users", userSchema);
     // A changed column type is a schema mismatch.
@@ -196,6 +196,142 @@ describe("relational schema catalog and validate-on-reopen (C2)", () => {
     expect(() => table(second, "users", { primaryKey: "id", columns: { id: "string" } })).toThrow(/schema|migration/i);
     expect(() => table(second, "users", userSchema)).not.toThrow();
     second.close();
+  });
+});
+
+describe("table() with { evolve: true }", () => {
+  const v1: TableSchema = { primaryKey: "id", columns: { id: "string", n: "number", m: "object?" } };
+  const withColumns = (columns: object): TableSchema => ({ primaryKey: "id", columns: { ...v1.columns, ...columns } });
+  const KEY = `${CATALOG_PREFIX}t`;
+
+  /** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
+  const refusal = (action: () => unknown): string => {
+    try {
+      action();
+    } catch (error) {
+      if (error instanceof LibreDbError) return `${error.code}: ${error.message}`;
+      throw error;
+    }
+    throw new Error("nothing was refused");
+  };
+  const MISMATCH =
+    'INVALID_ARGUMENT: libredb: table "t" was reopened with a schema that does not match the persisted one; ' +
+    "add nullable columns or make columns nullable with table(db, name, schema, { evolve: true })";
+  const cannot = (what: string): string =>
+    `INVALID_ARGUMENT: libredb: table "t" cannot evolve: ${what}; ` +
+    'possible are a new nullable column ("string?") and a column that becomes nullable';
+
+  test.each([false, true])("a new table is recorded as it is given, evolve: %p", (evolve) => {
+    const db = open();
+    table(db, "t", v1, { evolve });
+    expect(kv(db).get(KEY)).toBe(JSON.stringify({ kind: "relational", schema: v1 }));
+  });
+
+  test("records a schema that every row fits, and keeps everything else in the entry", () => {
+    const db = open();
+    const t = table(db, "t", v1);
+    t.insert({ id: "1", n: 1 });
+    t.createIndex("n", { unique: true });
+    const raw = kv(db).get("t:1");
+    const v2 = withColumns({ n: "number?", nick: "string?", toString: "string?" });
+    const now = table(db, "t", v2, { evolve: true });
+    const indexes = [{ field: "n", unique: true }];
+    expect(kv(db).get(KEY)).toBe(JSON.stringify({ kind: "relational", schema: v2, indexes }));
+    expect(kv(db).get("t:1")).toBe(raw as string);
+    expect(now.get("1")).toEqual({ id: "1", n: 1, m: null, nick: null, ["toString"]: null });
+    expect(refusal(() => now.insert({ id: "2", n: 1 }))).toStartWith("NOT_UNIQUE");
+    now.insert({ id: "2" });
+    now.insert({ id: "3", n: null, nick: "a" });
+    expect(now.where({ n: null }).select("id").toArray()).toEqual([{ id: "2" }, { id: "3" }]);
+  });
+
+  test("the indexes and the schema are there after a reopen", () => {
+    const path = tempFile();
+    const v2 = withColumns({ nick: "string?" });
+    let db = open({ path });
+    table(db, "t", v1).createIndex("n", { unique: true });
+    table(db, "t", v2, { evolve: true }).insert({ id: "1", n: 1, nick: "a" });
+    db.close();
+    db = open({ path });
+    expect(refusal(() => table(db, "t", v1))).toBe(MISMATCH);
+    const t = table(db, "t", v2);
+    expect(refusal(() => t.insert({ id: "2", n: 1 }))).toStartWith("NOT_UNIQUE");
+    db.close();
+  });
+
+  test.each<[what: string, schema: unknown, message: string]>([
+    ["another primary key", { primaryKey: "k", columns: { ...v1.columns, k: "string" } }, 'its primary key is "id"'],
+    [
+      "a new column that is not nullable",
+      withColumns({ k: "string" }),
+      'column "k" is not declared so far and string now',
+    ],
+    [
+      "one called toString",
+      withColumns({ toString: "string" }),
+      'column "toString" is not declared so far and string now',
+    ],
+    [
+      "a column less",
+      { primaryKey: "id", columns: { id: "string", n: "number" } },
+      'column "m" is object? so far and not declared now',
+    ],
+    ["another type", withColumns({ n: "string" }), 'column "n" is number so far and string now'],
+    ["another type, nullable", withColumns({ n: "string?" }), 'column "n" is number so far and string? now'],
+    [
+      "a column that is nullable no longer",
+      withColumns({ m: "object" }),
+      'column "m" is object? so far and object now',
+    ],
+    [
+      "a renamed column",
+      { primaryKey: "id", columns: { id: "string", k: "number?", m: "object?" } },
+      'column "n" is number so far and not declared now',
+    ],
+    ["no type, from JavaScript", withColumns({ k: "text?" }), 'column "k" is not declared so far and text? now'],
+    ["two marks, from JavaScript", withColumns({ m: "object??" }), 'column "m" is object? so far and object?? now'],
+  ])("refuses %s, and leaves the entry as it was", (_, schema, message) => {
+    const db = open();
+    const t = table(db, "t", v1);
+    t.createIndex("n");
+    const before = kv(db).get(KEY) as string;
+    expect(refusal(() => table(db, "t", schema as TableSchema))).toBe(MISMATCH);
+    expect(refusal(() => table(db, "t", schema as TableSchema, { evolve: true }))).toBe(cannot(message));
+    expect(kv(db).get(KEY)).toBe(before);
+    t.insert({ id: "1", n: 1 }); // and the handle is as good as before
+  });
+
+  test("another kind of namespace is refused as ever", () => {
+    const db = open();
+    doc(db, "t").put("1", {});
+    const before = kv(db).get(KEY) as string;
+    expect(refusal(() => table(db, "t", v1, { evolve: true }))).toBe(
+      'INVALID_ARGUMENT: libredb: "t" is a document namespace; use its own lens instead of table()',
+    );
+    expect(kv(db).get(KEY)).toBe(before);
+  });
+
+  // Only somebody who writes past the lenses makes one.
+  test("an entry without a schema has nothing to compare with", () => {
+    const db = open();
+    kv(db).set(KEY, '{"kind":"relational"}');
+    for (const evolve of [false, true]) {
+      expect(refusal(() => table(db, "t", v1, { evolve }))).toBe(
+        'INVALID_ARGUMENT: libredb: table "t" has no schema in its catalog entry',
+      );
+    }
+    expect(kv(db).get(KEY)).toBe('{"kind":"relational"}');
+  });
+
+  test("an equal schema writes nothing, whatever is asked", () => {
+    const path = tempFile();
+    const db = open({ path });
+    table(db, "t", v1);
+    const size = statSync(path).size;
+    const turned = { primaryKey: "id", columns: { m: "object?", n: "number", id: "string" } } as const;
+    for (const evolve of [false, true]) table(db, "t", turned, { evolve });
+    expect(statSync(path).size).toBe(size);
+    db.close();
   });
 });
 

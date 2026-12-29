@@ -5,9 +5,9 @@ import { join } from "node:path";
 
 // Persistence cases use a real path, so open through the Node entry (which
 // defaults the node:fs adapter); the kernel carries no default filesystem.
-import { open } from "../index.ts";
+import { type Database, kv, open } from "../index.ts";
 import { collectionHandle, type Doc } from "./document.ts";
-import { table, type TableSchema, type Row } from "./relational.ts";
+import { table, type Table, type TableSchema, type Row } from "./relational.ts";
 
 // A schema exercising every column type, so type validation is checked across
 // the full string|number|boolean|object set, not just one.
@@ -91,15 +91,12 @@ describe("relational insert-time row validation", () => {
     expect(() => users.insert({ ...validUser, profile: [1, 2, 3] } as Row)).toThrow(/profile.*object/i);
   });
 
-  test.each(["id", "age", "active", "profile"])(
-    "rejects null for any column (no nullable columns in v1): %s",
-    (column) => {
-      const users = table(open(), "users", userSchema);
-      expect(() => users.insert({ ...validUser, [column]: null } as unknown as Row)).toThrow(
-        `column "${column}" expected ${userSchema.columns[column]}, got object`,
-      );
-    },
-  );
+  test.each(["id", "age", "active", "profile"])("rejects null for a column that is not nullable: %s", (column) => {
+    const users = table(open(), "users", userSchema);
+    expect(() => users.insert({ ...validUser, [column]: null } as unknown as Row)).toThrow(
+      `column "${column}" expected ${userSchema.columns[column]}, got null`,
+    );
+  });
 
   // The example of issue #119: it was stored as { weight: null, nested: { ok: null } }.
   test("refuses a number that JSON cannot hold inside an object column, at any depth", () => {
@@ -360,6 +357,13 @@ describe("relational where / select (chainable, lazy)", () => {
   });
 });
 
+test("select keeps a column that is called __proto__", () => {
+  const columns = JSON.parse('{"id":"string","__proto__":"object"}') as TableSchema["columns"];
+  const t = table(open(), "t", { primaryKey: "id", columns });
+  t.insert(JSON.parse('{"id":"1","__proto__":{"a":1}}') as Row);
+  expect(JSON.stringify(t.select("__proto__", "id").toArray())).toBe('[{"__proto__":{"a":1},"id":"1"}]');
+});
+
 describe("relational join (inner equi, nested-loop)", () => {
   const ordersSchema: TableSchema = {
     primaryKey: "id",
@@ -590,6 +594,271 @@ describe("relational where / select / join with operators and paths", () => {
       { "left.id": "l1", "right.id": "r1" },
     ]);
   });
+});
+
+describe("relational object columns: what JSON makes of the value decides", () => {
+  const schema: TableSchema = { primaryKey: "id", columns: { id: "string", m: "object" } };
+  const NO_OBJECT = "something that JSON does not write as an object";
+
+  test.each<[what: string, value: unknown, got: string]>([
+    ["a Date", new Date(0), NO_OBJECT],
+    ["a URL", new URL("https://libredb.org/"), NO_OBJECT],
+    ["an object that JSON leaves out", { toJSON: () => undefined }, NO_OBJECT],
+    ["an array", [1], "array"],
+    ["null", null, "null"],
+    ["a text", "{}", "string"],
+    ["undefined", undefined, "undefined"],
+  ])("refuses %s", (_, value, got) => {
+    const db = open();
+    const t = table(db, "t", schema);
+    expect(() => t.insert({ id: "1", m: value } as Row)).toThrow(new Error(`column "m" expected object, got ${got}`));
+    expect(kv(db).get("t:1")).toBeUndefined();
+  });
+
+  test("takes a plain object, an instance of a class, a Map and what toJSON() makes an object", () => {
+    class Point {
+      x = 1;
+    }
+    const t = table(open(), "t", schema);
+    const stored = [{ a: [1] }, new Point(), new Map([["a", 1]]), { toJSON: () => ({ b: 2 }) }].map((m) => {
+      t.insert({ id: "1", m });
+      return t.get("1")?.["m"];
+    });
+    expect(stored).toEqual([{ a: [1] }, { x: 1 }, {}, { b: 2 }]);
+  });
+});
+
+describe("relational nullable columns", () => {
+  const schema: TableSchema = {
+    primaryKey: "id",
+    columns: { id: "string", nick: "string?", n: "number", m: "object?", toString: "boolean?" as const },
+  };
+
+  test("a value, null, or nothing at all, stored as it was handed in", () => {
+    const db = open();
+    const t = table(db, "t", schema);
+    t.insert({ id: "1", n: 1 });
+    t.insert({ id: "2", n: 1, nick: null, m: null });
+    t.insert({ id: "3", n: 1, nick: "a", m: { k: 1 }, toString: true });
+    expect(["t:1", "t:2", "t:3"].map((key) => kv(db).get(key))).toEqual([
+      '{"id":"1","n":1}',
+      '{"id":"2","n":1,"nick":null,"m":null}',
+      '{"id":"3","n":1,"nick":"a","m":{"k":1},"toString":true}',
+    ]);
+    expect(kv(db).get("\x00libredb:catalog:t")).toBe(JSON.stringify({ kind: "relational", schema }));
+  });
+
+  test.each<[row: object, message: string]>([
+    [{ id: "1", n: 1, nick: undefined }, 'column "nick" expected string?, got undefined'],
+    [{ id: "1", n: null }, 'column "n" expected number, got null'],
+    [{ id: "1", n: 1, nick: 5 }, 'column "nick" expected string?, got number'],
+    [
+      { id: "1", n: 1, m: new Date(0) },
+      'column "m" expected object?, got something that JSON does not write as an object',
+    ],
+    [{ id: "1" }, 'missing required column "n"'],
+  ])("refuses %p", (row, message) => {
+    const t = table(open(), "t", schema);
+    expect(() => t.insert(row as Row)).toThrow(new Error(message));
+    expect(t.all().toArray()).toEqual([]);
+  });
+
+  test("the primary key cannot be one", () => {
+    expect(() => table(open(), "t", { primaryKey: "id", columns: { id: "string?" } })).toThrow(
+      'primaryKey "id" must be a string column, but is string?',
+    );
+    expect(() => table(open(), "t", { primaryKey: "toString", columns: { id: "string" } })).toThrow(
+      'primaryKey "toString" is not a declared column',
+    );
+  });
+
+  test("one that a row does not have is null for every reader", () => {
+    const db = open();
+    const t = table(db, "t", schema);
+    t.insert({ id: "1", n: 1 });
+    t.insert({ id: "2", n: 2, nick: "a" });
+    t.insert({ id: "3", n: 3, nick: null });
+    const nobody = { nick: null, m: null, toString: null };
+    const [one, two, three] = [
+      { id: "1", n: 1, ...nobody },
+      { id: "2", n: 2, ...nobody, nick: "a" },
+      { id: "3", n: 3, ...nobody },
+    ];
+    expect(t.get("1")).toEqual(one);
+    expect(t.all().toArray()).toEqual([one, two, three]);
+    expect(t.where({ nick: null }).toArray()).toEqual([one, three]);
+    expect(t.where({ nick: { $ne: null } }).toArray()).toEqual([two]);
+    expect(t.where({ toString: null }).toArray()).toEqual([one, two, three]);
+    expect(t.select("nick").toArray()).toEqual([{ nick: null }, { nick: "a" }, { nick: null }]);
+    const joined = t.join(t, "id", "id").where({ "t.nick": null }).select("t.id", "t.nick").toArray();
+    expect(joined).toEqual([
+      { "t.id": "1", "t.nick": null },
+      { "t.id": "3", "t.nick": null },
+    ]);
+  });
+
+  test("one can be called __proto__", () => {
+    // Assigned to, it is the prototype of an object and no field of it.
+    const columns = JSON.parse('{"id":"string","__proto__":"string?"}') as TableSchema["columns"];
+    const t = table(open(), "t", { primaryKey: "id", columns });
+    t.insert({ id: "1" });
+    t.insert(JSON.parse('{"__proto__":"a","id":"2"}') as Row);
+    const [one, two] = ['{"id":"1","__proto__":null}', '{"__proto__":"a","id":"2"}'];
+    expect(JSON.stringify(t.get("1"))).toBe(one);
+    expect(JSON.stringify(t.where(JSON.parse('{"__proto__":null}') as Row).toArray())).toBe(`[${one}]`);
+    expect(JSON.stringify(t.orderBy("__proto__", "desc").toArray())).toBe(`[${two},${one}]`);
+  });
+
+  test.each(["null", "0", '"text"', "[1]"])("a stored %s is no row, and no column of it is null", (raw) => {
+    const db = open();
+    const t = table(db, "t", schema);
+    t.insert({ id: "1", n: 1 });
+    kv(db).set("t:2", raw); // only kv and the CLI can put that there
+    const one = { id: "1", n: 1, nick: null, m: null, toString: null };
+    expect(t.all().toArray()).toEqual([one, JSON.parse(raw) as Row]);
+    expect(t.get("2")).toEqual(JSON.parse(raw) as Row);
+    expect(Object.keys(Object(t.get("2")) as object)).not.toContain("nick"); // toEqual does not see it on a list
+    expect(t.where({ nick: null }).toArray()).toEqual([one]);
+    expect(t.createIndex("nick")).toEqual({ changed: 1 });
+    expect(t.where({ nick: null }).toArray()).toEqual([one]);
+    expect(t.select("nick").toArray()).toEqual([{ nick: null }, {}]);
+    expect(t.delete("2")).toEqual({ changed: 1 });
+  });
+
+  test("the row that was checked is the one that is stored", () => {
+    const db = open();
+    const t = table(db, "t", schema);
+    let reads = 0;
+    class Entity {
+      id = "1";
+      n = 1;
+      toJSON(): object {
+        return { id: "1", n: "one" };
+      }
+    }
+    t.insert(new Entity() as unknown as Row);
+    t.insert({
+      id: "2",
+      get n() {
+        return reads++ === 0 ? 1 : "one";
+      },
+    });
+    expect(["t:1", "t:2"].map((key) => kv(db).get(key))).toEqual(['{"id":"1","n":1}', '{"id":"2","n":1}']);
+  });
+
+  test("a null key joins to nothing, on either side", () => {
+    const db = open();
+    const left = table(db, "l", { primaryKey: "id", columns: { id: "string", k: "string?" } });
+    const right = table(db, "r", { primaryKey: "id", columns: { id: "string", k: "string?" } });
+    left.insert({ id: "1" });
+    left.insert({ id: "2", k: null });
+    left.insert({ id: "3", k: "a" });
+    right.insert({ id: "4" });
+    right.insert({ id: "5", k: null });
+    expect(left.join(right, "k", "k").toArray()).toEqual([]);
+    right.insert({ id: "6", k: "a" });
+    const pair = { "l.id": "3", "l.k": "a", "r.id": "6", "r.k": "a" };
+    expect(left.join(right, "k", "k").toArray()).toEqual([pair]);
+  });
+});
+
+describe("relational orderBy", () => {
+  const schema: TableSchema = {
+    primaryKey: "id",
+    columns: { id: "string", v: "string?", n: "number?", b: "boolean?", m: "object?" },
+  };
+  const filled = (...rows: Row[]): { db: Database; t: Table } => {
+    const db = open();
+    const t = table(db, "t", schema);
+    for (const row of rows) t.insert(row);
+    return { db, t };
+  };
+  const ids = (query: Iterable<Row>): string => [...query].map((row) => row["id"]).join(" ");
+  const five = (): Table =>
+    filled(
+      { id: "1", v: "b" },
+      { id: "2", v: null },
+      { id: "3", v: "\u{10000}" },
+      { id: "4", v: "\ue000" },
+      { id: "5", v: "b" },
+    ).t;
+
+  test("null first, text by code point, and equal rows in the order they had", () => {
+    const t = five();
+    expect(ids(t.orderBy("v"))).toBe("2 1 5 4 3");
+    expect(ids(t.orderBy("v", "asc"))).toBe("2 1 5 4 3");
+    expect(ids(t.orderBy("v", "desc"))).toBe("3 4 1 5 2");
+    expect(ids(t.orderBy("id", "desc").orderBy("v"))).toBe("2 5 1 4 3");
+  });
+
+  test("numbers as numbers, false before true, and a path into an object column", () => {
+    const { t } = filled(
+      { id: "1", n: 10, b: true, m: { city: "Izmir" } },
+      { id: "2", n: 9, b: false, m: { city: "Ankara" } },
+      { id: "3", n: -1 },
+    );
+    expect(ids(t.orderBy("n"))).toBe("3 2 1");
+    expect(ids(t.orderBy("b", "desc"))).toBe("1 2 3");
+    expect(ids(t.where({ "m.city": { $gte: "" } }).orderBy("m.city"))).toBe("2 1");
+  });
+
+  test("two infinities that somebody stored raw are equal", () => {
+    const { db, t } = filled({ id: "3", n: 5 });
+    kv(db).set("t:1", '{"id":"1","n":1e999}');
+    kv(db).set("t:2", '{"id":"2","n":1e999}');
+    expect(ids(t.orderBy("n"))).toBe("3 1 2");
+    expect(ids(t.orderBy("n", "desc"))).toBe("1 2 3");
+  });
+
+  test("works on what comes before it in the chain, joined rows too", () => {
+    const t = five();
+    expect(ids(t.where({ v: "b" }).orderBy("id", "desc"))).toBe("5 1");
+    expect(() => t.select("v").orderBy("id").toArray()).toThrow('cannot order by "id"');
+    const joined = t.join(t, "id", "id").orderBy("t.v", "desc").select("t.id").toArray();
+    expect(joined.map((row) => row["t.id"]).join(" ")).toBe("3 4 1 5 2");
+  });
+
+  test("is lazy and sees what was inserted later", () => {
+    const { t } = filled({ id: "1", n: 2 });
+    const sorted = t.orderBy("n");
+    t.insert({ id: "2", n: 1 });
+    expect(ids(sorted)).toBe("2 1");
+  });
+
+  test.each<[direction: unknown, said: string]>([
+    ["up", '"up"'],
+    [null, "null"],
+    ["toString", '"toString"'],
+  ])("a direction of %p is refused at the call", (direction, said) => {
+    const { t } = filled();
+    expect(() => t.orderBy("n", direction as "asc")).toThrow(refused(`orderBy() takes "asc" or "desc", not ${said}`));
+  });
+
+  test("what has no order is refused when it is iterated, and an empty table has nothing to refuse", () => {
+    const none = (column: string): object =>
+      refused(`cannot order by "${column}": a row has no string, number, boolean or null there`);
+    const { t } = filled({ id: "1", n: 1, m: { a: [1], k: 1 } });
+    for (const column of ["nope", "m", "m.a", "toString"]) {
+      expect(() => t.orderBy(column).toArray()).toThrow(none(column));
+    }
+    expect(filled().t.orderBy("nope").toArray()).toEqual([]);
+  });
+
+  test("two types are refused wherever they stand, and named in the order of the rows", () => {
+    for (const between of [[], [{ id: "2", m: { k: null } }]]) {
+      const { t } = filled({ id: "1", m: { k: "a" } }, ...between, { id: "3", m: { k: 1 } });
+      for (const direction of ["asc", "desc"] as const) {
+        expect(() => t.orderBy("m.k", direction).toArray()).toThrow(
+          refused('cannot order by "m.k": it holds a string and a number'),
+        );
+      }
+    }
+  });
+
+  /** The error of a refusal with this text. */
+  function refused(text: string): object {
+    return expect.objectContaining({ code: "INVALID_ARGUMENT", message: `libredb: ${text}` });
+  }
 });
 
 describe("relational insert durability", () => {

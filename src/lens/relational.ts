@@ -19,25 +19,29 @@
  * On top of the schema/row vocabulary, the {@link table} handle, insert-time
  * validation, and by-pk CRUD (`get`/`delete`/`all`), this lens adds a small
  * chainable query surface: `where` (the predicates of the document lens's `find`:
- * values, operators and paths), `select` (projection to columns or paths), and
- * `join` (inner equi-join via nested loop, producing rows with columns qualified as
- * `table.column`). All three read and compare fields through query/match.ts. The
- * kernel is unchanged.
+ * values, operators and paths), `select` (projection to columns or paths), `orderBy`
+ * (a sort by one column or path), and `join` (inner equi-join via nested loop, producing
+ * rows with columns qualified as `table.column`). All of them read and compare fields
+ * through query/match.ts. The kernel is unchanged.
  */
 import { collectionHandle, type Doc, type DocEntry, type JsonValue } from "./document.ts";
-import { assertUserName, recordRelational } from "./catalog.ts";
+import { assertUserName, type CatalogEntry, entryAt, recordRelational, schemasEqual, typeIn } from "./catalog.ts";
+import { distrust } from "./index-store.ts";
 import { result, type Result, type WriteResult } from "./types.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError } from "../core.ts";
-import { deepEqual, matcher, valueAt, type Predicate } from "../query/match.ts";
+import { compare, deepEqual, isObject, matcher, valueAt, type Predicate } from "../query/match.ts";
+
+/** The JSON shapes a column can hold: the three scalars, and an object. An array is no
+ * column type. */
+type ValueType = "string" | "number" | "boolean" | "object";
 
 /**
- * A column's declared type. These are the JSON shapes a relational column can
- * hold (DESIGN.md section 6.2): the three scalars plus a nested object. Arrays
- * and `null` are deliberately not column types in v1 — `"object"` means a plain
- * JSON object, and nullable/optional columns are an honest deferral.
+ * A column's declared type (DESIGN.md section 6.2): one of the four shapes, with a `?`
+ * behind it if the column is nullable. Such a column may hold null, an insert may leave
+ * it out, and a row that does not have it reads as null there.
  */
-export type ColumnType = "string" | "number" | "boolean" | "object";
+export type ColumnType = ValueType | `${ValueType}?`;
 
 /**
  * A table schema: the primary-key column name and the declared columns with
@@ -49,36 +53,29 @@ export interface TableSchema {
   /** The column whose value becomes the row's kernel key. Must name a
    * declared `"string"` column. */
   readonly primaryKey: string;
-  /** The declared columns: every row must carry exactly these fields, each
-   * matching its {@link ColumnType}. */
+  /** The declared columns: a row carries these fields and no others, each matching its
+   * {@link ColumnType}. Only a nullable one may be left out. */
   readonly columns: { readonly [name: string]: ColumnType };
 }
 
 /**
  * A table row: a JSON object whose fields are the schema's columns. The value
- * type mirrors {@link ColumnType} (string/number/boolean/object). A row is
- * validated against the schema on insert before it is stored.
+ * type mirrors {@link ColumnType} (string/number/boolean/object, and null in a
+ * nullable column). A row is validated against the schema on insert before it is stored.
  */
-export type Row = { [column: string]: string | number | boolean | object };
+export type Row = { [column: string]: string | number | boolean | object | null };
 
-/** Whether `value` matches the declared `type`. `"object"` is a plain JSON
- * object — `null` (typeof `"object"`) and arrays are rejected, since v1 has
- * neither nullable columns nor an array column type. */
-function matchesType(value: string | number | boolean | object, type: ColumnType): boolean {
-  switch (type) {
-    case "string":
-      return typeof value === "string";
-    case "number":
-      return typeof value === "number"; // encodeDoc refuses NaN and the infinities, here and inside an object
-    case "boolean":
-      return typeof value === "boolean";
-    case "object":
-      // typeof null === "object" at runtime, so this null guard is real
-      // defensive validation even though the static Row type excludes null:
-      // a JS caller (no TypeScript) can still pass null into a column.
-      // oxlint-disable-next-line typescript/no-unnecessary-condition
-      return typeof value === "object" && value !== null && !Array.isArray(value);
-  }
+/** What a column would hold with `value` in it, in the words of a schema and of an error.
+ * For an object, what JSON makes of it decides, as for a document: a Date is one for
+ * typeof and is stored as a text. NaN and the infinities are numbers here, and encodeDoc
+ * refuses them. */
+function kindOf(value: Row[string] | undefined): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value !== "object") return typeof value;
+  // undefined where toJSON() returns it, whatever the types say
+  const json = JSON.stringify(value) as string | undefined;
+  return json?.[0] === "{" ? "object" : "something that JSON does not write as an object";
 }
 
 /**
@@ -90,17 +87,18 @@ function validateRow(schema: TableSchema, row: Row): void {
   // Unknown fields: every row key must be a declared column.
   for (const key of Object.keys(row)) {
     if (!Object.prototype.hasOwnProperty.call(schema.columns, key)) {
-      throw new Error(`unknown column "${key}" (not declared in the table schema)`);
+      throw new Error(`unknown column "${key}" (not declared in the schema of this handle)`);
     }
   }
-  // Declared columns: each must be present and match its declared type. A
-  // missing or null value fails here (no nullable/optional columns in v1).
+  // Declared columns: each must be present, unless it is nullable, and match its type.
   for (const [name, type] of Object.entries(schema.columns)) {
-    if (!Object.prototype.hasOwnProperty.call(row, name)) {
+    if (!Object.hasOwn(row, name)) {
+      if (type.endsWith("?")) continue;
       throw new Error(`missing required column "${name}"`);
     }
-    if (!matchesType(row[name] as string | number | boolean | object, type)) {
-      throw new Error(`column "${name}" expected ${type}, got ${typeof row[name]}`);
+    const kind = kindOf(row[name]);
+    if (kind !== type.replace("?", "") && !(kind === "null" && type.endsWith("?"))) {
+      throw new Error(`column "${name}" expected ${type}, got ${kind}`);
     }
   }
 }
@@ -127,6 +125,14 @@ export interface Query extends Result<Row> {
    * a joined result the columns are the qualified `table.column` names, so
    * projecting `"users.id"` works the same as any column. */
   select(...columns: string[]): Query;
+  /** The rows sorted by `column`, which can be a path into an object column. Ascending
+   * unless `direction` is `"desc"`, in the order of `$lt` and `$gt`, with null before
+   * every value. Rows that are equal there keep the order they had, also with `"desc"`,
+   * so the last `orderBy` of a chain is the first criterion.
+   *
+   * A row without a value there, an object or an array, and values of two types have no
+   * order and are an error. Cost: O(n log n) over all rows, with or without an index. */
+  orderBy(column: string, direction?: "asc" | "desc"): Query;
   /**
    * Inner equi-join this query's rows against `other`'s on `this[leftField]`
    * deeply equal to `other[rightField]`, returning a chainable {@link Query} of
@@ -137,8 +143,8 @@ export interface Query extends Result<Row> {
    *
    * Inner means unmatched rows on either side are dropped; one left key matching
    * several right rows fans out to several result rows (and vice versa). Joining
-   * on a key that a row lacks never matches that row (a missing key is not a join
-   * value), so it cannot produce a cross product by accident.
+   * on a key that a row lacks, or that is null, never matches that row (as in SQL, the
+   * absence of a value is no join value), so it cannot produce a cross product by accident.
    *
    * Cost: O(n*m) — a nested loop over this query's `n` rows and `other`'s `m`
    * rows, the honest minimal join with no indexes (DESIGN.md section 6.2).
@@ -154,6 +160,13 @@ function columnAt(row: Row, field: string): JsonValue | undefined {
   return valueAt(row as unknown as Doc, field);
 }
 
+/** Give `row` a field of its own, whatever its name. Assigned to, `__proto__` is the
+ * prototype of an object, and the column would be lost without a word. */
+function setField(row: Row, column: string, value: Row[string]): void {
+  if (column !== "__proto__") row[column] = value;
+  else Object.defineProperty(row, column, { value, writable: true, enumerable: true, configurable: true });
+}
+
 /** A row containing only `columns` that are actually present on `row`. A row's
  * values are always defined (it comes from JSON, which has no `undefined`), so an
  * absent column reads as `undefined` and is omitted from the projection. */
@@ -162,10 +175,32 @@ function project(row: Row, columns: readonly string[]): Row {
   for (const column of columns) {
     const value = columnAt(row, column);
     if (value !== undefined) {
-      out[column] = value as Row[string];
+      setField(out, column, value as Row[string]);
     }
   }
   return out;
+}
+
+/** `rows` in the order of `column`; see {@link Query.orderBy}. */
+function sortRows(rows: readonly Row[], column: string, sign: 1 | -1): Row[] {
+  const refuse = (what: string): never => {
+    throw new LibreDbError("INVALID_ARGUMENT", `cannot order by ${JSON.stringify(column)}: ${what}`);
+  };
+  let type: string | undefined;
+  const keyed = rows.map((row) => {
+    const key = columnAt(row, column);
+    if (key !== null) {
+      if (compare(key, key) !== 0) refuse("a row has no string, number, boolean or null there");
+      type ??= typeof key;
+      if (type !== typeof key) refuse(`it holds a ${type} and a ${typeof key}`);
+    }
+    return { row, key };
+  });
+  keyed.sort(
+    ({ key: a }, { key: b }) =>
+      sign * (a === null || b === null ? Number(a !== null) - Number(b !== null) : compare(a, b)),
+  );
+  return keyed.map(({ row }) => row);
 }
 
 /** Combine a matched left/right pair into one row whose columns are qualified by
@@ -183,8 +218,9 @@ function qualify(leftName: string, left: Row, rightName: string, right: Row): Ro
  * (every match for the first left row, then the second, ...). O(n*m).
  *
  * The keys are compared as values and not through a predicate, which would carry out
- * a stored `{ $gt: 5 }` as an operator. A left row without the field joins to nothing:
- * a missing key is no value that two rows can share, so there is no cross product. */
+ * a stored `{ $gt: 5 }` as an operator. A left row without the field, or with null in
+ * it, joins to nothing, as in SQL: the absence of a value is nothing that two rows can
+ * share, so there is no cross product. */
 function joinRows(
   leftName: string,
   leftRows: readonly Row[],
@@ -196,7 +232,7 @@ function joinRows(
   const out: Row[] = [];
   for (const left of leftRows) {
     const key = columnAt(left, leftField);
-    if (key === undefined) continue;
+    if (key === undefined || key === null) continue;
     for (const right of rightRows) {
       if (deepEqual(key, columnAt(right, rightField))) {
         out.push(qualify(leftName, left, other.name, right));
@@ -240,6 +276,14 @@ function query(
     },
     select(...columns) {
       return query(name, () => base.toArray().map((row) => project(row, columns)));
+    },
+    orderBy(column, direction = "asc") {
+      // whatever the types say
+      // oxlint-disable-next-line typescript/no-unnecessary-condition
+      if (direction !== "asc" && direction !== "desc") {
+        throw new LibreDbError("INVALID_ARGUMENT", `orderBy() takes "asc" or "desc", not ${JSON.stringify(direction)}`);
+      }
+      return query(name, () => sortRows(base.toArray(), column, direction === "asc" ? 1 : -1));
     },
     join(other, leftField, rightField) {
       return query(name, () => joinRows(name, base.toArray(), other, leftField, rightField));
@@ -287,6 +331,9 @@ export interface Table {
   /** Every row projected to only `columns`. Sugar for `all().select(...columns)`;
    * returns a chainable {@link Query}. */
   select(...columns: string[]): Query;
+  /** Every row, sorted. Sugar for `all().orderBy(column, direction)`; returns a
+   * chainable {@link Query}. */
+  orderBy(column: string, direction?: "asc" | "desc"): Query;
   /** Inner equi-join every row of this table against `other` on
    * `this[leftField]` equal to `other[rightField]`. Sugar for
    * `all().join(other, leftField, rightField)`; returns a chainable {@link Query}
@@ -299,18 +346,31 @@ export interface Table {
   dropIndex(column: string): WriteResult;
 }
 
+/** How {@link table} treats a schema that is not the persisted one. */
+export interface TableOptions {
+  /** Change the persisted schema to the given one, if every row fits it as it is: new
+   * columns must be nullable, and a column may become nullable. No row is rewritten.
+   * Without it, or with any other difference, `table()` throws. */
+  readonly evolve?: boolean;
+}
+
 /**
  * Build a {@link Table} handle for `name` with `schema` over a {@link Store}
  * (the kernel's `Database` satisfies it). The schema is validated immediately:
  * the `primaryKey` must name a declared column whose type is `"string"`, since
- * the primary key becomes the string kernel key.
+ * the primary key becomes the string kernel key. The handle is good for this schema: it
+ * throws at every operation once the table has another one.
  */
-export function table(store: Store, name: string, schema: TableSchema): Table {
+export function table(store: Store, name: string, declared: TableSchema, { evolve = false }: TableOptions = {}): Table {
   // A table name may not intrude on the reserved catalog namespace (DESIGN.md
   // section 6.3) — reject it before validating the schema or deriving any key.
   assertUserName(name);
 
-  const pkType = schema.columns[schema.primaryKey];
+  // A copy: the caller may change the object, and pass it again to evolve the table. This
+  // handle would then take the new schema for its own, and know nothing of its columns.
+  const schema = { ...declared, columns: { ...declared.columns } };
+
+  const pkType = typeIn(schema, schema.primaryKey);
   if (pkType === undefined) {
     throw new Error(`primaryKey "${schema.primaryKey}" is not a declared column`);
   }
@@ -319,12 +379,27 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
   }
 
   // Record this table's schema in the catalog (DESIGN.md section 6.3) so a tool
-  // opening the file cold can show a faithful relational view, or — if the name
-  // is already cataloged — validate the schema matches the persisted one (no
-  // migration in v1). Runs after the schema is structurally valid, so a broken
-  // schema never reaches the catalog. The kernel stays unchanged: this is just a
-  // KV write under the reserved prefix.
-  recordRelational(store, name, schema);
+  // opening the file cold can show a faithful relational view, or, if the name is
+  // already cataloged, hold the schema against the persisted one. Runs after the schema
+  // is structurally valid, so a broken schema never reaches the catalog. The kernel
+  // stays unchanged: this is just a KV write under the reserved prefix.
+  //
+  // A new column can take over a name that was a path into an object column until now,
+  // `meta.city`, and a row that kv wrote without a required column reads as null once the
+  // column is nullable. So the indexes are compared with the rows again.
+  recordRelational(store, name, schema, evolve ? () => distrust(name) : undefined);
+
+  // A handle knows one schema. Under another one it would refuse good rows, or store
+  // and index rows without the columns it has not heard of.
+  const guard = (entry: CatalogEntry | undefined): void => {
+    if (entry?.schema === undefined || !schemasEqual(entry.schema, schema)) {
+      throw new LibreDbError(
+        "INVALID_ARGUMENT",
+        `table ${JSON.stringify(name)} does not have the schema of this handle any more; ` +
+          `call table() again with the current one`,
+      );
+    }
+  };
 
   // A table is a schema-validated document collection: rows are stored, read,
   // deleted, and scanned through the document lens at `<table>:<pk>`. This is
@@ -334,7 +409,14 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
   // subtype of the other); validation guarantees what crosses the boundary.
   // collectionHandle, not doc(): doc() refuses relational names to protect
   // OUTSIDE callers from writing around the schema — this lens IS the schema.
-  const rows = collectionHandle(store, name);
+  // A nullable column that a row does not have, because it was left out or is younger
+  // than the row, is null for every reader, and an index is a reader. What kv stored here
+  // and is no object is no row: it has no columns, as in a table without nullable ones.
+  const nullable = Object.keys(schema.columns).filter((column) => schema.columns[column]?.endsWith("?"));
+  const rows = collectionHandle(store, name, guard, (row) => {
+    if (isObject(row)) for (const column of nullable) if (!Object.hasOwn(row, column)) setField(row, column, null);
+    return row;
+  });
 
   // Every read starts from the full table scan re-wrapped as a chainable Query:
   // drop the document lens's DocEntry id wrapper (the pk lives in the row), then
@@ -345,7 +427,10 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
 
   return {
     name,
-    insert(row) {
+    insert(handed) {
+      // A copy, so that what is checked is what is stored: a getter can say something else
+      // the second time, and a class can have a toJSON() of its own.
+      const row = { ...handed };
       validateRow(schema, row);
       // The primary-key column is validated as a string above and required, so
       // this read is a checked string, safe as the document id.
@@ -367,21 +452,31 @@ export function table(store: Store, name: string, schema: TableSchema): Table {
     select(...columns) {
       return allRows().select(...columns);
     },
+    orderBy(column, direction) {
+      return allRows().orderBy(column, direction);
+    },
     join(other, leftField, rightField) {
       return allRows().join(other, leftField, rightField);
     },
     createIndex(column, options) {
       // A column nobody declared would be an index without entries, and with `unique` a
       // promise that nothing keeps. An object column has no value that an index holds.
-      const type = Object.hasOwn(schema.columns, column) ? schema.columns[column] : undefined;
+      const type = typeIn(schema, column);
       const inside = Object.entries(schema.columns).some(
-        ([name, t]) => t === "object" && column.startsWith(`${name}.`),
+        ([name, t]) => t.startsWith("object") && column.startsWith(`${name}.`),
       );
-      if (type === "object" || (type === undefined && !inside)) {
+      if (type?.startsWith("object") ?? !inside) {
+        // An index on a path stays when a new object column takes its name.
+        const isThere = store.transact((tx) => {
+          const entry = entryAt(tx, name);
+          guard(entry);
+          return entry?.indexes?.some(({ field }) => field === column);
+        });
+        const quoted = JSON.stringify(column);
         throw new LibreDbError(
           "INVALID_ARGUMENT",
-          `${JSON.stringify(column)} cannot be indexed: ` +
-            "it is no string, number or boolean column and no path into an object column",
+          `${quoted} cannot be indexed: it is no string, number or boolean column and no path into an object column` +
+            (isThere ? `; dropIndex(${quoted}) removes its old index` : ""),
         );
       }
       return rows.createIndex(column, options);

@@ -48,6 +48,7 @@ import {
   type Query as LensQuery,
   type Row as LensRow,
   type Table as LensTable,
+  type TableOptions as LensTableOptions,
   type TableSchema as LensTableSchema,
 } from "./lens/relational.ts";
 import {
@@ -151,11 +152,13 @@ export type Operators = MatchOperators;
 export const table: typeof tableLens = tableLens;
 /** A handle on one typed table. */
 export type Table = LensTable;
+/** How `table()` treats a schema that is not the persisted one. */
+export type TableOptions = LensTableOptions;
 /** A table schema: the primary-key column and the declared columns. */
 export type TableSchema = LensTableSchema;
 /** A table row: a JSON object whose fields are the schema's columns. */
 export type Row = LensRow;
-/** A column's declared type: string, number, boolean, or object. */
+/** A column's declared type: string, number, boolean, or object, with a `?` behind it if nullable. */
 export type ColumnType = LensColumnType;
 /** A lazy, chainable query over a table's rows. */
 export type Query = LensQuery;

@@ -162,7 +162,8 @@ function trust(store: Store, collection: string, fields: Iterable<string>): void
  * Then, and not at a lookup: an answer can be read after the transaction, and what is known
  * by that time is about a later state than the one it shows. */
 export function inherit(store: Store, collection: string): void {
-  if (store.within) trust(store, collection, checked.get(collection)?.get(store.within) ?? []);
+  const known = store.within && checked.get(collection)?.get(store.within);
+  if (known) trust(store, collection, known);
 }
 
 /** Compare the indexes of a namespace with its documents again before they answer. For
@@ -223,7 +224,7 @@ export function staleIndex(collection: string, { field, unique }: IndexDefinitio
   return new LibreDbError(
     "STALE_INDEX",
     `the index on ${name} of ${JSON.stringify(collection)} does not agree with its documents: something that does ` +
-      `not maintain it has written to them (kv, transact(), the CLI, an older version); ` +
+      `not maintain it has written to them (kv, transact(), the CLI, an older version), or a new column took over the path; ` +
       `createIndex(${name}${unique ? ", { unique: true }" : ""}) builds it again`,
   );
 }

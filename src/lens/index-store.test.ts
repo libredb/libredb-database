@@ -445,7 +445,7 @@ test("dropIndex removes the definition and the entries of that index alone", () 
 
 const STALE =
   'STALE_INDEX: libredb: the index on "v" of "c" does not agree with its documents: something that does not maintain ' +
-  "it has written to them (kv, transact(), the CLI, an older version); createIndex(";
+  "it has written to them (kv, transact(), the CLI, an older version), or a new column took over the path; createIndex(";
 const STALE_PLAIN = `${STALE}"v") builds it again`;
 const STALE_UNIQUE = `${STALE}"v", { unique: true }) builds it again`;
 
@@ -629,6 +629,267 @@ describe("table()", () => {
     expect(people.select("age").where({ "m.city": "Ankara" }).toArray()).toEqual([]);
     expect(people.join(orders, "id", "by").where({ "m.city": "Ankara" }).toArray()).toEqual([]);
   });
+});
+
+describe("an index on a nullable column", () => {
+  const schema: TableSchema = { primaryKey: "id", columns: { id: "string", nick: "string?", m: "object?" } };
+
+  test("knows that a row without the column has null there", () => {
+    const { store, documents } = counting(open());
+    const t = table(store, "c", schema);
+    t.insert({ id: "1" });
+    t.insert({ id: "2", nick: "a" });
+    t.insert({ id: "3", nick: null });
+    expect(t.createIndex("nick", { unique: true })).toEqual({ changed: 3 });
+    t.insert({ id: "4" });
+    t.where({ nick: null }).toArray();
+    documents();
+    for (const asked of [{ nick: null }, { nick: { $eq: null } }]) {
+      expect(t.where(asked).select("id").toArray()).toEqual([{ id: "1" }, { id: "3" }, { id: "4" }]);
+    }
+    expect(documents()).toBe(0);
+    expect(refusal(() => t.insert({ id: "5", nick: "a" }))).toStartWith("NOT_UNIQUE");
+    t.insert({ id: "1", nick: "b" });
+    t.delete("4");
+    expect(entries(store)).toEqual(['c:nick:3:"a":2', 'c:nick:3:"b":1', "c:nick:4:null:3"]);
+  });
+
+  test("a nullable object column is one with paths, and no column to index", () => {
+    const t = table(open(), "c", schema);
+    t.insert({ id: "1" });
+    t.insert({ id: "2", m: { city: "Izmir" } });
+    expect(t.createIndex("m.city")).toEqual({ changed: 1 });
+    expect(t.where({ "m.city": "Izmir" }).select("id").toArray()).toEqual([{ id: "2" }]);
+    expect(refusal(() => t.createIndex("m"))).toStartWith('INVALID_ARGUMENT: libredb: "m" cannot be indexed');
+  });
+});
+
+// --- a table that evolves ---
+
+describe("an old handle", () => {
+  const v1 = { primaryKey: "id", columns: { id: "string", n: "number" } } as const satisfies TableSchema;
+  const v2 = { primaryKey: "id", columns: { ...v1.columns, nick: "string?" } } as const satisfies TableSchema;
+  const OTHER =
+    'INVALID_ARGUMENT: libredb: table "c" does not have the schema of this handle any more; ' +
+    "call table() again with the current one";
+
+  /** Every operation of a handle, and of the queries it gave away before. */
+  const operations = (t: ReturnType<typeof table>): [string, () => unknown][] => {
+    const [all, where] = [t.all(), t.where({ n: 1 })];
+    return [
+      ["insert", () => t.insert({ id: "2", n: 2 })],
+      ["get", () => t.get("1")],
+      ["delete", () => t.delete("1")],
+      ["all", () => all.toArray()],
+      ["where", () => where.toArray()],
+      ["select", () => t.select("id").toArray()],
+      ["join", () => t.join(t, "id", "id").toArray()],
+      ["createIndex", () => t.createIndex("n")],
+      ["createIndex on what it does not know", () => t.createIndex("nick")],
+      ["dropIndex", () => t.dropIndex("n")],
+    ];
+  };
+
+  test("throws at every operation once the table evolved, and says what to do", () => {
+    const db = open();
+    const old = table(db, "c", v1);
+    old.insert({ id: "1", n: 1 });
+    const all = operations(old);
+    const now = table(db, "c", v2, { evolve: true });
+    for (const [name, operation] of all) expect(refusal(operation), name).toBe(OTHER);
+    expect(now.all().toArray()).toEqual([{ id: "1", n: 1, nick: null }]);
+    // What the message says.
+    const again = table(db, "c", catalog(db).get("c")?.schema as TableSchema);
+    expect(again.insert({ id: "2", n: 2, nick: "a" })).toEqual({ changed: 1 });
+  });
+
+  test("throws as well when the entry is gone, and table() brings it back", () => {
+    const db = open();
+    const old = table(db, "c", v1);
+    old.insert({ id: "1", n: 1 });
+    const all = operations(old);
+    kv(db).delete("\x00libredb:catalog:c");
+    for (const [name, operation] of all) expect(refusal(operation), name).toBe(OTHER);
+    expect(table(db, "c", v1).get("1")).toEqual({ id: "1", n: 1 });
+    expect(old.get("1")).toEqual({ id: "1", n: 1 });
+  });
+
+  test("keeps the schema it was given, also when the caller changes that object", () => {
+    const db = open();
+    const columns: { [name: string]: "string" | "number" | "string?" } = { ...v1.columns };
+    const schema = { primaryKey: "id", columns };
+    const old = table(db, "c", schema);
+    old.insert({ id: "1", n: 1 });
+    columns["nick"] = "string?";
+    expect(old.get("1")).toEqual({ id: "1", n: 1 });
+    expect(() => old.insert({ id: "2", n: 2, nick: "a" })).toThrow('unknown column "nick"');
+    old.insert({ id: "2", n: 2 });
+    const now = table(db, "c", schema, { evolve: true });
+    now.createIndex("nick");
+    expect(refusal(() => old.insert({ id: "3", n: 3 }))).toBe(OTHER);
+    expect(now.where({ nick: null }).select("id").toArray()).toEqual([{ id: "1" }, { id: "2" }]);
+  });
+});
+
+describe("a new column with the name of an indexed path", () => {
+  const v1: TableSchema = { primaryKey: "id", columns: { id: "string", m: "object" } };
+  const evolved = (type: "string?" | "object?"): TableSchema => ({
+    primaryKey: "id",
+    columns: { ...v1.columns, "m.city": type },
+  });
+  const CITY = STALE.replace('"v"', '"m.city"') + '"m.city") builds it again';
+  const cities = (t: ReturnType<typeof table>, city: string | null): unknown[] =>
+    t
+      .where({ "m.city": city })
+      .toArray()
+      .map((row) => row["id"]);
+
+  /** A table with an index on the path, which was asked and is trusted. */
+  function indexed(): Database {
+    const db = open();
+    const t = table(db, "c", v1);
+    t.insert({ id: "1", m: { city: "Izmir" } });
+    t.createIndex("m.city");
+    expect([cities(t, "Izmir"), cities(t, null)]).toEqual([["1"], []]);
+    return db;
+  }
+
+  test("makes the index stale, and createIndex() builds it for the column", () => {
+    const db = indexed();
+    const t = table(db, "c", evolved("string?"), { evolve: true });
+    expect(refusal(() => cities(t, null))).toBe(CITY);
+    expect(refusal(() => cities(t, "Izmir"))).toBe(CITY);
+    t.createIndex("m.city");
+    expect([cities(t, "Izmir"), cities(t, null)]).toEqual([[], ["1"]]);
+  });
+
+  test("of a type that no index holds: createIndex() says that dropIndex() is the way, and it is", () => {
+    const db = indexed();
+    const t = table(db, "c", evolved("object?"), { evolve: true });
+    expect(refusal(() => cities(t, null))).toBe(CITY);
+    const refused =
+      'INVALID_ARGUMENT: libredb: "m.city" cannot be indexed: ' +
+      "it is no string, number or boolean column and no path into an object column";
+    expect(refusal(() => t.createIndex("m.city"))).toBe(`${refused}; dropIndex("m.city") removes its old index`);
+    expect(t.dropIndex("m.city")).toEqual({ changed: 1 });
+    expect([cities(t, "Izmir"), cities(t, null)]).toEqual([[], ["1"]]);
+    expect(refusal(() => t.createIndex("m.city"))).toBe(refused);
+  });
+
+  test.each(["before the write", "right behind the write", "behind all of it"])(
+    "is noticed by a caller who goes on when the evolution is cut off %s",
+    (where) => {
+      const db = indexed();
+      const cut = new RangeError("Maximum call stack size exceeded");
+      db.transact((tx) => {
+        const cutOff: Transaction = {
+          get: (key) => tx.get(key),
+          delete: (key) => tx.delete(key),
+          getRange: (start, end) => tx.getRange(start, end),
+          set(key, value) {
+            if (where !== "before the write") tx.set(key, value);
+            if (where !== "behind all of it") throw cut;
+          },
+        };
+        const inside: Store = {
+          within: db,
+          transact(run) {
+            run(cutOff);
+            throw cut;
+          },
+        };
+        expect(() => table(inside, "c", evolved("string?"), { evolve: true })).toThrow(cut);
+      });
+      if (where === "before the write") {
+        expect(cities(table(db, "c", v1), "Izmir")).toEqual(["1"]);
+      } else {
+        const t = table(db, "c", evolved("string?"));
+        expect(refusal(() => cities(t, null))).toBe(CITY);
+      }
+    },
+  );
+
+  test("in a transaction that is given up changes nothing", () => {
+    const db = indexed();
+    const old = table(db, "c", v1);
+    const enough = new Error("the caller gives up");
+    expect(() =>
+      db.transact((tx) => {
+        const t = table({ transact: (run) => run(tx), within: db }, "c", evolved("string?"), { evolve: true });
+        t.insert({ id: "2", m: {}, "m.city": "Bursa" });
+        t.createIndex("m.city");
+        expect([cities(t, "Bursa"), cities(t, null)]).toEqual([["2"], ["1"]]);
+        throw enough;
+      }),
+    ).toThrow(enough);
+    expect(catalog(db).get("c")?.schema).toEqual(v1);
+    expect([cities(old, "Izmir"), cities(old, null), cities(old, "Bursa")]).toEqual([["1"], [], []]);
+  });
+});
+
+describe("a column that becomes nullable", () => {
+  const V1: TableSchema = { primaryKey: "id", columns: { id: "string", a: "string" } };
+  const V2: TableSchema = { primaryKey: "id", columns: { id: "string", a: "string?" } };
+  const row = { id: "1", a: "x" };
+
+  // A row without a column that it had to have, which only somebody who writes past the
+  // lenses makes, has no entry. When the column becomes nullable, it reads as null.
+  test.each(["", "before the write", "right behind the write", "behind all of it"])(
+    "an index on a column that becomes nullable is compared again, also when the evolution is cut off %s",
+    (where) => {
+      const db = open();
+      const old = table(db, "c", V1);
+      old.insert(row);
+      kv(db).set("c:2", '{"id":"2"}');
+      old.createIndex("a");
+      expect(old.where({ a: "x" }).toArray()).toEqual([row]); // from here on it is trusted
+      const cut = new RangeError("Maximum call stack size exceeded");
+      const act = (tx: Transaction): void => {
+        const cutOff: Transaction = {
+          get: (key) => tx.get(key),
+          delete: (key) => tx.delete(key),
+          getRange: (start, end) => tx.getRange(start, end),
+          set(key, value) {
+            if (where !== "before the write") tx.set(key, value);
+            if (where.endsWith("the write")) throw cut;
+          },
+        };
+        const inside: Store = {
+          within: db,
+          transact(run) {
+            const result = run(cutOff);
+            if (where !== "") throw cut;
+            return result;
+          },
+        };
+        table(inside, "c", V2, { evolve: true });
+      };
+      db.transact((tx) => {
+        if (where === "") act(tx);
+        else expect(() => act(tx)).toThrow(cut);
+      });
+      if (where === "before the write") {
+        expect(old.where({ a: "x" }).toArray()).toEqual([row]);
+        return;
+      }
+      const t = table(db, "c", V2);
+      expect(refusal(() => t.where({ a: null }).toArray())).toBe(`${STALE.replace('"v"', '"a"')}"a") builds it again`);
+      t.createIndex("a");
+      expect(t.where({ a: null }).select("id").toArray()).toEqual([{ id: "2" }]);
+    },
+  );
+});
+
+test("evolving to an equal schema does not make an index be compared again", () => {
+  const { store, documents } = counting(open());
+  const schema: TableSchema = { primaryKey: "id", columns: { id: "string", n: "number" } };
+  const t = table(store, "c", schema);
+  t.insert({ id: "1", n: 1 });
+  t.createIndex("n");
+  t.where({ n: 1 }).toArray();
+  documents();
+  expect(table(store, "c", schema, { evolve: true }).where({ n: 1 }).toArray()).toEqual([{ id: "1", n: 1 }]);
+  expect(documents()).toBe(0);
 });
 
 // --- 12a. a transaction of the caller, who catches what a write throws ---
