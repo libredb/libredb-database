@@ -27,8 +27,6 @@ users.insert({ id: "2", name: "Grace", age: 45, active: false });
 
 users.get("1"); // { id: "1", name: "Ada", age: 36, active: true }
 users.get("missing"); // undefined
-
-db.close();
 ```
 
 A column type is one of `"string"`, `"number"`, `"boolean"`, or `"object"` (a plain JSON object). A
@@ -128,6 +126,8 @@ users.join(orders, "id", "userId").select("users.name", "orders.total").toArray(
 //   { "users.name": "Ada Lovelace", "orders.total": 42 },
 //   { "users.name": "Ada Lovelace", "orders.total": 7 },
 // ]
+
+db.close();
 ```
 
 `where` is O(n) in the table size, unless an index answers it, and `join` is O(n*m), a nested loop that

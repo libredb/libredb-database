@@ -25,8 +25,6 @@ store.set("user:2", "Grace");
 
 store.get("user:1"); // "Ada"
 store.get("missing"); // undefined
-
-db.close();
 ```
 
 ## Writes report what they changed
@@ -85,6 +83,8 @@ db.transact((tx) => {
   tx.set(encode.encode("from"), encode.encode("90"));
   tx.set(encode.encode("to"), encode.encode("110"));
 }); // both writes commit together, or neither does
+
+db.close();
 ```
 
 The body must be synchronous. Load what you need first, then write it in one transaction. A callback

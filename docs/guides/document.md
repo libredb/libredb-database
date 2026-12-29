@@ -19,8 +19,6 @@ users.put("2", { name: "Grace", age: 45, active: false });
 
 users.get("1"); // { name: "Ada", age: 36, active: true }
 users.get("missing"); // undefined
-
-db.close();
 ```
 
 Documents are scoped to their collection: `doc(db, "users")` never sees a `doc(db, "orders")`
@@ -131,7 +129,8 @@ returns a lazy, re-iterable `Result`, so you can iterate it directly or call `to
 An index lets `find` read the documents that have a value instead of all of them:
 
 ```ts
-const db = open();
+import { catalog } from "@libredb/libredb";
+
 const contacts = doc(db, "contacts");
 
 contacts.put("1", { email: "ada@x.io", address: { city: "London" } });
@@ -200,6 +199,8 @@ db.transact((tx) => {
   inside.put("3", { email: "edsger@x.io" });
   inside.put("4", { email: "barbara@x.io" });
 });
+
+db.close();
 ```
 
 - **An error that you catch inside leaves the rest as it is.** A `put()` that is refused has changed
