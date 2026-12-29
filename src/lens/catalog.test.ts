@@ -317,8 +317,7 @@ describe("table() with { evolve: true }", () => {
     kv(db).set(KEY, '{"kind":"relational"}');
     for (const evolve of [false, true]) {
       expect(refusal(() => table(db, "t", v1, { evolve }))).toBe(
-        'INVALID_ARGUMENT: libredb: the catalog entry of table "t" has no schema, so there is none to compare with: ' +
-          "something has written to the catalog past the lenses (kv, transact())",
+        'INVALID_ARGUMENT: libredb: table "t" has no schema in its catalog entry',
       );
     }
     expect(kv(db).get(KEY)).toBe('{"kind":"relational"}');

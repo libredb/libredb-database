@@ -218,11 +218,8 @@ function assertEvolves(name: string, from: TableSchema, to: TableSchema): void {
   for (const column of Object.keys({ ...from.columns, ...to.columns })) {
     const before = typeIn(from, column);
     const after = typeIn(to, column);
-    if (after !== undefined) {
-      if (after === before) continue;
-      const isNullable = /^(string|number|boolean|object)\?$/.test(after);
-      if (isNullable && (before === undefined || after === `${before}?`)) continue;
-    }
+    const isNullable = /^(string|number|boolean|object)\?$/.test(after ?? "");
+    if (after === before || (isNullable && (before === undefined || after === `${before}?`))) continue;
     refuse(`column ${JSON.stringify(column)} is ${before ?? "not declared"} so far and ${after ?? "not declared"} now`);
   }
 }
@@ -269,22 +266,19 @@ export function recordRelational(store: Store, name: string, schema: TableSchema
         `${JSON.stringify(name)} is a ${persisted.kind} namespace; use its own lens instead of table()`,
       );
     }
-    if (persisted.schema === undefined) {
+    const from = persisted.schema;
+    if (from !== undefined && schemasEqual(from, schema)) return;
+    if (from === undefined || evolve === undefined) {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
-        `the catalog entry of table ${JSON.stringify(name)} has no schema, so there is none to compare with: ` +
-          `something has written to the catalog past the lenses (kv, transact())`,
+        `table ${JSON.stringify(name)} ` +
+          (from === undefined
+            ? "has no schema in its catalog entry"
+            : "was reopened with a schema that does not match the persisted one; add nullable columns " +
+              "or make columns nullable with table(db, name, schema, { evolve: true })"),
       );
     }
-    if (schemasEqual(persisted.schema, schema)) return;
-    if (evolve === undefined) {
-      throw new LibreDbError(
-        "INVALID_ARGUMENT",
-        `table ${JSON.stringify(name)} was reopened with a schema that does not match the persisted one; ` +
-          `add nullable columns or make columns nullable with table(db, name, schema, { evolve: true })`,
-      );
-    }
-    assertEvolves(name, persisted.schema, schema);
+    assertEvolves(name, from, schema);
     evolve();
     writeEntry(tx, name, { ...persisted, schema });
   });

@@ -65,22 +65,17 @@ export interface TableSchema {
  */
 export type Row = { [column: string]: string | number | boolean | object | null };
 
-/** Whether `value` matches the declared `type`. For an object, what JSON makes of it
- * decides, as for a document: a Date is one for typeof and is stored as a text. NaN and
- * the infinities are numbers here, and encodeDoc refuses them. */
-function matchesType(value: Row[string] | undefined, type: ColumnType): boolean {
-  if (value === null) return type.endsWith("?");
-  if (typeof value !== type.replace("?", "")) return false;
-  // undefined where toJSON() returns it, whatever the types say
-  return typeof value !== "object" || (JSON.stringify(value) as string | undefined)?.[0] === "{";
-}
-
-/** What to call a value that does not match `type`. */
-function nameOf(value: Row[string] | undefined, type: ColumnType): string {
+/** What a column would hold with `value` in it, in the words of a schema and of an error.
+ * For an object, what JSON makes of it decides, as for a document: a Date is one for
+ * typeof and is stored as a text. NaN and the infinities are numbers here, and encodeDoc
+ * refuses them. */
+function kindOf(value: Row[string] | undefined): string {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
-  if (typeof value === "object" && type.startsWith("object")) return "something that JSON does not write as an object";
-  return typeof value;
+  if (typeof value !== "object") return typeof value;
+  // undefined where toJSON() returns it, whatever the types say
+  const json = JSON.stringify(value) as string | undefined;
+  return json?.[0] === "{" ? "object" : "something that JSON does not write as an object";
 }
 
 /**
@@ -101,8 +96,9 @@ function validateRow(schema: TableSchema, row: Row): void {
       if (type.endsWith("?")) continue;
       throw new Error(`missing required column "${name}"`);
     }
-    if (!matchesType(row[name], type)) {
-      throw new Error(`column "${name}" expected ${type}, got ${nameOf(row[name], type)}`);
+    const kind = kindOf(row[name]);
+    if (kind !== type.replace("?", "") && !(kind === "null" && type.endsWith("?"))) {
+      throw new Error(`column "${name}" expected ${type}, got ${kind}`);
     }
   }
 }
@@ -388,18 +384,11 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // A handle knows one schema. Under another one it would refuse good rows, or store
   // and index rows without the columns it has not heard of.
   const guard = (entry: CatalogEntry | undefined): void => {
-    const quoted = JSON.stringify(name);
-    if (entry?.schema === undefined) {
+    if (entry?.schema === undefined || !schemasEqual(entry.schema, schema)) {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
-        `the catalog has no schema for table ${quoted} any more; call table() again`,
-      );
-    }
-    if (!schemasEqual(entry.schema, schema)) {
-      throw new LibreDbError(
-        "INVALID_ARGUMENT",
-        `table ${quoted} has another schema than this handle by now; ` +
-          `call table() again with that one, catalog(db).get(${quoted}).schema`,
+        `table ${JSON.stringify(name)} does not have the schema of this handle any more; ` +
+          `call table() again with the current one`,
       );
     }
   };
@@ -414,7 +403,7 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
   // OUTSIDE callers from writing around the schema — this lens IS the schema.
   // A nullable column that a row does not have, because it was left out or is younger
   // than the row, is null for every reader, and an index is a reader.
-  const nullable = Object.keys(schema.columns).filter((column) => typeIn(schema, column)?.endsWith("?"));
+  const nullable = Object.keys(schema.columns).filter((column) => schema.columns[column]?.endsWith("?"));
   const rows = collectionHandle(store, name, guard, (row) => {
     for (const column of nullable) if (!Object.hasOwn(row, column)) row[column] = null;
     return row;
@@ -478,7 +467,7 @@ export function table(store: Store, name: string, declared: TableSchema, { evolv
         throw new LibreDbError(
           "INVALID_ARGUMENT",
           `${quoted} cannot be indexed: it is no string, number or boolean column and no path into an object column` +
-            (isThere ? `; dropIndex(${quoted}) removes the index from before it was one` : ""),
+            (isThere ? `; dropIndex(${quoted}) removes its old index` : ""),
         );
       }
       return rows.createIndex(column, options);

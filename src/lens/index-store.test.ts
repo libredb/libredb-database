@@ -445,7 +445,7 @@ test("dropIndex removes the definition and the entries of that index alone", () 
 
 const STALE =
   'STALE_INDEX: libredb: the index on "v" of "c" does not agree with its documents: something that does not maintain ' +
-  "it has written to them (kv, transact(), the CLI, an older version), or a new column has the name of the indexed path; createIndex(";
+  "it has written to them (kv, transact(), the CLI, an older version), or a new column took over the path; createIndex(";
 const STALE_PLAIN = `${STALE}"v") builds it again`;
 const STALE_UNIQUE = `${STALE}"v", { unique: true }) builds it again`;
 
@@ -670,9 +670,8 @@ describe("an old handle", () => {
   const v1 = { primaryKey: "id", columns: { id: "string", n: "number" } } as const satisfies TableSchema;
   const v2 = { primaryKey: "id", columns: { ...v1.columns, nick: "string?" } } as const satisfies TableSchema;
   const OTHER =
-    'INVALID_ARGUMENT: libredb: table "c" has another schema than this handle by now; ' +
-    'call table() again with that one, catalog(db).get("c").schema';
-  const GONE = 'INVALID_ARGUMENT: libredb: the catalog has no schema for table "c" any more; call table() again';
+    'INVALID_ARGUMENT: libredb: table "c" does not have the schema of this handle any more; ' +
+    "call table() again with the current one";
 
   /** Every operation of a handle, and of the queries it gave away before. */
   const operations = (t: ReturnType<typeof table>): [string, () => unknown][] => {
@@ -710,7 +709,7 @@ describe("an old handle", () => {
     old.insert({ id: "1", n: 1 });
     const all = operations(old);
     kv(db).delete("\x00libredb:catalog:c");
-    for (const [name, operation] of all) expect(refusal(operation), name).toBe(GONE);
+    for (const [name, operation] of all) expect(refusal(operation), name).toBe(OTHER);
     expect(table(db, "c", v1).get("1")).toEqual({ id: "1", n: 1 });
     expect(old.get("1")).toEqual({ id: "1", n: 1 });
   });
@@ -771,40 +770,44 @@ describe("a new column with the name of an indexed path", () => {
     const refused =
       'INVALID_ARGUMENT: libredb: "m.city" cannot be indexed: ' +
       "it is no string, number or boolean column and no path into an object column";
-    expect(refusal(() => t.createIndex("m.city"))).toBe(
-      `${refused}; dropIndex("m.city") removes the index from before it was one`,
-    );
+    expect(refusal(() => t.createIndex("m.city"))).toBe(`${refused}; dropIndex("m.city") removes its old index`);
     expect(t.dropIndex("m.city")).toEqual({ changed: 1 });
     expect([cities(t, "Izmir"), cities(t, null)]).toEqual([[], ["1"]]);
     expect(refusal(() => t.createIndex("m.city"))).toBe(refused);
   });
 
-  test("is noticed when the transaction ends right behind the evolution, or in front of it", () => {
-    for (const [stop, evolves] of [
-      ["after", true],
-      ["before", false],
-    ] as const) {
+  test.each(["before the write", "right behind the write", "behind all of it"])(
+    "is noticed by a caller who goes on when the evolution is cut off %s",
+    (where) => {
       const db = indexed();
       const cut = new RangeError("Maximum call stack size exceeded");
       db.transact((tx) => {
+        const cutOff: Transaction = {
+          get: (key) => tx.get(key),
+          delete: (key) => tx.delete(key),
+          getRange: (start, end) => tx.getRange(start, end),
+          set(key, value) {
+            if (where !== "before the write") tx.set(key, value);
+            if (where !== "behind all of it") throw cut;
+          },
+        };
         const inside: Store = {
           within: db,
           transact(run) {
-            if (stop === "before") run(failing(tx, 0));
-            run(tx);
+            run(cutOff);
             throw cut;
           },
         };
         expect(() => table(inside, "c", evolved("string?"), { evolve: true })).toThrow(cut);
       });
-      if (evolves) {
+      if (where === "before the write") {
+        expect(cities(table(db, "c", v1), "Izmir")).toEqual(["1"]);
+      } else {
         const t = table(db, "c", evolved("string?"));
         expect(refusal(() => cities(t, null))).toBe(CITY);
-      } else {
-        expect(cities(table(db, "c", v1), "Izmir")).toEqual(["1"]);
       }
-    }
-  });
+    },
+  );
 
   test("in a transaction that is given up changes nothing", () => {
     const db = indexed();
