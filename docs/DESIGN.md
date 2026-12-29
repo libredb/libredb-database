@@ -244,6 +244,14 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   and it needs the handle closed); swapping the file inside the kernel (the platform's limits belong in
   its adapter); and holding the new log in memory (as much again as the live data, on the devices that
   have the least).
+- **A fourth lens. (RESOLVED 2026-12-30: none for now, #61.)** The candidates were time series, graph, queue and
+  search. The three lenses got indexes, operators, nullable columns, order and generated ids instead. What the
+  candidates need, ordered keys and atomic transactions, is there for an application today. The question opens
+  again with a job that the three cannot do.
+- **Group commit. (RESOLVED 2026-12-30: no, #62.)** It lets several commits share one fsync. LibreDB is
+  synchronous: a commit returns after its own fsync, so two never wait for the same one. All that a mode could do is
+  report a commit before it is on disk. A program that wants one fsync for many writes puts them into one
+  `transact()`.
 
 ## 8. Lineage of the idea
 

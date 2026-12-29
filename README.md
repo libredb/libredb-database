@@ -355,8 +355,8 @@ the recommended home is still test/dev data.
   catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** additional lenses;
-  real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
+- **Next:** real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10));
+  the bar for production data ([#58](https://github.com/libredb/libredb-database/issues/58)).
 
 ## The LibreDB family
 
