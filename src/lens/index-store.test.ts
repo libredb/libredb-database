@@ -177,6 +177,21 @@ describe("find", () => {
     expect(cost({ other: 1 })).toEqual([[], 3]);
   });
 
+  test("a predicate that is refused is refused with an index as well", () => {
+    const { db } = filled({ 1: { $id: "a" }, 2: { $id: "b" } });
+    const { store, documents } = counting(db);
+    const c = doc(store, "c");
+    const without = refusal(() => c.find({ $id: "a" }));
+    expect(without).toStartWith("INVALID_ARGUMENT");
+    c.createIndex("$id", { unique: true });
+    documents();
+    expect(refusal(() => c.find({ $id: "a" }))).toBe(without);
+    expect(documents()).toBe(0);
+    // With an operator it is an ordinary field, and a scan like every operator.
+    expect([ids(c, { $id: { $eq: "a" } }), documents()]).toEqual([["1"], 2]);
+    expect(refusal(() => c.put("3", { $id: "a" }))).toStartWith("NOT_UNIQUE");
+  });
+
   test("the predicate is read at the call, the index at the iteration", () => {
     const { db } = filled(THREE);
     const { store, documents } = counting(db);
