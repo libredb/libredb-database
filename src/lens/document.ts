@@ -35,6 +35,7 @@ import {
   maintain,
   staleIndex,
 } from "./index-store.ts";
+import { newId as sortableId } from "./new-id.ts";
 import type { Store } from "../adapter/store.ts";
 import { LibreDbError, type Transaction } from "../core.ts";
 
@@ -64,6 +65,19 @@ export interface DocEntry {
   readonly id: string;
   /** The decoded document stored under {@link id}. */
   readonly doc: Doc;
+}
+
+/** What {@link DocCollection.add} reports: the write, and the id it chose. */
+export interface AddResult extends WriteResult {
+  /** The id under which the document is stored. */
+  readonly id: string;
+}
+
+/** What {@link doc} can be told besides the collection's name. */
+export interface DocOptions {
+  /** Where `add()` gets its ids. By default they are 26 characters long, sort in the
+   * order in which they were made, and do not repeat. */
+  readonly newId?: () => string;
 }
 
 const utf8 = new TextEncoder();
@@ -125,6 +139,9 @@ export interface DocCollection {
   /** Store `document` under `id`, overwriting any existing document at that id.
    * Always reports one changed entry. Refuses what JSON does not write as an object. */
   put(id: string, document: Doc): WriteResult;
+  /** Store `document` under a new id, and report the id. Unlike `put` it never
+   * overwrites: if the id is taken it throws with code NOT_UNIQUE. */
+  add(document: Doc): AddResult;
   /** The document stored at `id`, decoded, or `undefined` if none is set. */
   get(id: string): Doc | undefined;
   /** Remove the document at `id`. Reports one changed entry if it existed, zero
@@ -171,7 +188,7 @@ export interface DocCollection {
  * that validation and break the catalog's faithful-view contract — use
  * {@link import("./relational.ts").table} for it instead.
  */
-export function doc(store: Store, collection: string): DocCollection {
+export function doc(store: Store, collection: string, { newId = sortableId }: DocOptions = {}): DocCollection {
   // A collection name may not intrude on the reserved catalog namespace and
   // must be isolatable in the key layout — reject it before any key is derived.
   assertUserName(collection);
@@ -179,7 +196,7 @@ export function doc(store: Store, collection: string): DocCollection {
   // construction would need a transaction of its own, and handles are built inside
   // transact() bodies too. Asked every time, because a later table() can take a name
   // that nobody had used yet.
-  return collectionHandle(store, collection, (entry) => {
+  const rows = collectionHandle(store, collection, (entry) => {
     if (entry?.kind === "relational") {
       throw new LibreDbError(
         "INVALID_ARGUMENT",
@@ -187,6 +204,22 @@ export function doc(store: Store, collection: string): DocCollection {
       );
     }
   });
+  return {
+    ...rows,
+    // Without the third argument of rows.put(), which JavaScript could hand on.
+    put: (id, document) => rows.put(id, document),
+    add(document) {
+      const id = newId();
+      return { ...rows.put(id, document, true), id };
+    },
+  };
+}
+
+/** What {@link collectionHandle} builds: a collection without generated ids, whose `put`
+ * can be told to refuse an id that is taken. */
+export interface Rows extends Omit<DocCollection, "add" | "put"> {
+  /** As {@link DocCollection.put}, and with `fresh` only where no document has the id. */
+  put(id: string, document: Doc, fresh?: boolean): WriteResult;
 }
 
 /**
@@ -200,7 +233,7 @@ export function collectionHandle(
   collection: string,
   guard?: (entry: CatalogEntry | undefined) => void,
   complete: (document: Doc) => Doc = (document) => document,
-): DocCollection {
+): Rows {
   // The byte range covering every `<collection>:` key. prefixRange computes the
   // [start, end) bound on raw bytes so it agrees with the kernel's order, which
   // is what makes the colon a sound collection boundary (a sibling like "users2"
@@ -240,12 +273,19 @@ export function collectionHandle(
   };
 
   return {
-    put(id, document) {
+    put(id, document, fresh) {
       // An id with a lone surrogate cannot round-trip through the UTF-8 key
       // encoding — two distinct malformed ids would silently share one key.
       assertWellFormedText(id, "document id");
       const bytes = encodeDoc(document); // in front of every write, so a document that is refused leaves nothing behind
       run((tx, indexes, entry) => {
+        const key = keyOf(collection, id);
+        if (fresh && tx.get(key) !== undefined) {
+          throw new LibreDbError(
+            "NOT_UNIQUE",
+            `the new id ${JSON.stringify(id)} is taken in ${JSON.stringify(collection)}`,
+          );
+        }
         // Read once for all indexes, and not at all without one. A stored document that
         // cannot be read stops the write here.
         const [before, after] = indexes.length > 0 ? [read(tx, id), decode(bytes)] : [];
@@ -262,7 +302,7 @@ export function collectionHandle(
           // section 6.3), inside the write's own transaction, so the registration and
           // the document are durable together.
           if (entry === undefined) writeEntry(tx, collection, { kind: "document" });
-          tx.set(keyOf(collection, id), bytes);
+          tx.set(key, bytes);
         });
       });
       return { changed: 1 };

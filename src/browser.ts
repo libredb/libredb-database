@@ -37,9 +37,11 @@ import type { Store as LensStore } from "./adapter/store.ts";
 import { kv as kvLens, type Kv as KvLens, type KvEntry as KvLensEntry } from "./lens/kv.ts";
 import {
   doc as docLens,
+  type AddResult as LensAddResult,
   type Doc as LensDoc,
   type DocCollection as LensDocCollection,
   type DocEntry as LensDocEntry,
+  type DocOptions as LensDocOptions,
   type JsonValue as LensJsonValue,
 } from "./lens/document.ts";
 import {
@@ -137,6 +139,10 @@ export type KvEntry = KvLensEntry;
 export const doc: typeof docLens = docLens;
 /** A handle on one document collection. */
 export type DocCollection = LensDocCollection;
+/** What `doc()` can be told besides the collection's name. */
+export type DocOptions = LensDocOptions;
+/** What `add()` reports: the write, and the id it chose. */
+export type AddResult = LensAddResult;
 /** A document: a JSON object stored under an id within a collection. */
 export type Doc = LensDoc;
 /** One document from a collection scan: its id paired with the decoded doc. */

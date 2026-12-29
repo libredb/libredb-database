@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { catalog, LibreDbError, open, type Predicate } from "../index.ts";
 import { doc, encodeDoc, decodeDoc, type Doc, type DocEntry } from "./document.ts";
 import { kv } from "./kv.ts";
+import { table } from "./relational.ts";
+import { SimFS } from "../sim/simfs.ts";
 
 /** Run `action` and return the {@link LibreDbError} it throws, as `code: message`. */
 function refusal(action: () => unknown): string {
@@ -711,5 +713,75 @@ describe("doc collection: find() with operators and paths", () => {
     bare.w.x = 2;
     expect(byOperator.toArray().map((entry) => entry.id)).toEqual(["1"]);
     expect(byValue.toArray().map((entry) => entry.id)).toEqual(["1"]);
+  });
+});
+
+describe("doc collection: add()", () => {
+  const ENTRIES = "\x00libredb:index:";
+
+  test("stores the document under a new id and says which, in the order of the calls", () => {
+    const fs = new SimFS(1);
+    let db = open({ path: "db", fs });
+    const added = Array.from({ length: 50 }, (_, n) => doc(db, "logs").add({ n }));
+    for (const [n, { changed, id }] of added.entries()) {
+      expect(changed).toBe(1);
+      expect(id).toMatch(/^[0-9a-v]{26}$/);
+      expect(doc(db, "logs").get(id)).toEqual({ n });
+    }
+    expect(Object.keys(added[0] as object).sort()).toEqual(["changed", "id"]);
+    const inOrder = added.map(({ id }, n) => ({ id, doc: { n } }));
+    expect(doc(db, "logs").all().toArray()).toEqual(inOrder);
+    expect(catalog(db).get("logs")).toEqual({ kind: "document" });
+    db.close();
+    db = open({ path: "db", fs });
+    expect(doc(db, "logs").all().toArray()).toEqual(inOrder);
+  });
+
+  test("takes its ids from the generator it is given, and never overwrites", () => {
+    const db = open();
+    const c = doc(db, "c", { newId: () => "x" });
+    c.createIndex("v");
+    expect(c.add({ v: 1 })).toEqual({ changed: 1, id: "x" });
+    expect(refusal(() => c.add({ v: 2 }))).toBe('NOT_UNIQUE: libredb: the new id "x" is taken in "c"');
+    expect(c.all().toArray()).toEqual([{ id: "x", doc: { v: 1 } }]);
+    expect(
+      kv(db)
+        .prefix(ENTRIES)
+        .toArray()
+        .map(({ key }) => key),
+    ).toEqual([`${ENTRIES}c:v:1:1:x`]);
+    // With put() the caller names the id, and means what is there.
+    expect(c.put("x", { v: 2 })).toEqual({ changed: 1 });
+    expect(c.get("x")).toEqual({ v: 2 });
+  });
+
+  test("a taken id is refused before the collection is recorded", () => {
+    const db = open();
+    kv(db).set("c:x", "{}");
+    expect(refusal(() => doc(db, "c", { newId: () => "x" }).add({}))).toStartWith("NOT_UNIQUE");
+    expect(catalog(db).size).toBe(0);
+  });
+
+  test("refuses what put() refuses: an id, a document, a table, a value that is taken", () => {
+    const db = open();
+    expect(refusal(() => doc(db, "c", { newId: () => "\ud800" }).add({}))).toStartWith("INVALID_ARGUMENT");
+    expect(refusal(() => doc(db, "c").add([] as unknown as Doc))).toStartWith("INVALID_ARGUMENT");
+    expect(db.transact((tx) => [...tx.getRange(new Uint8Array(), new Uint8Array([255]))])).toEqual([]);
+    table(db, "t", { primaryKey: "id", columns: { id: "string" } });
+    expect(refusal(() => doc(db, "t").add({}))).toBe(
+      'INVALID_ARGUMENT: libredb: "t" is a relational table; use table() instead of doc()',
+    );
+    const users = doc(db, "users");
+    users.createIndex("email", { unique: true });
+    users.add({ email: "a" });
+    expect(refusal(() => users.add({ email: "a" }))).toStartWith("NOT_UNIQUE");
+    expect(users.all().toArray()).toHaveLength(1);
+  });
+
+  test("put() has no third argument, whatever JavaScript hands it", () => {
+    const c = doc(open(), "c");
+    c.put("1", { v: 1 });
+    (c.put as (...handed: unknown[]) => void)("1", { v: 2 }, true);
+    expect(c.get("1")).toEqual({ v: 2 });
   });
 });

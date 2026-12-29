@@ -56,7 +56,7 @@ export { kv } from "./lens/kv.ts";
 export type { Kv, KvEntry } from "./lens/kv.ts";
 
 export { doc } from "./lens/document.ts";
-export type { DocCollection, Doc, DocEntry, JsonValue } from "./lens/document.ts";
+export type { AddResult, DocCollection, DocOptions, Doc, DocEntry, JsonValue } from "./lens/document.ts";
 export type { Operators, Predicate } from "./query/match.ts";
 
 export { table } from "./lens/relational.ts";
