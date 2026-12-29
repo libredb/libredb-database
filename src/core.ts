@@ -22,7 +22,7 @@
  */
 
 /** The LibreDB package version. Kept in sync with package.json. */
-export const version = "0.3.1";
+export const version = "0.4.0";
 
 /**
  * The stable failure codes of the kernel. Every error the kernel throws is a

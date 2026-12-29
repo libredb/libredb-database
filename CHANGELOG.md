@@ -1,5 +1,99 @@
 # @libredb/libredb
 
+## 0.4.0
+
+### Minor Changes
+
+- de104f7: Before you upgrade from 0.3.1. The file format is the same. These can stop a program that ran before, and each has its entry below:
+  
+  - a predicate with a key that begins with `$`, with a `Date`, a `RegExp`, `NaN`, a function or `undefined` in it, or anything but an object of fields in its place;
+  - `NaN` or an infinity in a document or an `object` column, a `Date` as the value of an `object` column, and a document that is no JSON object;
+  - `tx.set()` or `tx.delete()` after the transaction has committed, and a text in place of a key or value there;
+  - `value.toString()` or `JSON.parse(value)` on what `tx.get()` returns when a `Buffer` went in: it is a plain `Uint8Array` at once, and not only after the next open;
+  - a text that begins with U+FEFF, read through `kv` and handed to `JSON.parse`;
+  - a column type that does not exist, and a path in place of the options of `open()`;
+  - a `FileSystem` of your own whose `read()` gives more or fewer bytes than it was asked for;
+  - in TypeScript: the values of a `Row` can be null, `ColumnType` has four members more and `ErrorCode` three, and your own `Table`, `Query` or `DocCollection` needs the new methods.
+  
+  The way back: 0.3.1 reads what 0.4.0 has written, but it does not keep indexes in step (`STALE_INDEX` afterwards) and does not open a table with a nullable column. The library is larger, 8.9 kB minified and compressed instead of 5.8.
+- f16545e: Add a CLI `doctor` command: `libredb doctor <path>` says what is wrong with a database file and its lock, and changes neither. Until now the read commands told of damage only, and not of a torn end, a lock or what `db.compact()` would free.
+  
+  It reports whether the file opens and with how many keys, or why every open refuses it; everything behind the last commit that can be read, cut short or damaged; how many bytes `db.compact()` would free; who holds the lock, or why it can go; and a file that an interrupted compaction left behind. The exit code is `0` when there is nothing to do, `1` when the database opens and there is something to look at, and `2` when it does not open or could not be examined.
+  
+  It can run beside a live application, and as a rule does not take a commit that is being written for damage.
+- de104f7: `libredb --version` prints the version, also from the standalone binary and the Docker image, where nothing else says it. And `libredb scan <path> <prefix> | head` ends quietly. It printed a stack trace when the reader closed the pipe.
+- f77b150: Let `db.compact()` work in the browser, on OPFS. A sync access handle stands for one file and cannot be renamed over another, so until now `compact()` threw `INVALID_ARGUMENT` there, and every overwritten value and deleted key counted against the origin's quota for good. The adapter now does it inside the one file: it writes the new log behind the old one, copies it to the front and cuts the rest off. An application opens its database as before, and when to compact is still its decision.
+  
+  It needs room for a second copy of the live data while it runs. If the quota does not have that, the browser's `QuotaExceededError` comes through, in Firefox a `LibreDbError` with `code: "INCOMPLETE_WRITE"`, and the database goes on with the log it had. A crash at any moment leaves the old log or the new one complete, and the next `open()` finishes what was begun; `onRecovery` may then report bytes that belonged to no commit. A file that was interrupted in the last part of a compaction is refused as `UNSUPPORTED_VERSION`, and left alone, by Node, the CLI and earlier versions (from 0.2 on) until this adapter has opened it once.
+- abd95bc: `doc(db, "logs").add(document)` stores a document under a new id and returns it: `{ changed: 1, id }`. The ids are 26 characters long and sort in the order in which they were made, after a restart too unless the clock was set back, so `all()` returns the documents in the order they were added. It never overwrites: if an id is taken it throws `NOT_UNIQUE`. For another scheme, or for fixed ids in a test, pass a generator: `doc(db, "logs", { newId })`.
+  
+  The ids are not secrets: the time is in them, and two of the same millisecond can be neighbours. An object of your own that implements `DocCollection` needs `add()`.
+- 5e15996: Nullable columns, evolution and `orderBy()` for tables. A column type can end in `?` (`"string?"`): such a column may hold null, may be left out of an insert, and reads as null where a row does not have it. `table(db, name, schema, { evolve: true })` changes the schema of an existing table if every row fits as it is: new columns have to be nullable, and a column may become nullable. Everything else is refused, and without the option any difference still throws. `orderBy(column, "desc")` sorts the rows of a query; null comes before every value.
+  
+  For TypeScript: the values of a `Row` can now be null, so code that takes `row.name` as one of the four types has to deal with it, and a `switch` over `ColumnType` has four cases more. An object of your own that implements `Table` or `Query` needs `orderBy`. After an evolution, a handle from before it throws; call `table()` again. The error for a schema that does not match is a `LibreDbError` with the code `INVALID_ARGUMENT` now.
+  
+  An `"object"` column refuses what JSON does not write as an object, such as a `Date`, which was stored as a text until now. Version 0.3.1 refuses to open a table with a nullable column, because its schema does not match.
+- af03a29: Comparison operators and paths in `find()` and `where()`: `{ age: { $gte: 18, $lt: 65 } }`, `{ status: { $in: ["new", "open"] } }`, `{ "address.city": "Ankara" }`. There are `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte` and `$in`. Nothing is converted: a number is neither before nor after a text. `select()` and `join()` take paths too. A bare value still means deep equality, and a field whose name contains a dot still comes first.
+  
+  Four things can stop a program that ran before. An object with a key that begins with `$` is now read as operators, and an unknown one throws `INVALID_ARGUMENT`; ask for such a value with `$eq`. A field whose own name begins with `$` is asked for in the same way, `{ $id: { $eq: "a" } }`: with a bare value it throws, so that `{ $or: [...] }`, which does not exist, is an error and not an empty result. A `Date`, a `RegExp`, a `Map`, a `Promise` that nobody awaited, `NaN`, a function or an `undefined` inside an object in a predicate throws too, where it used to find nothing, or the documents with an empty object; and so does anything in place of the predicate that is no object of fields: a function found every document. An object with a `Symbol.toStringTag` of its own was compared by its fields and throws now; `JSON.parse(JSON.stringify(value))` makes a plain one. And a predicate is copied when `find()` or `where()` is called, so changing it afterwards no longer changes the result.
+  
+  One thing can find more than before: `{ "a.b": 1 }` asked for a field that is called `a.b` and for nothing else. In a document that has none it now reads `b` inside `a`.
+- 831ef07: Open a database without holding its whole file in memory. Recovery used to read the log into one buffer and replay it from there, so for that moment `open()` needed the length of the file on top of the data. It now reads 4 MiB at a time, and a file full of overwritten values costs what is live in it. A log of 1 GB with 50 MB of live data peaked at 2.5 GB under Bun and 1.2 GB under Node, and now at 0.4 and 0.2 GB. It takes about as long as before.
+  
+  The length of a file is no longer limited by the longest buffer either: under Bun, one of more than 4 GiB could not be opened at all. A single transaction is still read whole, however long it is.
+  
+  If another program changes the length of the file while it is opened, for example a backup that is still being copied, an incomplete record at its end is no longer cut off: `open()` throws `INCOMPLETE_READ` and leaves the file alone. `readonlyFileSystem()` reads up to the length the file had when it was opened, so a writer that goes on appending does not disturb it. One that takes back a failed commit in the meantime can make it throw `INCOMPLETE_READ`.
+  
+  For a `FileSystem` of your own: recovery now calls `read()` once for every piece of the log, at any offset, and refuses more or fewer bytes than it asked for. The array may be used again for the next call. A file system that only reads, beside a program that writes, should let `size()` return what the file held when it was opened, because recovery asks again before it cuts off an incomplete record.
+- ef4c062: Refuse a write to a transaction that has already committed. `db.transact((tx) => { ids.forEach(async (id) => tx.set(key(id), await load(id))); })` commits an empty transaction, and its callbacks write later. Such a row was there for every read until the next open, and then it was gone without an error: it never reached the file, unless a `compact()` in between wrote it there. When another transaction had run first, a mere read included, it never showed at all.
+  
+  `tx.set()` and `tx.delete()` now throw `ASYNC_TRANSACTION` once their transaction has committed, and change nothing. A database in memory is no exception. In a callback that nobody awaits, as above, that is an unhandled rejection. Node ends the process with exit code 1. So does Bun, but not while a top-level `await` is pending: until then it prints the error and runs on. So a program that seemed to work can stop here: it was losing these rows.
+  
+  Load first, then write in one transaction: `const rows = await Promise.all(ids.map((id) => load(id))); db.transact((tx) => rows.forEach((row, i) => tx.set(key(ids[i]), row)));`
+  
+  Reads are as before: `tx.get()` and a `tx.getRange()` returned from the body still answer from the snapshot of their transaction. `kv`, `doc` and `table` over a database were never affected. Over a `tx` they are refused in the same way.
+- af03a29: Refuse a document that is not a JSON object. `put(id, undefined)` from JavaScript stored a value that is no JSON, and from then on `all()`, every `find()` and `get()` of that id threw a `SyntaxError`; after `put(id, null)` every `find()` with a field threw a `TypeError`. `put()` now throws `code: "INVALID_ARGUMENT"` for anything that JSON does not write as an object, and stores nothing. TypeScript never allowed it.
+- 5c07242: Secondary indexes. `createIndex("email")` on a collection or a table makes `find({ email })` and `where({ email })` read the documents that have the value instead of all of them, and `createIndex("email", { unique: true })` refuses a second document with the same value (`NOT_UNIQUE`). An index holds strings, numbers, booleans and null, also under a path such as `address.city`. It answers a predicate that asks one field for one value, `{ email: "a" }` or `{ email: { $eq: "a" } }`; everything else is a scan, as before. `catalog(db).get(name).indexes` lists them, `dropIndex` removes one, and `libredb inspect` and `libredb doctor` show them.
+  
+  `kv`, a raw `transact()`, the CLI and every earlier version write documents without touching their indexes. So an index is compared with its documents once after each open, and if they disagree a lookup throws `STALE_INDEX`; `createIndex` with the same arguments builds it again. After a raw `transact()` into an indexed collection, call it yourself, for each index, or write through the lens inside the transaction: `doc({ transact: (run) => run(tx), within: db }, "people")`. Each index is one more record for each document, in memory and in the file.
+  
+  `ErrorCode` has `NOT_UNIQUE` and `STALE_INDEX` now, and an object of your own that implements `DocCollection` or `Table` needs the two methods.
+
+### Patch Changes
+
+- 98afe1e: Copy a Node `Buffer` that is handed to `set()` or `delete()` in a transaction. The kernel promises that a caller may use its array again right after the call, but on a `Buffer` it kept a view of the same memory. Several keys set through one reused `Buffer` within a transaction left only the last one, in the file too and without an error. Of several keys deleted that way, some were back after the next open. And writing into the `Buffer` after the commit changed what `get()` answered and what `compact()` wrote into the file.
+  
+  `kv`, `doc` and `table` were never affected, nor was anybody who passes a plain `Uint8Array`. What an earlier version has lost this way is not in the file, so it does not come back.
+  
+  One visible change: after a `Buffer` went in, `get()` and `getRange()` returned a `Buffer` until the next open and a plain `Uint8Array` from then on. Now it is always a plain `Uint8Array`, as the types say. And a string in place of a key or value, which was stored as other bytes without a word, now throws a `TypeError`, as a number or `undefined` always did.
+- da426f8: The checksum of a record takes about a third less time, on Bun almost half, in Firefox over 80% less. The largest transactions are the exception everywhere but in Firefox: a file loaded in one of 100 MB opens no faster than before, and on Node 24 neither does one loaded 10 MB at a time. On Node 24 and 26 a process that commits large records could also slow down to a quarter of its speed after some hundred of them, and no longer does. The file format is the same.
+- 527105b: Notice every read and write that fails in Firefox. Its sync access handle throws nothing when the storage is full or the disk fails, and the count it returns can be wrong. The OPFS adapter believed it:
+  
+  - With the origin's quota used up, a commit hung the Worker for good.
+  - With the disk itself full, commits were acknowledged and lost.
+  - With a disk that could not be read, `open()` could take the rest of the log for a commit that a crash had cut short, and cut it off.
+  
+  Now the adapter checks that the bytes are there. A commit fails as in other browsers, with `code: "FAILED"`, and after a reopen every earlier commit is there. `open()` throws and leaves the file alone. The error, or its cause, is a `LibreDbError` with `code: "INCOMPLETE_READ"` or the new `"INCOMPLETE_WRITE"`, where Chromium and Safari throw one of their own.
+- ef4c062: Keep memory and file the same when a write fails half way. When the stack ran out inside `tx.set()` or `tx.delete()`, Node could throw the `RangeError` after the data in memory had already changed. If the body caught the error, went on and committed, every read showed what the file did not have. After the next open the row was gone, or a deleted one was back, unless a `compact()` in between had written the file anew. Now a write that throws is in neither.
+- af03a29: Keep U+FEFF at the beginning of a text. The lenses and the CLI dropped it from keys, values and ids when they read them back, so a key that `prefix()` returned was not the one that `get()` finds, and `libredb export` lost one of two keys that differ in nothing else. The files were always right: what was stored before reads back whole now.
+  
+  This can stop a program that ran before. Many text files begin with this character, the byte order mark, and a text that was read from one and stored through `kv` now comes back with it. `JSON.parse` refuses it there, so take it off first: `text.replace(/^\ufeff/, "")`. `doc` reads such a document as before.
+- 055cf3e: Open a database of 2 GiB or more on OPFS. Chrome and Firefox refuse to read or write that much in one call, so a file that had grown past it took every commit and then never opened again: `open()` failed with the browser's `RangeError` or `TypeError`. Nothing in such a file is damaged. It is now read and written in steps, and memory is the limit again.
+- f16545e: Leave no empty lock file behind when a process ends while it opens a database. The file was created first and what it says was worked out afterwards. A process that was killed in between, or whose stack ran out there, left a lock that names nobody, and every later open was refused with `LOCKED` until `--force`. Now nothing comes between creating the file and writing it.
+- de104f7: `open("app.libredb")` from JavaScript throws `INVALID_ARGUMENT`. It opened a database in memory, and everything in it was gone with the process.
+- 98afe1e: Refuse a transaction of 2 GiB or more with `INVALID_ARGUMENT` before anything is written. Neither Node nor Bun writes that much in one call, so the commit failed, and the database was closed to every further one (`FAILED`) until it was opened again, although nothing was wrong with the disk. A `FileSystem` of your own that writes in steps did take it, but from 4 GiB on the length no longer fitted the header of the record: the commit was acknowledged, and the file never opened again (`CORRUPT_WAL`).
+  
+  The database now goes on as if the body of the transaction had thrown. It does the same when there is no memory to put the commit together, and that takes one copy of the commit less than before. A database without a file has no such limit.
+- af03a29: Refuse a number that JSON cannot hold ([#119](https://github.com/libredb/libredb-database/issues/119)). `NaN`, `Infinity` and `-Infinity` inside a document, or inside an `object` column of a row, were stored as `null` without an error. `put()` and `insert()` now throw `code: "INVALID_ARGUMENT"` with the name of the field, at any depth, and store nothing. A `number` column refused them already, and that error has the same code now.
+  
+  This can stop a program that ran before: it was losing these numbers. Store `null` yourself where that is what you mean. A field that holds a `Date` is still stored as its text, and one that is `undefined` is still left out.
+- de104f7: `table()` refuses a column type that does not exist, such as `"int"` from JavaScript. It was recorded, then every row was refused, and no other schema could take the name of the table. In a file that has such a table the name stays taken: use another one, there is no row to lose.
+  
+  The errors of `table()` and `insert()` about a wrong schema or a wrong row have `code: "INVALID_ARGUMENT"` now, as the one about `NaN` in a column had. They were plain `Error`s, and a program could not tell a bad row from a failing disk.
+- 0469849: `compact()` refuses when another file has taken the place of the open one, a restored backup for example. It had deleted what an interrupted compaction left beside the database by then, which can be the only whole copy. Now it looks first, and that refusal deletes nothing.
+- de104f7: A CommonJS project can load the package. `require("@libredb/libredb")`, and what TypeScript makes of an `import` in such a project, failed with `No "exports" main defined`. Node can `require()` an ES module from 22.12 on, and finds this one now.
+- e7968d2: Opening a database no longer takes many times longer when its keys were written in random order. The store in memory was one sorted array, and a record that did not come last moved everything behind it, in its transaction and in every open after it. A file of 300,000 records with random keys took 11 to 55 seconds to open on Node and takes 1.2 now. Reading a key no longer copies the array either: in a store of a million records that is less than 0.1 ms instead of 3.4. The file format is the same. Two things cost more. A file in which most records overwrite others takes up to 14% longer to open, and about a third longer on Node when the values are only a few bytes. And 100,000 small records take 122 MiB of memory instead of 100 on Node, and 45 instead of 35 on Bun.
+
 ## 0.3.1
 
 ### Patch Changes
