@@ -26,9 +26,9 @@ Tags: the release version and `latest`. Architectures:
 ```sh
 docker pull ghcr.io/libredb/libredb:latest
 # or a pinned version:
-docker pull ghcr.io/libredb/libredb:0.3.1
+docker pull ghcr.io/libredb/libredb:0.4.0
 # or from Docker Hub:
-docker pull libredb/libredb:0.3.1
+docker pull libredb/libredb:0.4.0
 ```
 
 ---
