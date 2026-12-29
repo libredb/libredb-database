@@ -12,5 +12,7 @@
     "oxc/approx-constant": "off",
     "no-shadow": "off"
   },
+  // The browser suite does one thing after another on purpose.
+  "overrides": [{ "files": ["e2e/**"], "rules": { "no-await-in-loop": "off" } }],
   "ignorePatterns": ["dist/**", "coverage/**", "node_modules/**", ".remember/**"]
 }

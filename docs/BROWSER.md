@@ -64,9 +64,8 @@ the handle's `flush()`, and the OPFS specification does not promise that
 storage layer decides when bytes reach stable media. In practice a committed
 write survives a tab crash, a page reload, and a browser restart; what a sudden
 power cut can lose is browser-and-OS dependent. Treat OPFS durability as "as
-strong as the browser's flush", not as a battery-backed guarantee (verifying
-this per engine is tracked in
-[#10](https://github.com/libredb/libredb-database/issues/10)). Storage may also
+strong as the browser's flush", not as a battery-backed guarantee (the tests in
+real browsers kill the browser, but cannot cut the power: §9). Storage may also
 be evicted under pressure unless you request persistence, and the database has
 size limits well below the browser's quota — both are in §7.
 
@@ -130,9 +129,9 @@ const ready = (async () => {
 
 // A tiny request/response protocol. Swap in your own ops or a library like Comlink.
 self.onmessage = async (event: MessageEvent) => {
-  await ready;
   const { id, op, args } = event.data;
   try {
+    await ready; // inside: if the database did not open, whoever asks hears why
     let result: unknown;
     switch (op) {
       case "set":
@@ -283,9 +282,10 @@ setup from §4.1.
 
 - **OPFS is single-writer.** `createSyncAccessHandle()` takes an **exclusive** lock
   on the file — only one handle per file at a time. So one Worker owns the database;
-  a second tab/Worker cannot open the same file concurrently. For multi-tab apps,
-  route all access through a single owner (e.g. a `SharedWorker`, or elect one tab
-  as writer). This matches LibreDB's single-writer model — on Node the kernel
+  a second tab/Worker cannot open the same file concurrently: its
+  `createSyncAccessHandle()` throws a `NoModificationAllowedError`, in Safari an
+  `InvalidStateError`. §6.1 shows what an app in several tabs does.
+  This matches LibreDB's single-writer model: on Node the kernel
   enforces it with an exclusive `<path>.lock` file (a second `open` throws
   `LOCKED`); in the browser the sync access handle's own exclusivity provides
   the same guarantee, so the OPFS adapter needs no lock file. It is the
@@ -311,6 +311,44 @@ setup from §4.1.
 - **It's still LibreDB.** All lenses behave exactly as documented in the
   [guides](./guides/) — kv, document, relational, and the catalog. The browser
   changes *where the bytes live*, not the API.
+
+### 6.1 Several tabs
+
+One tab owns the database, and the browser picks it: the Worker of every tab asks for the
+same lock, one gets it, and the next one when that tab is closed. In the Worker of §4.1,
+`ready` becomes:
+
+```ts
+const ready = new Promise<void>((resolve, reject) => {
+  navigator.locks
+    .request("app.libredb", async () => {
+      const root = await navigator.storage.getDirectory();
+      const file = await root.getFileHandle("app.libredb", { create: true });
+      db = open({ path: "app.libredb", fs: opfsFileSystem(await handleOf(file)) });
+      resolve();
+      await new Promise(() => {}); // keep the lock until this tab is closed
+    })
+    .catch(reject);
+});
+
+// In Firefox the lock can come a moment before the closed tab has let go of the file.
+async function handleOf(file: FileSystemFileHandle): Promise<FileSystemSyncAccessHandle> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await file.createSyncAccessHandle();
+    } catch (error) {
+      if (tries === 100) throw error; // after two seconds it is something else
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+}
+```
+
+What a tab asks before it is the owner waits until it is. To answer sooner, pass the
+request on to the owner, over a `BroadcastChannel` for example.
+
+A `SharedWorker` cannot be the owner: Chromium and Firefox have no
+`createSyncAccessHandle()` in one.
 
 ---
 
@@ -592,10 +630,52 @@ support.
   thread. Simplest possible setup.
 - **Data that must survive reloads (offline notes, local-first app state, caches)**
   → OPFS in a Worker (§4).
-- **Multi-tab, shared, durable** → OPFS via a single `SharedWorker` owner (§6).
+- **Data that several tabs share** → OPFS, in the Worker of one tab at a time (§6.1).
 
 In all of these there is no backend: LibreDB is embedded in the browser, and the
 data never leaves the user's machine unless *you* send it somewhere.
+
+---
+
+## 9. What is tested in real browsers
+
+`bun run e2e` builds the package and runs it as an application does: imported as
+`@libredb/libredb/browser`, in a dedicated Worker, on a real OPFS file. CI does so
+on every pull request, in the three engines that Playwright 1.66.1 brings:
+Chromium 161, Firefox 162 and WebKit 27.2 (December 2026).
+
+Covered in each of them:
+
+- every lens, with indexes, in a Worker on OPFS, and in memory on the main thread;
+- hundreds of commits, and single values of up to 20 MB, read back after a reopen;
+- a torn end that is cut off, and damage in the middle that is refused;
+- `compact()`, and the exclusive handle that stands in for the lock file;
+- a used up quota and a full disk: the commit is taken back, and what was
+  acknowledged before is there after a reopen (§7.4);
+- the browser killed ten times during commits and compactions.
+
+Not covered: Safari itself, because Playwright's WebKit on Linux is Safari's engine
+with a quota and eviction rules of its own; eviction in any browser; and a power cut,
+so a commit that is written and never flushed would not show here.
+
+To run it from a checkout:
+
+```sh
+bun install
+bunx playwright install --with-deps   # once; or only one: firefox. On Linux it asks
+                                      # for root, to install the libraries they need
+bun run e2e                           # all three; or: bun run e2e firefox
+```
+
+The full disk needs a small file system of its own, because the scenario fills it to
+the last byte. `E2E_SMALL_DISK` names a directory on one, of 1 GiB at most, and
+without it that scenario is reported as not run. CI mounts a tmpfs of 160 MB for it.
+Every run prints a seed, and `E2E_SEED` sets it: the browser is then killed after the
+same delays again, or after the same part of a compaction. The driver finds the
+browser's processes with `ps`, so the suite does not run on Windows. It has been run
+on Linux only.
+
+---
 
 See also: [`ARCHITECTURE.md`](../ARCHITECTURE.md) for how the WAL and recovery
 work under the hood, and the [lens guides](./guides/) for the query APIs.

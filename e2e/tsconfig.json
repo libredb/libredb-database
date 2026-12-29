@@ -1,0 +1,10 @@
+{
+  // The DOM and worker types that src/ must not see. The gate checks types before it builds, so the package's name
+  // leads to its source here. For Bun's bundler, which reads this file as well, see run.ts.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.AsyncIterable", "WebWorker"],
+    "paths": { "@libredb/libredb/browser": ["../src/browser.ts"] }
+  },
+  "include": ["."]
+}

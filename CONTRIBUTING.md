@@ -53,6 +53,9 @@ typecheck -> format -> lint -> knip -> build -> size -> test
 - **test** — `bun test --coverage`. Coverage is held at **100%** line/function/statement
   (`bunfig.toml`); a change that drops coverage fails the gate.
 
+Beside the gate, `bun run e2e` runs the built package in real browsers, as CI does. Run it if you change
+the OPFS adapter: [`docs/BROWSER.md`](./docs/BROWSER.md#9-what-is-tested-in-real-browsers) says how.
+
 ## The bar for a change
 
 - **Tests are the truth.** Every change is backed by tests. No stubs, no placeholder assertions, no
