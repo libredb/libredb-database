@@ -499,8 +499,13 @@ function rewritePathOf(path: string): string {
 }
 
 /** Start the file that is to replace the one open as `fd` (see {@link rewritePathOf}).
- * `chown` is a parameter for the tests: it fails when the file is another user's. */
-export function startRewrite(fd: number, path: string, chown: typeof fchownSync = fchownSync): RewriteFile {
+ * `chown` is a parameter for the tests: it fails when the file is another user's. Its
+ * type is written out: `typeof fchownSync` would ask every user for Node's types. */
+export function startRewrite(
+  fd: number,
+  path: string,
+  chown: (fd: number, uid: number, gid: number) => void = fchownSync,
+): RewriteFile {
   const opened = fstatSync(fd); // the check comes first, so that a refusal deletes nothing
   const found = statSync(path);
   if (found.ino !== opened.ino || found.dev !== opened.dev) {

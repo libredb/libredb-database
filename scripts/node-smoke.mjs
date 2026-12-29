@@ -2,8 +2,8 @@
 // job. The gate runs on Bun; this is the minimum proof that the BUILT package
 // actually works on the Node version package.json declares (engines >= 22):
 // open a file-backed database, write through each lens, hit the exclusive
-// lock, also by a link, reopen, read everything back, and do so again once the file has passed 2 GiB. Then let the
-// stack run out in the middle of a write. Run with
+// lock, also by a link, reopen, read everything back, compile the types, and read everything again once the file has
+// passed 2 GiB. Then let the stack run out in the middle of a write. Run with
 // `node scripts/node-smoke.mjs` after `bun run build`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -63,6 +63,12 @@ try {
   assert.equal(get(), "hello from node");
   assert.match(cli("doctor", path), /integrity: {2}ok, 3 keys\n {2}torn tail: {2}none\n/); // throws at any code but 0
 
+  // The types stand on their own: they compile in a strict project that has no @types/node and checks the declarations
+  // of its packages. This project has Node's types and skips declarations, so the gate cannot see one that needs them.
+  const strict = "--ignoreConfig --noEmit --strict --skipLibCheck false --module nodenext --target es2024 --lib es2024";
+  const tsc = ["node_modules/typescript/bin/tsc", ...strict.split(" "), "dist/index.d.ts", "dist/browser.d.ts"];
+  execFileSync(process.execPath, tsc, { stdio: "inherit" });
+
   // A file longer than Node reads in one call must open. Bun reads more, so the gate cannot see this. It grows by the
   // start of a commit that a crash cut short: its length, the checksum of that, and a hole, which takes no disk space.
   const cut = Buffer.alloc(8, 0xff);
@@ -112,8 +118,8 @@ try {
   }
 
   console.log(
-    "node smoke: ok (open, lenses, lock, reopen, the CLI, a file of 2 GiB, and a stack that runs out in a write " +
-      "all behaved under Node)",
+    "node smoke: ok (open, lenses, lock, reopen, the CLI, the types, a file of 2 GiB, and a stack that runs out in a " +
+      "write all behaved under Node)",
   );
 } finally {
   rmSync(dir, { recursive: true, force: true });
