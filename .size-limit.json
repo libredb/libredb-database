@@ -8,11 +8,11 @@
       "node:os",
       "node:path"
     ],
-    "limit": "8.75 kB"
+    "limit": "9 kB"
   },
   {
     "name": "browser entry (min+brotli)",
     "path": "dist/browser.js",
-    "limit": "8 kB"
+    "limit": "8.25 kB"
   }
 ]

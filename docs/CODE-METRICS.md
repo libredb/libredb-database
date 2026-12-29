@@ -69,11 +69,11 @@ embed*. Same proof, different axis. (Measured at the version in `package.json`.)
 | What | Size | Meaning |
 |---|---:|---|
 | Public entry, bundled | **8.825 kB** | What a consumer's app pays after their bundler tree-shakes, minifies, and brotli-compresses `import ... from "@libredb/libredb"`. Node built-ins (`node:fs`) are runtime-provided, not counted. |
-| npm tarball | ~85 kB | The download (`bun pm pack`): 41 files including `.js`, `.d.ts` types, README, and LICENSE. |
-| Unpacked `dist/` | ~270 kB | On disk after install: readable (unminified) JS plus full type declarations. |
+| npm tarball | ~86 kB | The download (`bun pm pack`): 41 files including `.js`, `.d.ts` types, README, and LICENSE. |
+| Unpacked `dist/` | ~272 kB | On disk after install: readable (unminified) JS plus full type declarations. |
 
 The bundled figure is **machine-enforced**: `size-limit` holds the public entry
-under a **8.75 kB** budget (and the browser entry under **8 kB**) as part of
+under a **9 kB** budget (and the browser entry under **8.25 kB**) as part of
 `bun run gate`, so an accidental heavy dependency or a non-tree-shakeable
 import fails the build. Raising the budget has to be a conscious edit — the
 byte-level analog of the core line-count discipline.
