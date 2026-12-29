@@ -123,6 +123,87 @@ members.find({ "address.city": "London" }).toArray(); // Ada
 - **An array is a value, not a step.** `tags.0` reads nothing. Ask for the whole list, or filter the rows in
   JavaScript.
 
-`find` is an O(n) full collection scan with an in-engine predicate — there are no secondary indexes
-(a deliberate v1 omission, so you can read exactly what a query costs). Like every read it returns a
-lazy, re-iterable `Result`, so you can iterate it directly or call `toArray()`.
+Without an index `find` is an O(n) full collection scan with an in-engine predicate. Like every read it
+returns a lazy, re-iterable `Result`, so you can iterate it directly or call `toArray()`.
+
+## Indexes
+
+An index lets `find` read the documents that have a value instead of all of them:
+
+```ts
+const db = open();
+const contacts = doc(db, "contacts");
+
+contacts.put("1", { email: "ada@x.io", address: { city: "London" } });
+contacts.put("2", { email: "grace@x.io", address: { city: "Arlington" } });
+
+contacts.createIndex("email", { unique: true }).changed; // 2 (index entries written)
+contacts.createIndex("address.city");
+
+contacts.find({ email: "ada@x.io" }).toArray(); // reads one document
+
+contacts.put("9", { email: "ada@x.io" });
+// throws NOT_UNIQUE: "email" is unique in "contacts": "9" cannot have "ada@x.io", which "1" has
+
+catalog(db).get("contacts")?.indexes;
+// [{ field: "email", unique: true }, { field: "address.city", unique: false }]
+
+contacts.dropIndex("address.city").changed; // 2 (index entries removed)
+```
+
+**The one rule:** a predicate that names one field with a bare string, number, boolean or null uses the
+index on that field. Every other predicate is a scan: operators, several fields, objects, arrays. The
+answer is the same either way, and so is its order.
+
+- **Every write through `doc()` or `table()` keeps the indexes right**, in the transaction that writes the
+  document. That holds for every handle, because the file says which indexes there are.
+- **An index holds strings, numbers, booleans and null.** A document without the field, or with an object
+  or an array in it, has no entry. Asking for an object or an array is a scan, so nothing is missed.
+- **`unique` refuses a second document with the same value** with `code: "NOT_UNIQUE"`, and stores nothing.
+  `null` and a missing field are no duplicates. An object or an array in a unique field is refused with
+  `INVALID_ARGUMENT`, because the index could not tell a second one.
+- **`createIndex()` on documents that already break the rule** throws as well, and creates nothing.
+
+### `STALE_INDEX`
+
+Some writers know nothing of indexes: `kv`, a raw `transact()`, the CLI's `set`, `delete` and `import`, the
+editor of LibreDB Studio 2.8.0, and every version of this package before indexes. They write a document
+and leave its entries as they were. So an index is compared with its documents before its first answer
+after each open, and a unique one also before the first `put`. If they disagree, the call throws
+`code: "STALE_INDEX"` instead of a wrong answer. Everything that does not ask the index goes on working.
+
+The way out is in the message: `createIndex()` with the arguments the index was created with. It builds the
+index again. If a value is there twice by now under a unique index, it throws `NOT_UNIQUE` and names the
+two documents. Then call `dropIndex()`, correct one of them with `put()`, and create the index again. In
+this order, because `put()` is refused as long as a unique index is stale.
+
+What `kv` writes in the same process is noticed. **What a raw `db.transact()` writes after the comparison
+is not**, until the next open: a lookup can then miss a document. Write with the lens inside the
+transaction instead (below), or call `createIndex()` again afterwards for every index of the collection.
+
+### When an index does not pay
+
+The first lookup after an open costs about two to five scans: in our measurements two to three when the
+documents were written in ascending order of their ids, and four to five in random order. After that a
+lookup takes a fraction of a millisecond. So a short process that asks once is faster without an index. An
+index is also one more record for each document, in memory and in the file, and every open reads it.
+
+## Several documents in one transaction
+
+Each operation commits on its own. To write several documents together, put the lens inside one
+transaction of the kernel. All of it is stored, or nothing if the body throws:
+
+```ts
+db.transact((tx) => {
+  const inside = doc({ transact: (run) => run(tx), within: db }, "contacts");
+  inside.put("3", { email: "edsger@x.io" });
+  inside.put("4", { email: "barbara@x.io" });
+});
+```
+
+- **An error that you catch inside leaves the rest as it is.** A `put()` that is refused has changed
+  nothing, and what you wrote before and after it is committed.
+- **`within` names the database the transaction belongs to.** An index that was compared for the database is
+  then not compared again. Without it every transaction that needs an index compares it with all documents.
+- **Such an object is for this one transaction.** A store is a database or one transaction: do not keep one
+  that joins whatever transaction is running.

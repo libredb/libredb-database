@@ -103,3 +103,7 @@ db.transact((tx) => {
 ```
 
 The kernel speaks raw bytes on purpose; the `kv` lens is the string-ergonomic face over it.
+
+A document or a row that you write through `kv`, under its key `<collection>:<id>`, does not reach the
+[indexes](./document.md#stale_index) of its collection: the next lookup through one of them then throws
+`STALE_INDEX` if they disagree.

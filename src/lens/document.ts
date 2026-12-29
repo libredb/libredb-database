@@ -116,8 +116,9 @@ function keyOf(collection: string, id: string): Uint8Array {
  * behaves like a durable map of documents — a write is atomic and, on a
  * file-backed database, fsync'd before it returns. Multi-document atomicity is a
  * conscious omission (DESIGN.md section 6.1): a caller that needs it drops to the
- * kernel's `transact`. The handle is a view — it depends only on the
- * {@link Store} seam and never touches the store's lifecycle.
+ * kernel's `transact`, with this lens inside it (see {@link Store.within}). The handle
+ * is a view: it depends only on the {@link Store} seam and never touches the store's
+ * lifecycle.
  */
 export interface DocCollection {
   /** Store `document` under `id`, overwriting any existing document at that id.

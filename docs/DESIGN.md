@@ -103,11 +103,12 @@ The document lens is the differentiator milestone. Locked decisions:
 - **Document** = a JSON-serializable object, stored as UTF-8 JSON bytes (the value) in the kernel. What JSON does not write as an object is refused, and so is a number it would turn into `null` (NaN and the infinities, #119). The lens is the JSON-ergonomic face over the byte kernel, exactly as `kv` is the string face.
 - **Identity & storage** = an explicit string `id` per document; the kernel key is `<collection>:<id>` (UTF-8). A `doc(db, "<collection>")` handle scopes one collection. A collection scan is a prefix scan of `<collection>:` over the ordered-KV core (reuses `query/range`'s `prefixRange`).
 - **API** = `put(id, obj)`, `get(id)`, `delete(id)`, `all()`, and `find(predicate)`. `find` matches **by the matcher of `query/match.ts`**: for each field or path a value, compared by deep (structural) equality, or operators; multiple fields are an implicit AND. Reads return a lazy, re-iterable `Result<{ id, doc }>`; writes return `WriteResult { changed }`. No unified query language: only the shared envelope from `lens/types.ts` is reused.
-- **Querying** = `find` is a full collection scan with the matcher of `query/match.ts` as its in-engine predicate (no indexes). It is O(n) per query, by design and documented. This is the honest minimal that still delivers real document querying (the anti-MongoDB story).
+- **Querying** = `find` is a full collection scan with the matcher of `query/match.ts` as its in-engine predicate, unless an index answers it (#52, below). A scan is O(n) per query, by design and documented. This is the honest minimal that still delivers real document querying (the anti-MongoDB story).
 - **Collection isolation (correctness, not nicety)** = a `<collection>:` prefix scan must select exactly that collection's documents and nothing from a collection whose name shares a prefix (e.g. `users` vs `users2`). The prefix upper bound is computed on raw bytes — the same soundness rule `query/range` already enforces.
-- **Atomicity** = each operation auto-commits in its own kernel transaction (a file-backed write is fsync'd before returning); multi-document atomicity is a conscious omission — drop to the kernel's `transact`.
-- **Honest deferrals (later, not v1):** secondary indexes and auto-generated ids.
+- **Atomicity** = each operation auto-commits in its own kernel transaction (a file-backed write is fsync'd before returning); multi-document atomicity is a conscious omission: drop to the kernel's `transact`, with the lens inside it, `doc({ transact: (run) => run(tx), within: db }, name)`.
+- **Honest deferrals (later, not v1):** auto-generated ids.
 - **Resolved 2026-12-29 (#53):** operators and dot paths. An operator object, not a query language: seven operators, plain JSON, nothing converted, an unknown one is an error. The one definition is `src/query/match.ts`. Left out: `$nin`, `$exists`, `$or`, `$not`, `$regex`, and steps into arrays.
+- **Resolved 2026-12-29 (#52):** secondary indexes, as recorded in the issue on 2026-07-09, in `src/lens/index-store.ts`. Equality on one field, no planner. Two things differ from the record: the backfill is one transaction, and an index is compared with its documents before its first answer after an open, because a writer that knows nothing of indexes leaves them behind. Left out: range and composite indexes.
 - The kernel is **unchanged**; the lens is `lens/document.ts` reusing `lens/types.ts`, `adapter/store.ts`, and `query/`.
 
 ## 6.2 Relational lens — v1 locked design (ratified 2026-06-24)
@@ -117,9 +118,10 @@ The relational lens is the reach lens. It is the identity-risk lens: a SQL engin
 - **Programmatic, typed tables — NO SQL.** `table(db, name, schema)`. There is no SQL lexer/parser/planner; SQL text is a deliberate omission (it is "Level 3", refused).
 - **Schema (the relational value over documents)** = `{ primaryKey, columns: { name: type } }`, `type` in `string | number | boolean | object`. `insert` strictly validates: declared columns required, types checked, unknown fields rejected. The `primaryKey` column must be a string (it becomes the kernel key).
 - **Storage** = a row is a JSON object under `<table>:<pk>`, reusing the document lens's JSON codec, `query/range` prefix scan, and the collection-isolation soundness rule. Primary-key lookup is free (it is the kernel key).
-- **Operations (chainable, lazy, returning the shared `Result`)**: `insert(row)`, `get(pk)`, `delete(pk)`, `all()`, `where(predicate)` (by the matcher of `query/match.ts`, like the document lens's `find`), `select(...columns)` (projection to columns or paths; qualified `table.column` after a join), and `join(other, leftField, rightField)`, an **inner equi-join, nested-loop, O(n*m), documented, no index**. `toArray()` / iteration are the terminals.
+- **Operations (chainable, lazy, returning the shared `Result`)**: `insert(row)`, `get(pk)`, `delete(pk)`, `all()`, `where(predicate)` (by the matcher of `query/match.ts`, like the document lens's `find`), `select(...columns)` (projection to columns or paths; qualified `table.column` after a join), and `join(other, leftField, rightField)`, an **inner equi-join, nested-loop, O(n*m), documented**; no index serves a join. `toArray()` / iteration are the terminals.
 - **No unified query language** — it is a programmatic builder over the shared envelope, not parsed text.
-- **Honest deferrals (later, not v1):** SQL, secondary indexes, outer / non-equi joins, foreign keys, unique constraints, nullable/optional columns, aggregation / group-by, and order-by beyond primary-key order.
+- **Honest deferrals (later, not v1):** SQL, outer / non-equi joins, foreign keys, nullable/optional columns, aggregation / group-by, and order-by beyond primary-key order.
+- **Resolved 2026-12-29 (#52, part of #54):** secondary indexes, those of the document lens. A unique constraint is an option of the index, `createIndex(column, { unique: true })`, and not a word in the schema; null and a missing value are no duplicates.
 - The kernel is **unchanged**; the lens is `lens/relational.ts`, built on top of the document lens and reusing `lens/types.ts`, `adapter/store.ts`, and `query/`.
 
 ## 6.3 Catalog — v1 locked design (built as `lens/catalog.ts`; see section 7)
@@ -130,13 +132,14 @@ The relational lens is the reach lens. It is the identity-risk lens: a SQL engin
 
 - **A lens-level convention, NOT a kernel feature.** The kernel stays pure ordered-KV and unchanged. The catalog is just additional KV entries written by the lenses under a reserved key prefix. Honesty discipline: do not grow `core.ts` for this.
 - **Reserved prefix.** Catalog entries live under a reserved namespace (e.g. a low-byte prefix like `\x00libredb:catalog:`, sorting before user data). User collection/table names starting with the reserved marker are rejected — a correctness rule, like the prefix-soundness rule already enforced.
-- **What is recorded** = a registry mapping each user namespace to `{ kind: "kv" | "document" | "relational", schema?: TableSchema }`:
+- **What is recorded** = a registry mapping each user namespace to `{ kind: "kv" | "document" | "relational", schema?: TableSchema, indexes?: { field, unique }[] }`:
   - `table(db, name, schema)` records `{ kind: "relational", schema }` on creation — the relational schema is the valuable, otherwise-unrecoverable information.
   - `doc(db, name)` records `{ kind: "document" }` on first write (documents are schemaless; only kind/existence is recorded).
   - `kv` namespaces are NOT cataloged — kv is the raw layer.
+  - `createIndex` and `dropIndex` record `indexes` in the entry of their namespace, in the transaction that writes or removes the index entries (#52).
 - **Validate-on-reopen.** Opening `table(db, name, schema)` against a name already in the catalog validates the passed schema equals the persisted one; a mismatch is a loud error. No schema migration in v1.
 - **A read API for tools:** `catalog(db)` returns the registry so Studio (and any tool) can enumerate tables/collections with their kinds and schemas.
-- **Honest deferrals:** schema migration/evolution, a secondary-index catalog, a constraints catalog, per-collection statistics.
+- **Honest deferrals:** schema migration/evolution, per-collection statistics.
 
 **Scope-creep guard.** A catalog is the doorway to "real DBMS" features (system tables, DDL, migrations). Keep v1 to the minimum that unblocks faithful tooling views — registry + validate-on-reopen — and resist the rest. If it cannot stay a thin reserved-prefix convention over the unchanged kernel, it does not belong in v1.
 

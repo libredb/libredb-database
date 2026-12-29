@@ -58,13 +58,19 @@ These open the file **read-only** and never modify it (see [Safety](#safety)).
 #### `inspect <path>` — what's in this file
 
 Lists the file size and each **catalogued namespace** with its kind, plus the
-schema for relational tables.
+schema for relational tables and the indexes, where there are any.
 
 ```sh
 $ libredb inspect app.libredb
 app.libredb  412 bytes
   logs  document
   people  relational  {"primaryKey":"id","columns":{"id":"string","name":"string"}}
+```
+
+A namespace with an index has it at the end of its line:
+
+```
+  users  document  indexes [{"field":"email","unique":true}]
 ```
 
 > Note: only `document` and `relational` namespaces are catalogued; plain
@@ -90,6 +96,7 @@ $ libredb doctor app.libredb
 app.libredb  175 bytes  format v1
   integrity:  ok, 3 keys
   torn tail:  none
+  indexes:    none
   dead bytes: 79, which db.compact() frees
   lock:       not held
 ```
@@ -99,6 +106,10 @@ app.libredb  175 bytes  format v1
 - **torn tail**: everything behind the last commit that can be read, cut short or
   damaged. As a rule that is one commit that a crash cut short; behind damage it can
   be many. The next writable open cuts it off.
+- **indexes**: every index is compared with its documents. One that disagrees has a
+  line of its own, with the `createIndex()` call that builds it again. That call needs a
+  writable open, so when something is wrong with the file as well the line begins with
+  `copy the file first`. A document under an index that is no JSON is reported here too.
 - **dead bytes**: overwritten values and deleted keys. They cost time at every
   open, and `db.compact()` removes them. It also turns a v0.1.x file into v1, which
   libredb 0.1.3 and older cut to nothing when they open it, without an error.
@@ -185,7 +196,8 @@ What a dump covers, exactly:
 - **Not the reserved namespace.** LibreDB's `\x00`-prefixed catalog space is left
   out, because `import` refuses to write reserved keys (see [Safety](#safety)).
   A restored file therefore holds every row but no catalog entry, so `inspect`
-  lists nothing until a lens registers a namespace again. For a *byte-exact*
+  lists nothing until a lens registers a namespace again, and it has no index until
+  `createIndex()` is called. For a *byte-exact*
   copy, copy the file — see [Backup and restore](#backup-and-restore).
 - **UTF-8 text only.** Every lens and every CLI command writes well-formed
   UTF-8. If a database holds raw non-UTF-8 bytes — only reachable by writing
@@ -202,6 +214,11 @@ to overlay.
 ### Write commands
 
 These take an advisory lock (see [Safety](#safety)) and commit through the WAL.
+
+They write keys and **do not maintain indexes**. When a `set`, `delete` or `import` leaves
+an index and its documents apart, the next lookup through that index throws `STALE_INDEX`
+in your application, and `libredb doctor` says so too. `createIndex()`, with the
+arguments the index was created with, builds it again.
 
 #### `set <path> <key> <value>`
 

@@ -26,6 +26,14 @@ registry.get("logs");
 // ["logs", "users"]
 ```
 
+An entry also lists the [indexes](./document.md#indexes) of its namespace, once `createIndex()` was called:
+
+```ts
+doc(db, "logs").createIndex("message");
+catalog(db).get("logs");
+// { kind: "document", indexes: [{ field: "message", unique: false }] }
+```
+
 The catalog lives under a reserved key prefix that sorts below all user data, so its entries never
 appear in a `doc` or `table` scan, and no `kv` scan over user keys crosses into them — and no user
 row leaks into the registry. `kv` namespaces

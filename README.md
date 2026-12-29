@@ -44,8 +44,8 @@ enough to learn how a database actually works, and serious enough to grow into m
 - **TypeScript-native**: full types shipped, ESM-only, tree-shakeable, under 8.75 kB min+brotli.
 - **Crash recovery you can trust** — 100% line coverage on the core, plus deterministic simulation
   testing that tortures the write-ahead log under a simulated crashing filesystem.
-- **Nothing hidden** — queries are plain in-engine scans, errors surface, and costs are obvious (O(n)
-  scans, no secret indexes).
+- **Nothing hidden**: queries are plain in-engine code, errors surface, and costs are obvious (O(n)
+  scans, and an index only where you create one).
 
 ## Quick start
 
@@ -255,7 +255,8 @@ the store only through one narrow `transact` port. For the full tour, read
 **Do not use it (yet) when you need:**
 
 - A hardened production datastore at scale — it is an **early beta**; today's beachhead is test/dev.
-- Secondary indexes or a query planner — queries are O(n) scans by design in v1 (on the roadmap).
+- A query planner or a range index: an [index](./docs/guides/document.md#indexes) answers equality on one
+  field, and every other query is an O(n) scan.
 - Concurrent multi-process access, replication, or a networked client/server — it is embedded,
   in-process, and strictly single-writer (a second `open()` on the same file is refused by an
   exclusive lock rather than silently corrupting it).
@@ -304,8 +305,24 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 - **Each `transact()` that writes to a file waits for the disk** (one fsync), so a loop with one commit
   for each row will look hung on large seeds: 10,000 rows took 28 seconds here under Node 24, nearly
   all of it fsync, and 0.04 in a single transaction. **Wrap bulk loads in one `transact()`** (or use
-  `libredb import`, which already does): one fsync, one record for the whole batch.
-- **No secondary indexes**: a `find`/`where` is an O(n) scan by design in v1.
+  `libredb import`, which already does): one fsync, one record for the whole batch. A lens works inside
+  the transaction too, and keeps the indexes right:
+
+  ```ts
+  db.transact((tx) => {
+    const people = doc({ transact: (run) => run(tx), within: db }, "people");
+    for (const [id, person] of rows) people.put(id, person);
+  });
+  ```
+
+  Keys written with `transact()` or `kv` alone leave the indexes of a collection behind. Call
+  `createIndex()` again afterwards, with the same arguments, for each of them.
+- **A `find`/`where` is an O(n) scan, unless an index answers it**: a predicate of one field with a bare
+  string, number, boolean or null, after `createIndex(field)`. Among 100,000 documents such a lookup took
+  0.01 to 0.05 ms here, and a scan 40 to 140. The first lookup after an open compares the index with all
+  documents, which costs about two to five scans, by the order of the ids. Creating the index took 0.5 to
+  0.7 seconds under Node and 0.2 to 0.5 under Bun. It is one more record for each document, in memory and
+  in the file, and with it an open took one and a half to two times as long.
 - **The log grows with every write**, not with the data, and reopening replays all of it.
   `db.compact()` rewrites it to hold only the live data. When to do that is yours to decide: it runs
   synchronously, and a file that has doubled since the last time is a fair sign.
@@ -334,10 +351,11 @@ the recommended home is still test/dev data.
 - **Done:** the ordered key-value kernel (transactions, WAL with a versioned on-disk header, crash
   recovery that refuses corruption and foreign files, compaction, an IO-failure latch, an exclusive
   open lock);
-  the key-value, document, and relational lenses; the self-describing catalog; typed `LibreDbError`
+  the key-value, document, and relational lenses; secondary and unique indexes; the self-describing
+  catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** secondary indexes; additional lenses;
+- **Next:** additional lenses;
   real-browser OPFS verification ([#10](https://github.com/libredb/libredb-database/issues/10)).
 
 ## The LibreDB family

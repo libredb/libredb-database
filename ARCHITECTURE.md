@@ -553,8 +553,8 @@ key. The lens adds a JSON codec and by-id CRUD, plus two scans:
   **deep structural equality** (type-sensitive: `1` is not `"1"`), or operators such
   as `{ $gte: 18, $lt: 65 }`. A field can be a path into nested objects,
   `address.city`. What a predicate means is decided in one place, `query/match.ts`,
-  for every lens. This is an **O(n) full scan with an in-engine predicate** -- there
-  are no secondary indexes in v1.
+  for every lens. This is an **O(n) full scan with an in-engine predicate**, unless
+  an index answers it.
 
 ```ts
 const people = doc(open({ path: "data.libredb" }), "people");
@@ -563,6 +563,28 @@ people.put("2", { name: "Grace", age: 45, address: { city: "Arlington" } });
 people.find({ team: "research" }).toArray();
 people.find({ age: { $gte: 18, $lt: 65 } }).toArray();
 people.find({ "address.city": "Arlington" }).toArray();
+```
+
+**An index** is a second copy of the truth, kept by `lens/index-store.ts`: for each
+document that has a value in one field, an ordinary KV entry whose key leads from the
+value to the id. All entries of a value lie together in id order, so a lookup is a
+prefix scan. The one rule: a predicate that names one field with a bare string, number,
+boolean or null uses the index on that field. Everything else is a scan, so there is
+nothing to plan.
+
+What makes a copy dangerous is that it can disagree with the original, and then an
+answer is wrong without a word. Two things keep it from that:
+
+- The lens writes the entries in the transaction that writes the document. A unique
+  index is asked before the first write.
+- Whoever writes past the lens (`kv`, a raw `transact()`, the CLI, an older version)
+  leaves the entries as they were. So each index is compared with its documents once
+  for each open database, before its first answer. If they disagree the lookup throws
+  `STALE_INDEX`, and `createIndex()` builds the index again.
+
+```ts
+people.createIndex("team");
+people.find({ team: "research" }).toArray(); // reads the documents of that team
 ```
 
 ### relational -- the reach lens
@@ -590,7 +612,7 @@ On top of that it offers a small chainable query surface, all evaluated in-engin
 over materialized rows:
 
 - `where(predicate)` -- the predicates of the document lens's `find`, through the same
-  matcher.
+  matcher. The first one on a table uses an index as `find` does.
 - `select(...columns)` -- projection to columns, or to paths into an object column.
 - `join(other, leftField, rightField)` -- inner equi-join by **nested loop**,
   O(n*m), producing rows with columns qualified as `table.column`.
@@ -625,9 +647,10 @@ strictly below every user key:
 ```
   in-memory sorted keyspace:
 
-    \x00libredb:catalog:people   ┐
-    \x00libredb:catalog:users    ┘  reserved: all catalog entries, contiguous,
-    ----------------------------    below every user key
+    \x00libredb:catalog:people             ┐
+    \x00libredb:catalog:users              |  reserved: the catalog, then the
+    \x00libredb:index:users:name:5:"Ada":1 ┘  indexes, below every user key
+    ----------------------------
     config:locale                ┐
     config:theme                 |
     people:1                     |  user data
@@ -640,6 +663,10 @@ So `catalog()` reads the whole registry with a single prefix scan over
 disk the catalog records are scattered through the WAL in write order; in memory
 they cluster together. The sorted keyspace reconciles the two.
 
+An index entry is `\x00libredb:index:<collection>:<field>:<length>:<value as JSON>:<id>`
+with an empty value. The length is that of the JSON text in bytes. It says where the
+value ends, so a value and an id may contain a colon.
+
 ### What gets cataloged, and when
 
 Each lens registers differently, and that shows up directly in the WAL:
@@ -651,6 +678,10 @@ Each lens registers differently, and that shows up directly in the WAL:
   document     lazy.   Written on the first put(), write-if-absent, riding the
                        SAME transaction as that first document (one fsync).
                        Value: {"kind":"document"}   (schemaless -- kind only)
+
+  an index     on createIndex(), in the transaction that writes its entries.
+                       Adds to the namespace's value:
+                       "indexes":[{"field":"name","unique":false}]
 
   kv           never.  kv is the raw layer with full keyspace access; it does
                        not register. A namespace absent from the catalog is
@@ -773,7 +804,7 @@ what reopening each decision would entail, not a committed roadmap.
 
 | Area                | v1 behavior                          | Consequence                              |
 | ------------------- | ------------------------------------ | ---------------------------------------- |
-| Secondary indexes   | none                                 | `find` / `where` are O(n) full scans     |
+| Secondary indexes   | equality on one field                | everything else is an O(n) scan; the first use after an open compares all documents |
 | Joins               | nested loop                          | a join is O(n*m)                         |
 | Query ordering      | primary-key (byte) order only        | no `ORDER BY` on arbitrary columns       |
 | Concurrency         | single process, synchronous, serial   | one writer; no concurrent transactions   |
@@ -792,25 +823,29 @@ protecting.
 These are features deliberately left out of v1. They are grouped by where they
 would live, and each group has a single governing reason.
 
-**Document lens.** Omitted: secondary indexes, auto-generated ids, the operators
-`$nin`, `$exists`, `$or`, `$not` and `$regex`, and paths that step into an array.
+**Document lens.** Omitted: range and composite indexes, auto-generated ids, the
+operators `$nin`, `$exists`, `$or`, `$not` and `$regex`, and paths that step into an
+array.
 *Why:* the v1 promise is "real document querying, honestly minimal" -- a full
-scan with an in-engine predicate. An index is real value, but also real surface
-area. The operators left out can be said with the seven there are, with two
+scan with an in-engine predicate, and an index for the one question that is asked most.
+An entry holds a value as its JSON text, and as texts numbers do not sort as numbers
+do (`10` comes before `9`), so a range needs an encoding of its own. One sentence says
+when an index is used; with operators or several fields it would take a planner.
+`where({ indexed: x }).where(rest)` on a table narrows through the index first. The
+operators left out can be said with the seven there are, with two
 queries, or with a line of JavaScript over the rows, and a regular expression is no
 JSON. A step into an array would give one syntax two meanings: an index, or any
 element.
 
-**Relational lens.** Omitted: SQL (text, lexer, planner), secondary indexes,
-outer / non-equi joins, foreign keys, unique constraints, nullable / optional
-columns, aggregation / group-by, and order-by beyond primary-key order.
+**Relational lens.** Omitted: SQL (text, lexer, planner), outer / non-equi joins,
+foreign keys, a unique constraint in the schema (`createIndex(column, { unique: true })`
+is the one way to say it), nullable / optional columns, aggregation / group-by, and order-by beyond primary-key order.
 *Why:* this is the **identity-risk lens**. A SQL engine would betray "small,
 readable, conscious omission" and put LibreDB head-to-head with SQLite -- a
 competition the project explicitly refuses. So v1 is a relational *view*, not a
 SQL engine, on purpose. The line is deliberately drawn before SQL.
 
-**Catalog.** Omitted: schema migration / evolution, a secondary-index catalog, a
-constraints catalog, per-collection statistics.
+**Catalog.** Omitted: schema migration / evolution, per-collection statistics.
 *Why:* a catalog is the doorway to "real DBMS" features (system tables, DDL,
 migrations), and that is exactly the scope creep to resist. v1 keeps it to the
 minimum that unblocks faithful tooling views -- a registry plus validate-on-reopen
@@ -857,10 +892,10 @@ revisited. They are listed so the trade is visible, not as promises:
   is free because execution is serial (section 4). Real concurrency means MVCC or
   optimistic concurrency control with conflict detection and retry -- a genuinely
   larger kernel. This is the highest-impact, highest-cost reopening.
-- **Secondary indexes** would reopen the storage model. They fit the ordered
-  keyspace naturally (an index is just another key range mapping an indexed value
-  to primary keys), and could largely live in a lens -- but they add write-time
-  index maintenance and a real query-planning question (when to use which index).
+- **Secondary indexes** -- done, without reopening the storage model. They live in a
+  lens. The two questions they raised: write-time maintenance happens in the
+  transaction of the document, and when to use which index is not planned but one rule,
+  equality on one field (section 6).
 - **An async API** is explicitly *not* foreclosed: the synchronous core can carry
   an async face layered on top as an adapter, opening the door to async or remote
   backends without rewriting the kernel.
@@ -890,6 +925,7 @@ by staying small and correct, not by absorbing every feature.
 | `lens/kv.ts`          | lens         | string-keyed ordered map (proof lens)                |
 | `lens/document.ts`    | lens         | JSON documents, by-id CRUD, scan and find            |
 | `lens/relational.ts`  | lens         | schema-validated tables, where/select/join           |
+| `lens/index-store.ts` | edge         | secondary indexes: their keys, upkeep, and comparison with the documents |
 | `lens/catalog.ts`     | edge         | reserved namespace, registry, validate-on-reopen     |
 | `adapter/node-fs.ts`  | edge         | the real `node:fs` WAL adapter (fd reads, directory fsync, lock file) |
 | `adapter/opfs.ts`     | edge         | the browser OPFS WAL adapter, which compacts inside its one file |
@@ -912,7 +948,7 @@ Putting it together -- what happens when you insert a row into a file-backed tab
       -> validateRow(schema, row)                 # strict: types, required, no extras
       -> document put at key "users:1"
            -> transact:
-                recordDocument (write-if-absent)  # no-op: relational entry exists
+                read the catalog entry (kind, indexes)  # none to maintain here
                 set "users:1" = JSON(row)
                 ----------------------------------
                 encode ops -> WAL record
