@@ -568,7 +568,7 @@ people.find({ "address.city": "Arlington" }).toArray();
 **An index** is a second copy of the truth, kept by `lens/index-store.ts`: for each
 document that has a value in one field, an ordinary KV entry whose key leads from the
 value to the id. All entries of a value lie together in id order, so a lookup is a
-prefix scan. The one rule: a predicate that names one field with a bare string, number,
+prefix scan. The one rule: a predicate that asks one field for one string, number,
 boolean or null uses the index on that field. Everything else is a scan, so there is
 nothing to plan.
 
@@ -830,7 +830,7 @@ array.
 scan with an in-engine predicate, and an index for the one question that is asked most.
 An entry holds a value as its JSON text, and as texts numbers do not sort as numbers
 do (`10` comes before `9`), so a range needs an encoding of its own. One sentence says
-when an index is used; with operators or several fields it would take a planner.
+when an index is used; with ranges or several fields it would take a planner.
 `where({ indexed: x }).where(rest)` on a table narrows through the index first. The
 operators left out can be said with the seven there are, with two
 queries, or with a line of JavaScript over the rows, and a regular expression is no

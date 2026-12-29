@@ -151,9 +151,10 @@ catalog(db).get("contacts")?.indexes;
 contacts.dropIndex("address.city").changed; // 2 (index entries removed)
 ```
 
-**The one rule:** a predicate that names one field with a bare string, number, boolean or null uses the
-index on that field. Every other predicate is a scan: operators, several fields, objects, arrays. The
-answer is the same either way, and so is its order.
+**The one rule:** a predicate that asks one field for one string, number, boolean or null uses the index on
+that field. `{ email: "ada@x.io" }` and `{ email: { $eq: "ada@x.io" } }` are the same question. Every other
+predicate is a scan: other operators, several fields, objects, arrays. The answer is the same either way,
+and so is its order.
 
 - **Every write through `doc()` or `table()` keeps the indexes right**, in the transaction that writes the
   document. That holds for every handle, because the file says which indexes there are.

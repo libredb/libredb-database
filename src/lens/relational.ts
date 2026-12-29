@@ -235,7 +235,7 @@ function query(
     where(predicate) {
       if (narrow !== undefined) return query(name, narrow(predicate as Predicate));
       // Checked and copied at the call, as in the document lens's find().
-      const accepts = matcher(predicate as Predicate);
+      const { accepts } = matcher(predicate as Predicate);
       return query(name, () => base.toArray().filter((row) => accepts(row as unknown as Doc)));
     },
     select(...columns) {

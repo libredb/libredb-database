@@ -148,7 +148,7 @@ people.insert({ id: "4", name: "Ada", team: "ops", active: true });
 // throws NOT_UNIQUE: "name" is unique in "people": "4" cannot have "Ada", which "1" has
 ```
 
-The first `where` on the table uses an index if it names one column with a bare value. What follows it,
+The first `where` on the table uses an index if it asks one column for one value. What follows it,
 and what stands behind `select` or `join`, filters the rows it is given. A string, number or boolean column
 can be indexed, and a path into an `"object"` column. Anything else is refused with `INVALID_ARGUMENT`. The
 [document guide](./document.md#indexes) says the rest: what an index holds, what `STALE_INDEX` means, and

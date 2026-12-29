@@ -150,7 +150,7 @@ function counting(db: Database, within?: Store): { store: Store; documents: () =
 const THREE = { 1: { v: "a", n: { v: 1 } }, 2: { v: "b", n: { v: 1 } }, 3: { v: "a", w: [1] } };
 
 describe("find", () => {
-  test("uses the index for one field and a bare value, and for nothing else", () => {
+  test("uses the index when one field is asked for one value, and for nothing else", () => {
     const { db } = filled(THREE);
     const { store, documents } = counting(db);
     const c = doc(store, "c");
@@ -168,10 +168,15 @@ describe("find", () => {
     expect(cost({ "n.v": 1 })).toEqual([["1", "2"], 0]);
     expect(cost({ v: null })).toEqual([[], 0]);
     expect(cost({ v: true })).toEqual([[], 0]);
+    expect(cost({ v: { $eq: "a" } })).toEqual([["1", "3"], 0]);
+    expect(cost({ "n.v": { $eq: null } })).toEqual([[], 0]);
 
     expect(cost({})).toEqual([["1", "2", "3"], 3]);
-    expect(cost({ v: { $eq: "a" } })).toEqual([["1", "3"], 3]);
+    expect(cost({ v: { $eq: "a", $ne: "b" } })).toEqual([["1", "3"], 3]);
+    expect(cost({ v: { $in: ["a"] } })).toEqual([["1", "3"], 3]);
+    expect(cost({ v: { $ne: "a" } })).toEqual([["2"], 3]);
     expect(cost({ v: "a", "n.v": 1 })).toEqual([["1"], 3]);
+    expect(cost({ w: { $eq: [1] } })).toEqual([["3"], 3]);
     expect(cost({ w: [1] })).toEqual([["3"], 3]);
     expect(cost({ n: { v: 1 } })).toEqual([["1", "2"], 3]);
     expect(cost({ other: 1 })).toEqual([[], 3]);
@@ -187,8 +192,9 @@ describe("find", () => {
     documents();
     expect(refusal(() => c.find({ $id: "a" }))).toBe(without);
     expect(documents()).toBe(0);
-    // With an operator it is an ordinary field, and a scan like every operator.
+    // With $eq it is an ordinary field: compared once, and then answered by the index.
     expect([ids(c, { $id: { $eq: "a" } }), documents()]).toEqual([["1"], 2]);
+    expect([ids(c, { $id: { $eq: "a" } }), documents()]).toEqual([["1"], 0]);
     expect(refusal(() => c.put("3", { $id: "a" }))).toStartWith("NOT_UNIQUE");
   });
 
@@ -208,6 +214,22 @@ describe("find", () => {
     c.dropIndex("v");
     expect(found.toArray().map(({ id }) => id)).toEqual(["1", "3"]);
     expect(documents()).toBe(3);
+  });
+
+  test("the predicate is read once, so the index is asked what a scan is asked", () => {
+    const { c } = filled(THREE);
+    /** Says "a" when it is read the first time, and "b" from then on. */
+    const fickle = (): { v: string } => {
+      let reads = 0;
+      return {
+        get v() {
+          return reads++ === 0 ? "a" : "b";
+        },
+      };
+    };
+    expect(ids(c, fickle())).toEqual(["1", "3"]);
+    c.createIndex("v");
+    expect(ids(c, fickle())).toEqual(["1", "3"]);
   });
 
   test("the documents are compared once for each open database", () => {
@@ -470,7 +492,7 @@ describe.each([false, true])("written by somebody else, unique: %p", (unique) =>
         when,
       ).toBe(expected);
       // What does not ask the index goes on.
-      expect(ids(c, { v: { $eq: "a" } })).toEqual(idsOfA);
+      expect(ids(c, { v: { $in: ["a"] } })).toEqual(idsOfA);
       c.delete("9");
 
       // The way out is what the message says, word for word.

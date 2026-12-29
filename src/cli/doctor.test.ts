@@ -192,6 +192,16 @@ test("an index that does not agree with its documents, one line for each", () =>
   expect(indexLines(diagnose(both))).toEqual([[STALE_C, STALE_T], 1]);
 });
 
+test("an index on a field whose name begins with $, where a predicate has its operators", () => {
+  const add = (db: Database): void => void doc(db, "c").createIndex("$id");
+  expect(indexLines(diagnose(indexed(add)))).toEqual([["3, in step with the documents"], 0]);
+  const behind = indexed((db) => {
+    add(db);
+    kv(db).set("c:1", '{"v":"a","$id":7}');
+  });
+  expect(indexLines(diagnose(behind))).toEqual([[stale('"$id" of "c"', 'createIndex("$id")')], 1]);
+});
+
 test("a document under an index that cannot be read, and a catalog that cannot", () => {
   const words = (text: string): string => {
     try {

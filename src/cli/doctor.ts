@@ -90,7 +90,7 @@ function examineIndexes(db: Database): IndexFinding {
       for (const { field } of indexes) {
         count++;
         attempt(`${JSON.stringify(name)}, which has an index,`, () => {
-          const question = { [field]: null };
+          const question = { [field]: { $eq: null } }; // a bare null would not do for every name, see match.ts
           if (schema === undefined) doc(db, name).find(question).toArray();
           else table(db, name, schema).where(question).toArray();
         });

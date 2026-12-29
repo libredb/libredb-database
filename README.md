@@ -317,7 +317,7 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 
   Keys written with `transact()` or `kv` alone leave the indexes of a collection behind. Call
   `createIndex()` again afterwards, with the same arguments, for each of them.
-- **A `find`/`where` is an O(n) scan, unless an index answers it**: a predicate of one field with a bare
+- **A `find`/`where` is an O(n) scan, unless an index answers it**: a predicate that asks one field for one
   string, number, boolean or null, after `createIndex(field)`. Among 100,000 documents such a lookup took
   0.01 to 0.05 ms here, and a scan 40 to 140. The first lookup after an open compares the index with all
   documents, which costs about two to five scans, by the order of the ids. Creating the index took 0.5 to

@@ -161,7 +161,7 @@ function runSeed(seed: number, tally: Tally): void {
         let answer: string[];
         try {
           answer = handle
-            .find({ [field]: value })
+            .find({ [field]: rng() < 0.5 ? value : { $eq: value } }) // one question, written in two ways
             .toArray()
             .map(({ id }) => id);
         } catch (error) {

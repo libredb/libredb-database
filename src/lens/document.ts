@@ -143,8 +143,8 @@ export interface DocCollection {
    * scoped to this collection. A predicate that cannot be asked throws here, not at
    * the first row, and changing it afterwards does not change the result.
    *
-   * Cost: a predicate that names one field, which has an index, with a bare string,
-   * number, boolean or null uses the index. Every other one is a full scan: each
+   * Cost: a predicate that asks one field for one string, number, boolean or null uses
+   * the index on that field, if there is one. Every other one is a full scan: each
    * document is decoded and tested on each pass. The first use of an index after an
    * open compares it with all documents, and throws STALE_INDEX if they disagree. */
   find(predicate: Predicate): Result<DocEntry>;
@@ -287,14 +287,12 @@ export function collectionHandle(
     find(predicate) {
       // Checked and copied here, outside the lazy scan, so a mistake fails at the
       // call site and not at the first row.
-      const accepts = matcher(predicate);
-      // The one rule for indexes: a predicate of one field and a bare value that an
-      // index can hold. Read off now as well, for the same reason.
-      const [[field, value] = [], ...more] = Object.entries(predicate);
-      const text = more.length === 0 ? indexText(value) : undefined;
+      const { accepts, equality: [asked, value] = [] } = matcher(predicate);
+      // The one rule for indexes: one field is asked for one value that an index can hold.
+      const text = indexText(value);
       return result(() =>
         run((tx, indexes) => {
-          const index = indexes.find((candidate) => candidate.field === field);
+          const index = indexes.find(({ field }) => field === asked);
           if (index === undefined || text === undefined) return scan(tx, accepts);
           assertAgrees(store, tx, collection, index, rows(tx));
           return Array.from(idsUnder(tx, collection, index.field, text), (id) => {
