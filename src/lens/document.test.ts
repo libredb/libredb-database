@@ -654,6 +654,7 @@ describe("doc collection: find() with operators and paths", () => {
     ["a Set", new Set([1])],
     ["a RegExp inside $in", { $in: ["a", /^A/] }],
     ["a Map inside an object", { x: new Map() }],
+    ["a Promise that nobody awaited", Promise.resolve("a")],
     ["undefined inside an object", { x: undefined }],
     ["a Date inside a list", [new Date(0)]],
     ["NaN inside an operator", { $gt: NaN }],

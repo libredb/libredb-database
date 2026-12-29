@@ -69,6 +69,10 @@ export function valueAt(value: JsonValue | undefined, path: string): JsonValue |
   return undefined;
 }
 
+/** "[object Object]" for an object with fields, one of a class or of another window too,
+ * and never for a list, a function, a Date, a RegExp, a Map or a Set. */
+const tag = (value: unknown): string => Object.prototype.toString.call(value);
+
 /**
  * Deep structural equality over {@link JsonValue}. This is what document
  * matching compares with, so it must be the JSON notion of "same value", not
@@ -79,7 +83,8 @@ export function valueAt(value: JsonValue | undefined, path: string): JsonValue |
  *   type-sensitive on purpose: `1` is not `"1"` and `true` is not `"true"`.
  * - Arrays are equal element-wise, in order (order is part of an array's value).
  * - Objects are equal when they have the same set of keys and every value is
- *   deeply equal; key *order* is irrelevant.
+ *   deeply equal; key *order* is irrelevant. A RegExp or a Map, from JavaScript, has
+ *   no keys and is still not equal to `{}`.
  *
  * A missing field is undefined here, which equals nothing a predicate can hold.
  */
@@ -88,7 +93,7 @@ export function deepEqual(a: JsonValue | undefined, b: JsonValue | undefined): b
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((item, i) => deepEqual(item, b[i]));
   }
-  if (!isObject(a) || !isObject(b)) return false; // unequal primitives, or an array and an object
+  if (!isObject(a) || !isObject(b) || tag(a) !== tag(b)) return false; // unequal primitives, or an array and an object
   const keys = Object.keys(a);
   return (
     keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && deepEqual(a[key], b[key]))
@@ -143,10 +148,6 @@ interface Matcher {
   readonly equality: Question | undefined;
 }
 
-/** "[object Object]" for an object with fields, one of a class or of another window too,
- * and never for a list, a function, a Date, a RegExp, a Map or a Set. */
-const tag = (value: unknown): string => Object.prototype.toString.call(value);
-
 /**
  * Check `predicate` and turn it into what a lens asks its documents.
  *
@@ -166,8 +167,7 @@ export function matcher(predicate: Predicate): Matcher {
     // A value is what JSON makes of it, because no document can hold anything else.
     // NaN would never match, a Date, a RegExp or a Map would match {}, and undefined,
     // without this check, every document that lacks the field.
-    const text = JSON.stringify(value, (_key, one: unknown) => (/RegExp|Map|Set/.test(tag(one)) ? undefined : one)) as
-      string | undefined;
+    const text = JSON.stringify(value) as string | undefined;
     const wanted = text === undefined ? undefined : (JSON.parse(text) as JsonValue);
     if (wanted === undefined || !deepEqual(wanted, value as JsonValue)) {
       return refuse(

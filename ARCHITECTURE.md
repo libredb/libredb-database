@@ -139,7 +139,9 @@ locate(blocks, k)   two binary searches: the last block that begins at or before
 applySet / applyDelete   insert/overwrite or remove, in a copy of that one block. A
                     block of 129 is cut in two halves; one with nothing left
                     is taken out of the list. Recovery, whose blocks nobody
-                    has seen yet, changes them in place.
+                    has seen yet, changes them in place, and copies one that
+                    has shrunk to 64 entries, 32, and so on: an array keeps
+                    the room it once had.
 ```
 
 `locate` doing double duty (where it is, or where it would go) is what makes a range

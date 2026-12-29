@@ -80,29 +80,62 @@ test("a block takes 128 entries and is cut in halves by the next one", () => {
   expect(blocksOf(fs).map(({ length }) => length)).toEqual([64, 65]);
 });
 
-test("recovery copies a block only to cut it in two", () => {
+test("recovery copies a block only to cut it in two, and at each power of two when it shrinks", () => {
   const fs = new SimFS(1);
   const db = open({ path: WAL, fs });
-  /** How many copies of arrays one recovery of the log makes, and how many blocks it returns. */
-  const recovered = (): { copies: number; blocks: number } => {
+  /** How many copies of arrays one recovery of the log makes, and how long the blocks are that it returns. */
+  const recovered = (): { copies: number; blocks: number[] } => {
     const file = fs.open(WAL);
     const log = file.read(0, file.size()); // beforehand, because SimFS copies an array for each read
     file.read = (offset, length) => log.subarray(offset, offset + length);
     const slice = spyOn(Array.prototype, "slice");
     try {
       const { blocks } = recover(file);
-      return { copies: slice.mock.calls.length, blocks: blocks.length };
+      return { copies: slice.mock.calls.length, blocks: blocks.map(({ length }) => length) };
     } finally {
       slice.mockRestore();
     }
   };
   db.transact((tx) => shuffled(span(0, 1000), mulberry32(1)).forEach((n) => tx.set(key(n), key(n))));
   const { copies, blocks } = recovered();
-  expect(blocks).toBeGreaterThan(1000 / BLOCK_SIZE);
-  expect(copies).toBe(2 * (blocks - 1)); // a cut takes two and makes one block more
-  // Overwrites and deletes cut nothing, and these leave no block empty.
-  db.transact((tx) => span(0, 1000).forEach((n) => (n % 2 === 0 ? tx.set(key(n), key(7)) : tx.delete(key(n)))));
-  expect(recovered()).toEqual({ copies, blocks });
+  expect(blocks.length).toBeGreaterThan(1000 / BLOCK_SIZE);
+  expect(copies).toBe(2 * (blocks.length - 1)); // a cut takes two and makes one block more
+  // Overwrites copy nothing, and these deletes leave no block empty.
+  db.transact((tx) => span(0, 1000).forEach((n) => (n % 8 === 0 ? tx.set(key(n), key(7)) : tx.delete(key(n)))));
+  const after = recovered();
+  expect(after.blocks.length).toBe(blocks.length);
+  const passed = blocks.flatMap((from, i) => [64, 32, 16, 8].filter((n) => n < from && n >= (after.blocks[i] ?? 0)));
+  expect(after.copies).toBe(copies + passed.length);
+});
+
+test("what is left of a block does not keep the memory of a full one", () => {
+  // In a process of its own, because the heap of this one belongs to all tests.
+  const run = `
+    import { heapStats } from "bun:jsc";
+    import { open } from ${JSON.stringify(new URL("./core.ts", import.meta.url).href)};
+    import { SimFS } from ${JSON.stringify(new URL("./sim/simfs.ts", import.meta.url).href)};
+    const key = (n) => Uint8Array.of(n >>> 16, n >>> 8, n);
+    const heap = () => (Bun.gc(true), heapStats().heapSize);
+    /** The heap that 2,000 records take after an open, when the log had \`oneIn\` times as many once. */
+    const held = (oneIn) => {
+      const fs = new SimFS(1);
+      const db = open({ path: "wal", fs });
+      const keys = Array.from({ length: 2000 * oneIn }, (_, n) => n);
+      db.transact((tx) => keys.forEach((n) => tx.set(key(n), key(n))));
+      db.transact((tx) => keys.forEach((n) => n % oneIn !== 0 && tx.delete(key(n))));
+      db.close();
+      const before = heap();
+      const again = open({ path: "wal", fs });
+      const after = heap();
+      again.close();
+      return after - before;
+    };
+    console.log(JSON.stringify([held(1), held(64)]));
+  `;
+  const child = Bun.spawnSync([process.execPath, "-e", run], { timeout: 60_000, killSignal: "SIGKILL" });
+  expect(child.stderr.toString()).toBe("");
+  const [dense, sparse] = JSON.parse(child.stdout.toString()) as [number, number];
+  expect(sparse).toBeLessThan(2 * dense); // 3.5 times as much when an array keeps the room it had
 });
 
 // --- the model ---

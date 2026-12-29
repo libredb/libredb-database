@@ -49,7 +49,7 @@ test("open() with no path stays in-memory", () => {
 
 test("open(path) from JavaScript is an error, not a database in memory that is gone with the process", () => {
   expect(() => open("app.libredb" as unknown as { path: string })).toThrow(
-    expect.objectContaining({ code: "INVALID_ARGUMENT", message: "libredb: open() takes an object: open({ path })" }),
+    expect.objectContaining({ code: "INVALID_ARGUMENT", message: "libredb: open() takes an object: { path }" }),
   );
 });
 

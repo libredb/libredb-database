@@ -408,13 +408,15 @@ function applySet(blocks: Blocks, key: Key, value: Value, inPlace = false): void
   else blocks.splice(block, 1, entries.slice(0, BLOCK_SIZE / 2), entries.slice(BLOCK_SIZE / 2));
 }
 
-/** Remove `key`. A no-op if it is absent. Shared like {@link applySet}. */
+/** Remove `key`. A no-op if it is absent. Shared like {@link applySet}. An array that
+ * shrinks keeps its room, so one entry that recovery leaves of a block would take the
+ * memory of 128. That is why a block is copied at 64 entries, at 32, and so on to 1. */
 function applyDelete(blocks: Blocks, key: Key, inPlace = false): void {
   const { found, block, index } = locate(blocks, key);
   if (!found) return;
   const entries = toChange(blocks[block], inPlace);
   entries.splice(index, 1);
-  if (entries.length > 0) blocks[block] = entries;
+  if (entries.length > 0) blocks[block] = (entries.length & (entries.length - 1)) === 0 ? entries.slice() : entries;
   else blocks.splice(block, 1);
 }
 
@@ -1058,7 +1060,7 @@ export const open: Open = (options) => {
   let releaseLock: (() => void) | null = null;
   // From JavaScript, open("app.libredb") would be a database in memory, gone with the process.
   if (typeof options === "string") {
-    throw new LibreDbError("INVALID_ARGUMENT", "open() takes an object: open({ path })");
+    throw new LibreDbError("INVALID_ARGUMENT", "open() takes an object: { path }");
   }
   if (options?.path !== undefined) {
     // A path must actually name a file: reject the degenerate empty string here
