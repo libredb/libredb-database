@@ -176,8 +176,8 @@ const indexLines = ({ lines, code }: Diagnosis): [string[], number] => [
   code,
 ];
 const stale = (index: string, call: string): string =>
-  `the index on ${index} does not agree with its documents: something that does not maintain it has written to them ` +
-  `(kv, transact(), the CLI, an older version), or a new column took over the path; ${call} builds it again`;
+  `the index on ${index} does not agree with its documents, ` +
+  `which kv, transact(), the CLI, an older version or a new column can cause; ${call} builds it again`;
 const STALE_C = stale('"v" of "c"', 'createIndex("v")');
 const STALE_T = stale('"email" of "t"', 'createIndex("email", { unique: true })');
 
@@ -247,8 +247,8 @@ test("whoever does what the line of an index says, and nothing else, loses nothi
 // --- files that are not whole ---
 
 const EMPTY =
-  "  integrity:  empty; every open takes it for a new database; if it held data, restore a backup, " +
-  "but only when no running application still has it";
+  "  integrity:  empty: a new database that nothing was written to, or one that was emptied; if it held data, " +
+  "restore a backup, but only when no running application still has it";
 
 test("an empty file", () => {
   const path = fileOf("");
@@ -371,12 +371,30 @@ test("a read that comes back short", () => {
   expect(diagnose(path, fs)).toEqual({
     lines: [
       `${path}  125 bytes`,
-      "  integrity:  could not be read to its end, which says nothing about the data; look at the disk and try again " +
+      "  integrity:  could not be read to its end, which says nothing about the data; look at the disk and try again, " +
+        "but do not stop a running application, which may still have the data " +
         "(INCOMPLETE_READ: WAL read returned 50 of 125 bytes at offset 0)",
       "  lock:       not held",
     ],
     code: 2,
   });
+});
+
+test("a disk that fails is no diagnosis, and the application is not to be stopped", () => {
+  const path = healthy();
+  const failure = Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+  const fs: FileSystem = {
+    open: (name) => ({
+      ...readonlyFileSystem().open(name),
+      read() {
+        throw failure;
+      },
+    }),
+  };
+  expect(() => diagnose(path, fs)).toThrow(
+    `${path} could not be read to its end, which says nothing about the data; look at the disk and try again, ` +
+      "but do not stop a running application, which may still have the data (EIO: i/o error, read)",
+  );
 });
 
 /** A filesystem whose `nth` look at the file, from 1, fails if `fails` says so. */

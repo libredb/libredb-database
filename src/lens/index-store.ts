@@ -85,9 +85,10 @@ export function assertUnique(
   }
   for (const holder of idsUnder(tx, collection, field, text)) {
     if (holder === id) continue;
+    // At most 100 characters of the value, and with the `u` no half of a surrogate pair.
     throw new LibreDbError(
       "NOT_UNIQUE",
-      `${rule}: ${JSON.stringify(id)} cannot have ${text}, which ${JSON.stringify(holder)} has`,
+      `${rule}: ${JSON.stringify(id)} cannot have ${text.replace(/(.{100}).+/su, "$1...")}, which ${JSON.stringify(holder)} has`,
     );
   }
 }
@@ -223,8 +224,8 @@ export function staleIndex(collection: string, { field, unique }: IndexDefinitio
   // The call has to be the whole one: without the option it would be refused.
   return new LibreDbError(
     "STALE_INDEX",
-    `the index on ${name} of ${JSON.stringify(collection)} does not agree with its documents: something that does ` +
-      `not maintain it has written to them (kv, transact(), the CLI, an older version), or a new column took over the path; ` +
+    `the index on ${name} of ${JSON.stringify(collection)} does not agree with its documents, ` +
+      `which kv, transact(), the CLI, an older version or a new column can cause; ` +
       `createIndex(${name}${unique ? ", { unique: true }" : ""}) builds it again`,
   );
 }

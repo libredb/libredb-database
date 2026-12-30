@@ -168,8 +168,7 @@ user:2=Grace
 ```
 
 The prefix cannot be empty. To see every key, write an export to the terminal:
-`libredb export app.libredb /dev/stdout`. For a file give its name instead: behind `>` the
-confirmation is written over the beginning of the JSON.
+`libredb export app.libredb /dev/stdout`.
 
 #### `export <path> <file.json>` — JSON dump
 
@@ -191,6 +190,9 @@ $ cat backup.json
 $ libredb import restored.libredb backup.json   # restore into a fresh file
 import 4 keys
 ```
+
+The confirmation, `export 4 keys`, goes to stderr, so a dump to `/dev/stdout` is JSON and
+nothing else: `libredb export app.libredb /dev/stdout | jq .`
 
 What a dump covers, exactly:
 
