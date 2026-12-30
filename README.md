@@ -307,12 +307,10 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 
 - **The whole store lives in memory** in sorted blocks; the file on disk is the append-only log
   that rebuilds it on open. The practical ceiling is data that comfortably fits in RAM — the test/dev
-  beachhead, not a server working set. Count the data plus 750 to 1,200 bytes for each record under
-  Node, and 200 to 500 under Bun (measured with 100,000 to a million records of 100 B, and with a million
-  of 1 KB). The file is read a piece at a time, so its length costs time and not memory; only a single
-  transaction is read whole, however long it is. With 1 KB records under Node 24, 100 MB open in about 1
-  second, 500 MB in 5.5 and 1 GB in 12 when the keys were written in ascending order, and in 1, 7.5 and
-  20 when they were written in random order. Nothing else runs in the process meanwhile.
+  beachhead, not a server working set. Count the data plus 750 to 1,500 bytes for each record under
+  Node, and 250 to 650 under Bun (from 100,000 records on). The file is read a piece at a time, so its
+  length costs time and not memory; only a single transaction is read whole, however long it is. The table
+  below has the times. Nothing else runs in the process while a file is opened or compacted.
 - **Each `transact()` that writes to a file waits for the disk** (one fsync), so a loop with one commit
   for each row will look hung on large seeds: 10,000 rows took 28 seconds here under Node 24, nearly
   all of it fsync, and 0.04 in a single transaction. **Wrap bulk loads in one `transact()`** (or use
@@ -337,6 +335,21 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 - **The log grows with every write**, not with the data, and reopening replays all of it.
   `db.compact()` rewrites it to hold only the live data. When to do that is yours to decide: it runs
   synchronously, and a file that has doubled since the last time is a fair sign.
+
+What a file of a given size costs, under Node 24 / Bun 1.5 (LibreDB 0.4.0, one run each, on a laptop with an
+NVMe disk, keys of 15 bytes):
+
+| Records | Value | File | Open, keys written in order | Open, in random order | Memory held | `compact()` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10,000 | 100 B | 1 MB | 0.03 / 0.02 s | 0.03 / 0.03 s | 20 / 15 MB | 0.04 / 0.03 s |
+| 100,000 | 100 B | 14 MB | 0.22 / 0.14 s | 0.34 / 0.24 s | 136 / 48 MB | 0.33 / 0.23 s |
+| 1,000,000 | 100 B | 136 MB | 2.0 / 1.3 s | 6.6 / 4.2 s | 898 / 355 MB | 2.7 / 2.2 s |
+| 100,000 | 1,000 B | 103 MB | 0.99 / 0.84 s | 1.1 / 0.95 s | 238 / 157 MB | 1.0 / 0.95 s |
+| 1,000,000 | 1,000 B | 1,036 MB | 11 / 8.4 s | 22 / 11 s | 1,770 / 1,478 MB | 9.8 / 9.5 s |
+| 100,000 | 10,000 B | 1,001 MB | 8.7 / 7.7 s | 9.0 / 7.9 s | 1,118 / 1,065 MB | 7.9 / 8.0 s |
+
+At every size, reading one key took 0.05 ms or less and a commit of one key 2.4 to 2.9 ms, nearly all of it the
+disk (medians of 300). After `compact()` a file opens as if its keys had been written in order.
 
 ## Documentation
 
@@ -366,7 +379,8 @@ the recommended home is still test/dev data.
   catalog; typed `LibreDbError`
   codes; the DST harness with IO-fault injection and binary fuzz; 100% line/function/statement
   coverage.
-- **Next:** the bar for production data ([#58](https://github.com/libredb/libredb-database/issues/58)).
+- **Next:** 1.0.0. What it has to meet is the list "Production arc" in
+  [`docs/DESIGN.md`](./docs/DESIGN.md), section 7.
 
 ## The LibreDB family
 

@@ -232,11 +232,31 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   replayable (`runSeed(seed)`); `bun run test` runs a bounded 50 seeds, with a longer soak available (see
   README "Reliability"). The harness lives in `src/sim/` and is excluded from the npm build. This is the
   DST layer §6.4 and DESIGN principle 4 promised, no longer hand-waved.
-- **Production arc.** Still open. Define the concrete bar that moves LibreDB from "test/dev" to "earns
-  production." The deterministic-simulation-testing dependency is now DISCHARGED (resolved above); what
-  remains is a hardening checklist. Directory fsync on first file creation shipped in the 2026-07 hardening
-  wave (`src/adapter/node-fs.ts` fsyncs the parent directory when the file is created), and a short
-  read during recovery now fails loudly with INCOMPLETE_READ instead of being a deferred note.
+- **Production arc. (RESOLVED 2026-12-30, #58.)** "Production" means data that somebody would be sorry to lose,
+  written by one process, inside the limits that `README.md` names. LibreDB earns the word when every line of this
+  list holds:
+  - The file does not grow without a bound: `compact()`, on Node since 0.3.0, in the browser since 0.4.0.
+  - A crash loses nothing that was acknowledged: the simulation in the gate, and 5,000 seeds for each of its suites
+    before every release (`docs/RELIABILITY.md`).
+  - Damage is refused and never misread, and a backup can be checked before it is needed: `libredb doctor <copy>`.
+  - The browsers we name run it: `bun run e2e` in Chromium, Firefox and WebKit.
+  - Limits are numbers: "Performance envelope" in `README.md`.
+  - The file format is a promise, see below.
+  - It is in use: LibreDB Studio can keep its own store in it since 2.8.0.
+  - 30 days pass after the release that meets the lines above, without a report of lost or changed data. 0.4.0
+    (2026-12-30) meets them.
+
+  **The file format.** Every version reads every file that an earlier release wrote, back to 0.1.0. A version that
+  does not know a format refuses the file and leaves it as it is (`UNSUPPORTED_VERSION`, from 0.2.0 on). A change of
+  the format raises the version in the header and comes with a test that opens the files of all formats before it.
+  There is no way back: a file that a newer version has written need not open in an older one.
+
+  **Not on the list, because it is the design:** one process writes, the data fits in memory, the API is synchronous,
+  there is no server.
+
+  The release that meets the list is 1.0.0. With it "early beta" leaves the README, and from then on a breaking change
+  of the API needs a major version.
+
   **WAL compaction (RESOLVED 2026-12-26):** `Database.compact()` rewrites the log to hold the committed
   state and nothing else, as a second file renamed over the first, and the DST loses power in the
   middle of every write it does. "The WAL is the database" stands: there is still no separate data
@@ -253,6 +273,10 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
   and it needs the handle closed); swapping the file inside the kernel (the platform's limits belong in
   its adapter); and holding the new log in memory (as much again as the live data, on the devices that
   have the least).
+- **An async face. (RESOLVED 2026-12-30: none for now, #57.)** The issue asks for a consumer first, and there is none
+  yet. The nearest is the provider of LibreDB Studio, where opening a large file blocks the process that serves
+  everybody. If it asks, the answer is a host in a worker that takes commands instead of closures, beside the kernel
+  and not in it.
 - **A fourth lens. (RESOLVED 2026-12-30: none for now, #61.)** The candidates were time series, graph, queue and
   search. The document and relational lenses got indexes, operators, nullable columns, order and generated ids
   instead. What the candidates need, ordered keys and atomic transactions, is there for an application today. The
