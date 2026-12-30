@@ -193,6 +193,8 @@ import 4 keys
 
 The confirmation, `export 4 keys`, goes to stderr, so a dump to `/dev/stdout` is JSON and
 nothing else: `libredb export app.libredb /dev/stdout | jq .`
+Use `|` or `>` for that: `>>` empties the file first, and `2>&1` puts the confirmation into the
+JSON.
 
 What a dump covers, exactly:
 

@@ -85,10 +85,11 @@ export function assertUnique(
   }
   for (const holder of idsUnder(tx, collection, field, text)) {
     if (holder === id) continue;
-    // At most 100 characters of the value, and with the `u` no half of a surrogate pair.
+    // At most 100 characters of the value. The cut may halve an emoji: a `u` would prevent that,
+    // and end in a RangeError on Node for a value of ten million characters.
     throw new LibreDbError(
       "NOT_UNIQUE",
-      `${rule}: ${JSON.stringify(id)} cannot have ${text.replace(/(.{100}).+/su, "$1...")}, which ${JSON.stringify(holder)} has`,
+      `${rule}: ${JSON.stringify(id)} cannot have ${text.replace(/(.{100}).+/s, "$1...")}, which ${JSON.stringify(holder)} has`,
     );
   }
 }

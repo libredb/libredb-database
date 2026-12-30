@@ -361,7 +361,7 @@ export function collectionHandle(
         const existing = indexes.find((index) => index.field === field);
         if (existing !== undefined) {
           // Not compared as they are: up to 0.4.0 the catalog took a 1 for true from JavaScript.
-          if (!existing.unique === unique) {
+          if (Boolean(existing.unique) !== unique) {
             const name = JSON.stringify(field);
             throw new LibreDbError(
               "INVALID_ARGUMENT",
