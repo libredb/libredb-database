@@ -224,7 +224,7 @@ means "writes go to the end of the file." It says nothing about memory.
 Memory and disk are two separate worlds -- JavaScript arrays on the heap, and a
 byte stream on disk -- and *the kernel's code explicitly bridges them*. Writing
 `employees.insert(...)` runs through `transact`
-([`core.ts`](../src/core.ts) L1148):
+([`core.ts`](../src/core.ts) L1161):
 
 ```ts
 transact(run) {
@@ -239,12 +239,12 @@ transact(run) {
   //     journal.push(op)                // records the op in a list        L478
   //   in this order: a write that throws half way must be in neither of the two
   if (log !== null && journal.length > 0) {
-    if (failed) throw failed;                 // an earlier write failed on the disk
-    const record = log.encode(journal);       // the bytes; failing here only aborts L1182
-    log.append(record);                       // (B) write to DISK (append + fsync)  L1183
+    assertNotFailed();                        // throws if an earlier write failed on the disk
+    const record = log.encode(journal);       // the bytes; failing here only aborts L1195
+    log.append(record);                       // (B) write to DISK (append + fsync)  L1196
   }
-  over = true;                                // a late tx.set throws from here on L1189
-  committed = working;                        // (C) make it official (atomic swap)  L1190
+  over = true;                                // a late tx.set throws from here on L1202
+  committed = working;                        // (C) make it official (atomic swap)  L1203
 }
 ```
 
@@ -260,13 +260,13 @@ Three design choices fall out of this being explicit:
   of the list of blocks, not of the entries: a write puts a changed copy of one block in
   that list, and the blocks themselves are shared and no write changes them. A successful
   commit is a single atomic reference assignment `committed = working`
-  ([`core.ts`](../src/core.ts) L1190). If `run` throws, that line is never reached
+  ([`core.ts`](../src/core.ts) L1203). If `run` throws, that line is never reached
   and `committed` keeps its old value -- so an abort applies nothing, with no undo
   logic. Atomicity is "the reference either changed or it did not."
 - **The order matters: disk before memory.** (B) runs before (C). If the disk
   append fails, we cut the log back to where it was and throw a typed error (code
   `FAILED`) *before* the swap, so memory keeps the prior state -- and the database
-  latches: every later `transact()` that writes throws that error in place of (B),
+  latches: every later `transact()` that writes throws `FAILED` in place of (B),
   until close and reopen, because the cut may have failed too and left a torn record
   that only recovery can repair. Reads touch neither (B) nor (C), so they go on.
   This is only possible *because* they are separate operations you can order.
@@ -280,7 +280,7 @@ Three design choices fall out of this being explicit:
 
 A subtle bonus: writes within one transaction accumulate in `journal` (a list in
 RAM) and are flushed as **one** appended record ([`core.ts`](../src/core.ts)
-L1183). Five `set`s in a transaction produce one disk append, not five -- atomicity
+L1196). Five `set`s in a transaction produce one disk append, not five -- atomicity
 and throughput at once.
 
 > Aside: memory-mapped files (mmap) *do* let the OS couple a memory region to a
@@ -505,7 +505,7 @@ db.close();                                // free memory, close the file descri
   of `committed`. This is the cold boot.
 - **Use.** Reads come from memory; writes append + fsync through the descriptor
   that stays open for the session.
-- **`close`** ([`core.ts`](../src/core.ts) L1205) sets `closed`, closes the file
+- **`close`** ([`core.ts`](../src/core.ts) L1218) sets `closed`, closes the file
   descriptor (`log.close()`), releases the exclusive open lock, and drops the
   store (`committed = []`) for GC. It is idempotent. Importantly, **durability
   does not depend on `close`** -- every commit was already fsync'd, so
@@ -686,8 +686,8 @@ correct, not by absorbing every feature.
   `replayPayload` (L681).
 - Durability + recovery: `replayLog` (L797), `recover` (L846), `isLegacyLog` (L898),
   `finishReplay` (L916), `openLog` (L958, fsync at L995), `open` (L1057),
-  `transact` (L1148, disk-then-memory at L1183-1190), `compact` (L1198; the new log is
-  written at L1009 and put in place at L1025), `close` (L1205).
+  `transact` (L1161, disk-then-memory at L1196-1203), `compact` (L1211; the new log is
+  written at L1009 and put in place at L1025), `close` (L1218).
 - Adapters and lenses: [`src/adapter/node-fs.ts`](../src/adapter/node-fs.ts),
   [`src/adapter/opfs.ts`](../src/adapter/opfs.ts),
   [`src/adapter/store.ts`](../src/adapter/store.ts),

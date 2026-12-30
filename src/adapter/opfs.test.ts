@@ -149,7 +149,9 @@ test("a commit that finds no room fails, though the browser throws nothing, what
           code: "INCOMPLETE_WRITE",
           message: `libredb: OPFS write of ${record} bytes at offset ${before.length} is incomplete`,
         });
-        expect(() => db.transact((tx) => tx.set(bytes(3), bytes(30)))).toThrow(failure as LibreDbError);
+        expect(() => db.transact((tx) => tx.set(bytes(3), bytes(30)))).toThrow(
+          expect.objectContaining({ code: "FAILED", cause }),
+        );
         expect(db.transact((tx) => [1, 2, 3].map((n) => tx.get(bytes(n))))).toEqual([bytes(10), undefined, undefined]);
         expect(backing.bytes, run).toEqual(before);
         db.close();

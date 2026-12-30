@@ -20,7 +20,7 @@
  */
 import { expect, test } from "bun:test";
 
-import { type Database, open } from "../core.ts";
+import { type Database, type LibreDbError, open } from "../core.ts";
 import { SimFS } from "./simfs.ts";
 import {
   committedPrefixStates,
@@ -202,11 +202,10 @@ function expectLatched(db: Database, acknowledged: Map<string, string>, failed: 
   expect(mapEqual(dump(db), acknowledged), `seed ${seed}, after the fault`).toBe(true);
   // Error-then-continue: the database refuses further writes (the latch). Appending after torn bytes would poison
   // every later commit.
-  const refused = [() => commit(db, "k-later"), () => db.compact()].map(errorOf);
-  expect(
-    refused.every((error) => error === failed),
-    `seed ${seed}: ${refused.join()}`,
-  ).toBe(true);
+  for (const error of [() => commit(db, "k-later"), () => db.compact()].map(errorOf) as LibreDbError[]) {
+    expect(error.code, `seed ${seed}: ${String(error)}`).toBe("FAILED");
+    expect(error.cause, `seed ${seed}`).toBe((failed as LibreDbError).cause);
+  }
   expect(mapEqual(dump(db), acknowledged), `seed ${seed}, after what was refused`).toBe(true);
 }
 

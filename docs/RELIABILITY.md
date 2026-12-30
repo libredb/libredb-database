@@ -23,12 +23,12 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   it: after a failed fsync a record can read back whole and still never reach the disk (the "fsyncgate"
   lesson), and every commit behind it would be lost with it. On a disk that has just failed the cut can
   fail as well, and then the tail may hold a torn record or the failed commit. So every later
-  `transact()` that writes, and `compact()`, throws the error of that first failure
-  (`code: "FAILED"`, with its `cause`) and changes nothing until the file is closed and reopened,
-  which repairs a torn tail. Without the latch, later "successful" commits would sit behind the torn
-  record and be silently destroyed by the next recovery. What no reopen can see is a failed commit
-  that reads back whole. After an error of the disk itself, call `compact()` once the database is
-  open again: it writes everything anew, and on Node to another file.
+  `transact()` that writes, and `compact()`, throws `code: "FAILED"` with the `cause` of that first
+  failure, and changes nothing until the file is closed and reopened, which repairs a torn tail.
+  Without the latch, later "successful" commits would sit behind the torn record and be silently
+  destroyed by the next recovery. What no reopen can see is a failed commit that reads back whole.
+  After an error of the disk itself, call `compact()` once the database is open again: it writes
+  everything anew, and on Node to another file.
 - **Reads go on after such a failure.** The acknowledged state is whole in memory, so a `transact()`
   that only reads returns, and so does every read of a lens. They see exactly what was acknowledged,
   without the commit that failed. So a read that works is no sign that a write would. If the file may
@@ -67,7 +67,7 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   the evidence and the committed records behind it. An application that had the database open before
   still has the data in memory, and a restart loses it: copy the file elsewhere, and a leftover
   `<path>.libredb-compact` with it, then let the application call `db.compact()`, which deletes that one
-  and writes a whole file. It refuses with `FAILED` after a commit that failed on the disk, and when
+  and writes a whole file. It refuses after a commit that failed on the disk (`FAILED`), and when
   another file has taken the place of the one it has open. Then
   [read the data out](#getting-the-data-out-of-a-database-that-cannot-write) before the application
   ends.
@@ -130,19 +130,24 @@ copy everything into a new file on another disk first, from the program that has
 import { open } from "@libredb/libredb";
 
 const copy = open({ path: "/mnt/other-disk/app.libredb" }); // a file that does not exist yet
-db.transact((from) =>
-  copy.transact((to) => {
-    // Every key that a lens writes sorts below 0xff. If you write keys of your own bytes, take a higher end.
-    for (const { key, value } of from.getRange(new Uint8Array(), Uint8Array.of(0xff))) to.set(key, value);
-  }),
-);
-copy.close();
+try {
+  db.transact((from) =>
+    copy.transact((to) => {
+      // Every key that a lens writes sorts below 0xff. If you write keys of your own bytes, take a higher end.
+      for (const { key, value } of from.getRange(new Uint8Array(), Uint8Array.of(0xff))) to.set(key, value);
+    }),
+  );
+} finally {
+  copy.close(); // also when it failed, or its lock refuses the next try
+}
 ```
 
 The keys of the lenses are among them, so the copy has the catalog, the schemas and the indexes too,
 and opens with `kv`, `doc` and `table` like the original. It is one transaction: if the other disk
-fails as well, the copy has nothing, and the original goes on answering. A transaction is limited to
-2 GiB, so copy more than that in several ranges.
+fails as well, the copy has nothing, and the original goes on answering. Delete the file of the copy
+then, and run the lines again. The copy is held in memory too, so make sure first that the process can
+take about as much again as it uses now: one that is killed for its memory takes the data along. A
+transaction is limited to 2 GiB, so copy more than that in several ranges.
 
 ## How it works
 

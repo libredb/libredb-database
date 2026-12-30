@@ -127,6 +127,12 @@ const faultOf = (step: () => void): unknown => {
   return undefined;
 };
 const isLatched = (error: unknown): boolean => error instanceof LibreDbError && error.code === "FAILED";
+/** `step` is refused because of the write that failed with `first`: with its cause, and an error of its own. */
+const expectRefused = (step: () => void, first: unknown): void => {
+  const error = faultOf(step);
+  expect(isLatched(error) && error !== first).toBe(true);
+  expect((error as LibreDbError).cause).toBe((first as LibreDbError).cause);
+};
 
 /** How a compaction with failing calls ended, and what came of the commit after
  * it. */
@@ -177,7 +183,7 @@ function compactWithFaults(
   const latched = isLatched(fault);
   // However it ended, and before anything is opened again: the open database has all that it had.
   expect(mapEqual(dump(db), from.holds)).toBe(true);
-  if (latched) expect(faultOf(() => runWorkload(db, NEXT_COMMIT))).toBe(fault);
+  if (latched) expectRefused(() => runWorkload(db, NEXT_COMMIT), fault);
 
   handle.tears = "at the end"; // now for a commit, of which the kernel takes that for granted
   handle.cutPowerAfter(cutAfter);
@@ -300,7 +306,7 @@ function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
       // Until it is closed or the process is gone with the power, a latched database answers with what was acknowledged.
       if (isLatched(error)) {
         expect(mapEqual(dump(db as Database), state)).toBe(true);
-        expect(faultOf(() => (db as Database).compact())).toBe(error);
+        expectRefused(() => (db as Database).compact(), error);
       }
       if (String(error).includes("power")) {
         seen.power++;

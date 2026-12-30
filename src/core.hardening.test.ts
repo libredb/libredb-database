@@ -51,6 +51,18 @@ const errorFrom = (thunk: () => unknown): LibreDbError => {
   throw new Error("expected the thunk to throw");
 };
 
+/** `act` is refused because the write that threw `first` failed: with the same cause, an error of its own, and a text
+ * that does not say that this one was tried. */
+const expectRefused = (act: () => unknown, first: LibreDbError): void => {
+  const error = errorFrom(act);
+  expect(error).not.toBe(first);
+  expect(error.code).toBe("FAILED");
+  expect(error.cause).toBe(first.cause);
+  expect(error.message).toBe(
+    "libredb: a previous write failed to reach the disk; reads go on, close and reopen to write",
+  );
+};
+
 // --- a fault-injectable in-memory filesystem for the kernel-level tests ---
 
 interface FaultFile {
@@ -59,6 +71,8 @@ interface FaultFile {
   calls: number;
   /** When set, the next append persists only this many bytes, then throws. */
   failAppendAfter: number | undefined;
+  /** What it throws then, if not an Error. */
+  thrown?: unknown;
   /** When true, the next fsync throws (the bytes stay in `data`). */
   failNextFsync: boolean | undefined;
   /** When true, every truncate throws. */
@@ -98,6 +112,7 @@ function faultFs(): { fs: FileSystem; file: FaultFile } {
             const kept = file.failAppendAfter;
             file.failAppendAfter = undefined;
             for (const byte of b.subarray(0, kept)) file.data.push(byte);
+            if ("thrown" in file) throw file.thrown;
             throw new Error("injected: ENOSPC");
           }
           for (const byte of b) file.data.push(byte);
@@ -676,7 +691,7 @@ test("a partially-written append latches the database; the torn tail cannot pois
 
   // The database is latched: it refuses commit C outright instead of appending
   // it after the torn bytes (where the next recovery would destroy it).
-  expect(errorFrom(() => db.transact((tx) => tx.set(bytes(3), bytes(30))))).toBe(commitError);
+  expectRefused(() => db.transact((tx) => tx.set(bytes(3), bytes(30))), commitError);
   // What was acknowledged is whole in memory, and can be read.
   expect(db.transact((tx) => [1, 2, 3].map((n) => tx.get(bytes(n))))).toEqual([bytes(10), undefined, undefined]);
   db.close();
@@ -733,6 +748,38 @@ test("a failed commit that cannot be taken back either is reported with the erro
   expect(db.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
 });
 
+test("a commit fails with something that has no text, and the database is latched all the same", () => {
+  // An adapter can throw anything. What cannot be made into a message must not keep the latch from closing: the next
+  // record would go behind the torn one, and no open would read the file again.
+  const noText = [
+    undefined,
+    Symbol("EIO"),
+    Object.create(null),
+    Object.assign(new Error(), { message: Symbol("EIO") }),
+  ] as unknown[];
+  for (const thrown of noText) {
+    const { fs, file } = faultFs();
+    const db = open({ path: "wal", fs });
+    db.transact((tx) => tx.set(bytes(1), bytes(10)));
+    Object.assign(file, { failAppendAfter: 5, failTruncate: true, thrown });
+    expect(() => db.transact((tx) => tx.set(bytes(2), bytes(20)))).toThrow();
+    for (const write of [() => db.transact((tx) => tx.set(bytes(3), bytes(30))), () => db.compact()]) {
+      const error = errorFrom(write);
+      expect(error.code).toBe("FAILED");
+      expect(error.cause).toBe(thrown);
+    }
+    expect(db.transact((tx) => [1, 2, 3].map((n) => tx.get(bytes(n))))).toEqual([bytes(10), undefined, undefined]);
+    file.failTruncate = undefined;
+    db.close();
+    const reopened = open({ path: "wal", fs });
+    expect(reopened.transact((tx) => [1, 2, 3].map((n) => tx.get(bytes(n))))).toEqual([
+      bytes(10),
+      undefined,
+      undefined,
+    ]);
+  }
+});
+
 /** The ways a commit can fail, by what the file does. */
 const COMMIT_FAULTS: readonly [string, RegExp, Partial<FaultFile>][] = [
   ["an append that wrote nothing", /ENOSPC/, { failAppendAfter: 0 }],
@@ -769,9 +816,9 @@ for (const [name, reason, fault] of COMMIT_FAULTS) {
 
     const { calls } = file;
     const onDisk = [...file.data];
-    /** Refused with the first error itself, so with its cause, and without a trace. */
+    /** Refused, and without a trace. */
     const refused = (act: () => unknown): void => {
-      expect(errorFrom(act)).toBe(first);
+      expectRefused(act, first);
       expect(db.transact(everything)).toEqual(acknowledged);
     };
     expect(db.transact(everything)).toEqual(acknowledged);

@@ -8,6 +8,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   catalog,
+  type ColumnType,
   type Database,
   kv,
   LibreDbError,
@@ -1140,6 +1141,68 @@ describe.each(NOT_COMMITTED)("a write that the disk refuses gives no wrong answe
       ask(doc(db, "c"), "through a new handle");
     }
   });
+});
+
+const WIDER: { [column: string]: ColumnType } = { id: "string", a: "string", m: "object?" };
+const evolve = (s: Store, more: { [column: string]: ColumnType }) =>
+  table(s, "t", { primaryKey: "id", columns: { ...WIDER, ...more } }, { evolve: true });
+
+test.each<[what: string, act: (store: Store) => void]>([
+  [
+    "insert, a new row",
+    (s) => table(s, "t", { primaryKey: "id", columns: WIDER }).insert({ id: "9", a: "x", m: null }),
+  ],
+  ["insert, over a row", (s) => table(s, "t", { primaryKey: "id", columns: WIDER }).insert({ id: "1", a: "new" })],
+  ["delete", (s) => table(s, "t", { primaryKey: "id", columns: WIDER }).delete("1")],
+  ["evolve, a new column", (s) => evolve(s, { more: "string?" })],
+  ["evolve, a column that becomes nullable", (s) => evolve(s, { a: "string?" })],
+  ["evolve, a column with the name of an indexed path", (s) => evolve(s, { "m.k": "string?" })],
+  ["evolve, and an insert behind it", (s) => evolve(s, { more: "string?" }).insert({ id: "9", a: "x", more: "z" })],
+])("a write to a table that the disk refuses gives no wrong answer: %s", (_, act) => {
+  for (const fault of ["append", "fsync"] as const) {
+    for (const trusted of [true, false]) {
+      const fs = new SimFS(1);
+      const db = open({ path: "db", fs });
+      const t = table(db, "t", { primaryKey: "id", columns: WIDER });
+      const rows: Row[] = ["1", "2", "3"].map((id) => ({ id, a: id === "3" ? "y" : "x", m: { k: `k${id}` } }));
+      for (const row of rows) t.insert(row);
+      t.createIndex("a");
+      t.createIndex("m.k", { unique: true });
+      const [kept, entry] = [entries(db), catalog(db).get("t")];
+      /** Through the handle from before, and through one that asks for the schema again. */
+      const ask = (when: string): void => {
+        for (const from of [t, table(db, "t", { primaryKey: "id", columns: WIDER })]) {
+          const found = (predicate: Row): unknown[] =>
+            from
+              .where(predicate)
+              .toArray()
+              .map(({ id }) => id);
+          expect(from.all().toArray(), when).toEqual(rows);
+          expect(found({ a: "x" }), when).toEqual(["1", "2"]);
+          expect(found({ a: "new" }), when).toEqual([]);
+          expect(
+            ["k1", "k3", "k9"].map((k) => found({ "m.k": k })),
+            when,
+          ).toEqual([["1"], ["3"], []]);
+          // Null is what a row without the column would read as, if the evolution had been.
+          expect(found({ "m.k": null }), when).toEqual([]);
+        }
+        expect(entries(db), when).toEqual(kept);
+        expect(catalog(db).get("t"), when).toEqual(entry);
+      };
+      if (trusted) ask("before it");
+      if (fault === "append") fs.armAppendError();
+      else fs.armFsyncError();
+      expect(refusal(() => act(db))).toStartWith("FAILED: ");
+      expect(refusal(() => kv(db).set("other", "x"))).toStartWith("FAILED: ");
+      ask(`${fault}, after it`);
+      expect(refusal(() => act(db))).toStartWith("FAILED: ");
+      expect(refusal(() => db.transact((tx) => act({ transact: (run) => run(tx), within: db })))).toStartWith(
+        "FAILED: ",
+      );
+      ask(`${fault}, after the second`);
+    }
+  }
 });
 
 // --- 12b. within ---

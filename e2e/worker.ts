@@ -135,7 +135,9 @@ const sameRefusal = (db: Database, error: Error, cause: string | undefined): voi
   same([error.code, nameOf(error.cause)], ["FAILED", cause], "the refused commit and its cause");
   same(kv(db).get("kept"), "yes", "a read after the refused commit");
   const next = thrownBy(() => kv(db).set("kept", "no"), "a write after the refused commit");
-  same([nameOf(next), nameOf(next.cause)], ["FAILED", cause], "a write after the refused commit, and its cause");
+  same(nameOf(next), "FAILED", "a write after the refused commit");
+  check(next !== error && next.cause === error.cause, "a write after the refused commit has not the cause of that one");
+  check(next.message.includes("a previous write failed"), `a write after the refused commit says ${next.message}`);
   same(kv(db).get("kept"), "yes", "a read after the refused write");
 };
 

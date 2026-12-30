@@ -502,7 +502,7 @@ Concretely:
 - its writes are **not** applied: memory keeps the last good state, and the log is
   cut back to where it was before the commit;
 - the database **latches**. Every later `transact()` that writes, and `compact()`,
-  throws the same error with the same `cause`, until you `close()` and open again.
+  throws `FAILED` with the same `cause`, until you `close()` and open again.
   `close()` also closes the sync access handle, so the next `open()` needs a new
   one;
 - **reads go on**, through `transact()` and through every lens, and give what was

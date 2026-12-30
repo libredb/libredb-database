@@ -176,13 +176,13 @@ export interface Database {
    *
    * If a commit fails to reach the disk (the append or fsync throws), the
    * database LATCHES into a failed state: until it is closed and reopened, every
-   * later transact() that wrote something throws that same error, with code FAILED,
-   * when it would commit, and applies nothing. Continuing to append after a torn
-   * write could let recovery silently discard later, acknowledged commits:
-   * refusing further writes is what keeps "a returned transact() is durable" true.
-   * One that only reads goes on as before and sees exactly the acknowledged state,
-   * which is whole in memory: should the file be damaged as well, this is the way
-   * to get the data out.
+   * later transact() that wrote something throws when it would commit, with code
+   * FAILED and the `cause` of that failure, and applies nothing. Continuing to
+   * append after a torn write could let recovery silently discard later,
+   * acknowledged commits: refusing further writes is what keeps "a returned
+   * transact() is durable" true. One that only reads goes on as before and sees
+   * exactly the acknowledged state, which is whole in memory: should the file be
+   * damaged as well, this is the way to get the data out.
    */
   transact<T>(run: (tx: Transaction) => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /**
@@ -196,7 +196,7 @@ export interface Database {
    * the new log (a full disk) surfaces the filesystem's own error, and the
    * database goes on with the old one; failing to put it in the old one's place
    * latches with code FAILED, as a failed commit does, and on a latched database
-   * it throws that error before it writes anything. A value of 2 GiB or more,
+   * it is refused as a write is, before it writes anything. A value of 2 GiB or more,
    * which only a file system of the caller's own can have written, is refused with
    * code INVALID_ARGUMENT and the database goes on: delete its key first. A no-op
    * for an in-memory database, which has no log. Throws if called from inside a
@@ -1098,8 +1098,8 @@ export const open: Open = (options) => {
   }
 
   let closed = false;
-  // The error of the first commit that failed to reach the disk, which latches the
-  // database; every later write is refused with it. The commit is taken back
+  // Set by the first commit that fails to reach the disk, to what the disk (or its
+  // adapter) threw: from then on the database is latched. The commit is taken back
   // off the log, but on a disk that has just failed that can fail as well and
   // leave a torn record at the tail; appending MORE records after it would let
   // the next recovery truncate them away even though their transact() returned
@@ -1108,7 +1108,7 @@ export const open: Open = (options) => {
   // same reason when the new log fails to take the old one's place: the next
   // commit could go to the one the path does not name. Reads need no disk, and
   // `committed` holds what was acknowledged and nothing else, so they go on.
-  let failed: LibreDbError | undefined;
+  let failed: { cause: unknown } | undefined;
   // Guards against re-entrancy. The API is synchronous and single-threaded, so
   // a transaction body runs to completion before the next one begins — making
   // the schedule serial (hence serializable) by construction. The only way to
@@ -1134,13 +1134,26 @@ export const open: Open = (options) => {
     try {
       step();
     } catch (error) {
-      failed = new LibreDbError(
+      // Before anything that can fail as well: an adapter can throw what has no text,
+      // and the message below then throws in place of its error.
+      failed = { cause: error };
+      throw new LibreDbError(
         "FAILED",
-        `${what} failed to reach the disk (${error instanceof Error ? error.message : String(error)}); ` +
-          `reads go on, close and reopen to write`,
-        { cause: error },
+        `${what} failed to reach the disk (${error as Error}); reads go on, close and reopen to write`,
+        failed,
       );
-      throw failed;
+    }
+  };
+
+  /** Refuse to write on a latched database. The error is a new one, whose stack names
+   * the write that was refused, with the `cause` of the write that failed. */
+  const assertNotFailed = (): void => {
+    if (failed) {
+      throw new LibreDbError(
+        "FAILED",
+        "a previous write failed to reach the disk; reads go on, close and reopen to write",
+        failed,
+      );
     }
   };
 
@@ -1178,7 +1191,7 @@ export const open: Open = (options) => {
         // On a latched database a write is refused here and not in tx.set(), where
         // the body could catch the error and return as if it had written.
         if (log !== null && journal.length > 0) {
-          if (failed) throw failed;
+          assertNotFailed();
           const record = log.encode(journal);
           persist("commit", () => log.append(record));
         }
@@ -1197,7 +1210,7 @@ export const open: Open = (options) => {
     },
     compact() {
       assertReady();
-      if (failed) throw failed;
+      assertNotFailed();
       if (log === null) return; // in memory: there is no log to shrink
       const fresh = log.rewrite(committed.flat());
       persist("compaction", () => log.replaceWith(fresh));

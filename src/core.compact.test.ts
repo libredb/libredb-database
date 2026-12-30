@@ -41,6 +41,18 @@ const errorFrom = (thunk: () => unknown): LibreDbError => {
   throw new Error("expected the thunk to throw");
 };
 
+/** `act` is refused because the write that threw `first` failed: with the same cause, an error of its own, and a text
+ * that does not say that this one was tried. */
+const expectRefused = (act: () => unknown, first: LibreDbError): void => {
+  const error = errorFrom(act);
+  expect(error).not.toBe(first);
+  expect(error.code).toBe("FAILED");
+  expect(error.cause).toBe(first.cause);
+  expect(error.message).toBe(
+    "libredb: a previous write failed to reach the disk; reads go on, close and reopen to write",
+  );
+};
+
 /** One in-memory file; a handle keeps it whatever name it goes by later. */
 interface MemoryFile {
   data: number[];
@@ -288,9 +300,9 @@ test("failing to put the new log in place latches the database, and reopening fi
     fs.faults.clear();
     const { calls } = fs;
     expect(dump(db)).toEqual(state);
-    expect(errorFrom(() => set(db, "k", "v"))).toBe(error);
-    expect(errorFrom(() => remove(db, "keep"))).toBe(error);
-    expect(errorFrom(() => db.compact())).toBe(error);
+    expectRefused(() => set(db, "k", "v"), error);
+    expectRefused(() => remove(db, "keep"), error);
+    expectRefused(() => db.compact(), error);
     expect(dump(db)).toEqual(state);
     expect(fs.calls).toBe(calls);
     db.close();
