@@ -120,11 +120,12 @@ app.libredb  175 bytes  format v1
   elsewhere, and a leftover with it, because `db.compact()` deletes that one. Then let
   the application call `db.compact()`, which writes a whole file. An application on
   0.2.x has no `compact()`: let it read its data in a `transact()` and write it into a
-  new file before it ends. Both refuse with `FAILED` after a commit that failed on the
-  disk: reopen then, which loses nothing acknowledged unless the file is damaged as
-  well. `compact()` also refuses when another file has taken the place of the one it
-  has open: the running application then holds the only copy, so read it out there
-  before it ends.
+  new file before it ends. `compact()` refuses after a commit that failed on the disk
+  (`FAILED`), and when another file has taken the place of the one it has open: the
+  running application may then hold the only copy, so
+  [read it out there](./RELIABILITY.md#getting-the-data-out-of-a-database-that-cannot-write)
+  before it ends. Up to 0.4.0 reads refuse as well after a failed commit: reopen then,
+  which loses nothing acknowledged unless the file is damaged as well.
 - **leftover**: only there when a compaction was cut short, or is running. Its file
   may be the last whole copy when something is wrong with the database, or was: an open
   that cuts a damaged end off leaves a file that reads `ok` and has fewer commits.

@@ -64,6 +64,8 @@ interface Tally {
   stale: number;
   refused: number;
   late: number;
+  /** Writes that the disk failed, or that came after one. */
+  failed: number;
 }
 
 /** What one reader sees: the documents, and the fields whose index a foreign writer may
@@ -119,7 +121,7 @@ function runSeed(seed: number, tally: Tally): void {
       body();
       return undefined;
     } catch (error) {
-      if (error instanceof LibreDbError) return error.code;
+      if (error instanceof LibreDbError && error.code !== "FAILED") return error.code;
       throw error;
     }
   };
@@ -167,6 +169,13 @@ function runSeed(seed: number, tally: Tally): void {
     handle.dropIndex(field);
     suspect.delete(field);
   };
+  /** What STALE_INDEX says to do. Where the documents break the promise of a unique index
+   * there is only one other way. */
+  const buildAgain = (broken: string): void => {
+    const { unique } = definitions().find(({ field }) => field === broken) as { unique: boolean };
+    if (codeOf(() => pick(handles).createIndex(broken, { unique })) !== undefined) pick(handles).dropIndex(broken);
+    suspect.delete(broken);
+  };
   /** Ask for every value in every field, and compare with the model. */
   const ask = (any: () => DocCollection, at: string, seen: View = { store: through, model, suspect }): void => {
     const indexed = new Set(definitions(seen.store).map(({ field }) => field));
@@ -193,10 +202,20 @@ function runSeed(seed: number, tally: Tally): void {
       }
     }
   };
+  /** Note what the model says now, for a caller of the function that comes back to return to. */
+  const remember = (): (() => void) => {
+    const [documents, doubts] = [new Map(model), new Set(suspect)];
+    return () => {
+      model.clear();
+      for (const [id, held] of documents) model.set(id, held);
+      suspect.clear();
+      for (const field of doubts) suspect.add(field);
+    };
+  };
   /** Several operations in one transaction of the caller, who catches what they throw and
    * goes on, and in the end sometimes gives the whole up. */
   const together = (at: string): void => {
-    const [documents, doubts] = [new Map(model), new Set(suspect)];
+    const takeBack = remember();
     const enough = new Error("the caller gives up");
     const outside = through;
     try {
@@ -217,26 +236,52 @@ function runSeed(seed: number, tally: Tally): void {
       });
     } catch (error) {
       if (error !== enough) throw error;
-      model.clear();
-      for (const [id, held] of documents) model.set(id, held);
-      suspect.clear();
-      for (const field of doubts) suspect.add(field);
+      takeBack();
     } finally {
       through = outside;
     }
+  };
+  /** The disk fails a commit, and the program goes on with the open database: it reads, and tries other writes. All of
+   * them are as if they had never been, for the indexes too. */
+  const onFailingDisk = (at: string): void => {
+    if (rng() < 0.5) fs.armAppendError();
+    else fs.armFsyncError();
+    let latched = false;
+    for (let i = 0; i < 6; i++) {
+      const takeBack = remember();
+      const [broken] = suspect;
+      const dice = rng();
+      try {
+        // The third one always writes something. The others may find nothing to do, and are then no failure.
+        if (i === 2) kv(db).set(`c:${pick(IDS)}`, "{}");
+        else if (broken !== undefined && rng() < 0.4) buildAgain(broken);
+        else if (dice < 0.3) put(pick(handles), at);
+        else if (dice < 0.45) remove(pick(handles), at);
+        else if (dice < 0.7) index(pick(handles), at);
+        else if (dice < 0.8) drop(pick(handles));
+        else together(at);
+        expect(i, at).not.toBe(2);
+      } catch (error) {
+        if (!(error instanceof LibreDbError) || error.code !== "FAILED") throw error;
+        takeBack();
+        latched = true;
+        tally.failed++;
+      }
+      if (latched) ask(() => pick(handles), `${at}, try ${i} on a failing disk`);
+    }
+    if (rng() < 0.5) db.close();
+    else fs.crash();
+    reopen();
   };
 
   reopen();
   for (let step = 0; step < STEPS; step++) {
     const at = `seed ${seed}, step ${step}`;
+    if (rng() < 0.05) onFailingDisk(at);
     const dice = rng();
     const [broken] = suspect;
     if (broken !== undefined && dice < 0.3) {
-      // What the error says to do. Where the documents break the promise of a unique
-      // index there is only one other way.
-      const { unique } = definitions().find(({ field }) => field === broken) as { unique: boolean };
-      if (codeOf(() => pick(handles).createIndex(broken, { unique })) !== undefined) pick(handles).dropIndex(broken);
-      suspect.delete(broken);
+      buildAgain(broken);
     } else if (dice < 0.42) {
       put(pick(handles), at);
     } else if (dice < 0.5) {
@@ -297,13 +342,14 @@ function runSeed(seed: number, tally: Tally): void {
 test(
   `an indexed answer is the answer of a scan, whatever happened before (${SEED_COUNT} seeds)`,
   () => {
-    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0 };
+    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0, failed: 0 };
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) runSeed(seed, tally);
     // The runs are only worth something if they met all of it.
     expect(tally.indexed).toBeGreaterThan(0);
     expect(tally.stale).toBeGreaterThan(0);
     expect(tally.refused).toBeGreaterThan(0);
     expect(tally.late).toBeGreaterThan(0);
+    expect(tally.failed).toBeGreaterThan(0);
     if (process.env.LIBREDB_DST_TALLY) console.log(tally);
   },
   TIMEOUT,
@@ -442,7 +488,7 @@ function runTable(seed: number, tally: Tally): void {
 test(
   `an index on a column that is younger than the rows answers like a scan (${SEED_COUNT} seeds)`,
   () => {
-    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0 };
+    const tally: Tally = { indexed: 0, stale: 0, refused: 0, late: 0, failed: 0 };
     for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) runTable(seed, tally);
     expect(tally.indexed).toBeGreaterThan(0);
     expect(tally.stale).toBeGreaterThan(0);

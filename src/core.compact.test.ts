@@ -41,6 +41,18 @@ const errorFrom = (thunk: () => unknown): LibreDbError => {
   throw new Error("expected the thunk to throw");
 };
 
+/** `act` is refused because the write that threw `first` failed: with the same cause, an error of its own, and a text
+ * that does not say that this one was tried. */
+const expectRefused = (act: () => unknown, first: LibreDbError): void => {
+  const error = errorFrom(act);
+  expect(error).not.toBe(first);
+  expect(error.code).toBe("FAILED");
+  expect(error.cause).toBe(first.cause);
+  expect(error.message).toBe(
+    "libredb: a previous write failed to reach the disk; reads go on, close and reopen to write",
+  );
+};
+
 /** One in-memory file; a handle keeps it whatever name it goes by later. */
 interface MemoryFile {
   data: number[];
@@ -55,27 +67,35 @@ class MemoryFs implements FileSystem {
   openHandles = 0;
   /** Rewrites that were closed without ever taking the file's place. */
   discarded = 0;
+  /** Calls that reached a file, rewrites included. */
+  calls = 0;
 
   open(path: string): WalFile {
     const file = this.files.get(path) ?? { data: [] };
     this.files.set(path, file);
-    return this.handle(path, file, () => {});
+    return this.handle(path, file, (step) => {
+      if (step === "close") this.fail(step); // the rest is to fail in a rewrite alone
+    });
   }
 
   bytes(): number[] {
     return (this.files.get(PATH) as MemoryFile).data;
   }
 
+  private fail(step: Fault): void {
+    if (this.faults.has(step)) throw new Error(`injected: ${step}`);
+  }
+
   private rewrite(path: string): RewriteFile {
+    this.calls++;
     const file: MemoryFile = { data: [] };
-    const fail = (step: Fault): void => {
-      if (this.faults.has(step)) throw new Error(`injected: ${step}`);
-    };
+    const fail = (step: Fault): void => this.fail(step);
     const handle = this.handle(path, file, fail);
     let committed = false;
     return {
       ...handle,
       commit: () => {
+        this.calls++;
         fail("commit before");
         this.files.set(path, file);
         committed = true;
@@ -91,17 +111,29 @@ class MemoryFs implements FileSystem {
   private handle(path: string, file: MemoryFile, fail: (step: Fault) => void): WalFile {
     this.openHandles++;
     return {
-      size: () => file.data.length,
-      read: (offset, length) => Uint8Array.from(file.data.slice(offset, offset + length)),
+      size: () => {
+        this.calls++;
+        return file.data.length;
+      },
+      read: (offset, length) => {
+        this.calls++;
+        return Uint8Array.from(file.data.slice(offset, offset + length));
+      },
       append: (b) => {
+        this.calls++;
         fail("append");
         for (const byte of b) file.data.push(byte);
       },
-      fsync: () => fail("fsync"),
+      fsync: () => {
+        this.calls++;
+        fail("fsync");
+      },
       truncate: (length) => {
+        this.calls++;
         file.data.length = length;
       },
       close: () => {
+        this.calls++;
         this.openHandles--;
         fail("close");
       },
@@ -257,19 +289,25 @@ test("failing to write the new log surfaces the error, and the database goes on 
 
 test("failing to put the new log in place latches the database, and reopening finds every commit", () => {
   // Whether the path names the old log or the new one is unknown at that point. Both hold every commit so far, but a
-  // further one could go to the log the path does not name, so there is none until reopening settles which it is.
-  for (const fault of ["commit before", "commit after"] as const) {
+  // further one could go to the log the path does not name, so there is none until reopening settles which it is. What
+  // they hold is in memory as well, so it can be read.
+  for (const fault of ["close", "commit before", "commit after"] as const) {
     const { fs, db, state } = worn();
     fs.faults.add(fault);
     const error = errorFrom(() => db.compact());
     expect(error.code).toBe("FAILED");
     expect((error.cause as Error).message).toBe(`injected: ${fault}`);
     fs.faults.clear();
-    expect(errorFrom(() => set(db, "k", "v")).code).toBe("FAILED");
-    expect(errorFrom(() => db.compact()).code).toBe("FAILED");
+    const { calls } = fs;
+    expect(dump(db)).toEqual(state);
+    expectRefused(() => set(db, "k", "v"), error);
+    expectRefused(() => remove(db, "keep"), error);
+    expectRefused(() => db.compact(), error);
+    expect(dump(db)).toEqual(state);
+    expect(fs.calls).toBe(calls);
     db.close();
     expect(fs.openHandles).toBe(0);
-    expect(fs.discarded).toBe(fault === "commit before" ? 1 : 0); // never the file the path names
+    expect(fs.discarded).toBe(fault === "commit after" ? 0 : 1); // never the file the path names
 
     const reopened = open({ path: PATH, fs });
     expect(dump(reopened)).toEqual(state);

@@ -129,12 +129,16 @@ const commitUntilRefused = (
   throw new Error(`all ${sizes.length} commits went through`);
 };
 
-/** A refused commit says FAILED with the engine's cause, and so does everything after it until close(). */
+/** A refused commit says FAILED with the engine's cause, and so does every write after it until close(). Reads go on. */
 const sameRefusal = (db: Database, error: Error, cause: string | undefined): void => {
   check(error instanceof LibreDbError, `the refused commit throws ${nameOf(error)}`);
   same([error.code, nameOf(error.cause)], ["FAILED", cause], "the refused commit and its cause");
-  const next = thrownBy(() => kv(db).get("kept"), "a read after the refused commit");
-  same(nameOf(next), "FAILED", "a read after the refused commit");
+  same(kv(db).get("kept"), "yes", "a read after the refused commit");
+  const next = thrownBy(() => kv(db).set("kept", "no"), "a write after the refused commit");
+  same(nameOf(next), "FAILED", "a write after the refused commit");
+  check(next !== error && next.cause === error.cause, "a write after the refused commit has not the cause of that one");
+  check(next.message.includes("a previous write failed"), `a write after the refused commit says ${next.message}`);
+  same(kv(db).get("kept"), "yes", "a read after the refused write");
 };
 
 const scenarios: Record<string, Scenario> = {

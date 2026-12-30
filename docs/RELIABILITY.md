@@ -23,11 +23,16 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   it: after a failed fsync a record can read back whole and still never reach the disk (the "fsyncgate"
   lesson), and every commit behind it would be lost with it. On a disk that has just failed the cut can
   fail as well, and then the tail may hold a torn record or the failed commit. So every later
-  `transact()` throws (`code: "FAILED"`) until the file is closed and reopened, which repairs a torn
-  tail. Without the latch, later "successful" commits would sit behind the torn record and be
-  silently destroyed by the next recovery. What no reopen can see is a failed commit that reads back
-  whole. After an error of the disk itself, call `compact()` once the database is open again: it
-  writes everything anew, and on Node to another file.
+  `transact()` that writes, and `compact()`, throws `code: "FAILED"` with the `cause` of that first
+  failure, and changes nothing until the file is closed and reopened, which repairs a torn tail.
+  Without the latch, later "successful" commits would sit behind the torn record and be silently
+  destroyed by the next recovery. What no reopen can see is a failed commit that reads back whole.
+  After an error of the disk itself, call `compact()` once the database is open again: it writes
+  everything anew, and on Node to another file.
+- **Reads go on after such a failure.** The acknowledged state is whole in memory, so a `transact()`
+  that only reads returns, and so does every read of a lens. They see exactly what was acknowledged,
+  without the commit that failed. So a read that works is no sign that a write would. If the file may
+  be damaged as well, do not close the database before its data is [somewhere else](#getting-the-data-out-of-a-database-that-cannot-write).
 - **A transaction of 2 GiB or more is refused** (`code: "INVALID_ARGUMENT"`) before anything is written.
   It goes to the file as one record, and neither Node nor Bun writes that much in one call. The
   database goes on; split the load into several transactions.
@@ -62,9 +67,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   the evidence and the committed records behind it. An application that had the database open before
   still has the data in memory, and a restart loses it: copy the file elsewhere, and a leftover
   `<path>.libredb-compact` with it, then let the application call `db.compact()`, which deletes that one
-  and writes a whole file. It refuses with `FAILED` after a commit that failed on the disk (reopen
-  then: what was acknowledged is in the file, unless that is damaged as well), and when another file
-  has taken the place of the one it has open (read the data out there before the application ends).
+  and writes a whole file. It refuses after a commit that failed on the disk (`FAILED`), and when
+  another file has taken the place of the one it has open. Then
+  [read the data out](#getting-the-data-out-of-a-database-that-cannot-write) before the application
+  ends.
   The v1 record header additionally checksums its own *length field*, so a damaged length is also
   refused as corruption instead of being mistaken for
   a torn tail (a tear loses bytes at the end; it never rewrites bytes already written). Only with
@@ -113,6 +119,35 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
   keep its steps in order. A crash of the tab or the browser cannot change that order. A power cut in
   the middle of a compaction can, where `flush()` does not reach the disk itself, and may then damage
   the file.
+
+## Getting the data out of a database that cannot write
+
+A database that refuses every write with `FAILED` still has all that was acknowledged. When its file
+is whole, closing and reopening it is enough. When the file may be damaged, or its disk is failing,
+copy everything into a new file on another disk first, from the program that has it open:
+
+```ts
+import { open } from "@libredb/libredb";
+
+const copy = open({ path: "/mnt/other-disk/app.libredb" }); // a file that does not exist yet
+try {
+  db.transact((from) =>
+    copy.transact((to) => {
+      // Every key that a lens writes sorts below 0xff. If you write keys of your own bytes, take a higher end.
+      for (const { key, value } of from.getRange(new Uint8Array(), Uint8Array.of(0xff))) to.set(key, value);
+    }),
+  );
+} finally {
+  copy.close(); // also when it failed, or its lock refuses the next try
+}
+```
+
+The keys of the lenses are among them, so the copy has the catalog, the schemas and the indexes too,
+and opens with `kv`, `doc` and `table` like the original. It is one transaction: if the other disk
+fails as well, the copy has nothing, and the original goes on answering. Delete the file of the copy
+then, and run the lines again. The copy is held in memory too, so make sure first that the process can
+take about as much again as it uses now: one that is killed for its memory takes the data along. A
+transaction is limited to 2 GiB, so copy more than that in several ranges.
 
 ## How it works
 
@@ -198,8 +233,8 @@ single write-ahead log (there is no separate data file — the log *is* the data
 sequence is: encode the transaction's writes into one record, append it to the log, `fsync`, and only
 *then* swap the in-memory committed state to make the writes visible. The fsync happens before the
 swap, so a `transact()` that has returned is on disk. If the append or fsync throws, the log is cut back
-to where it was, the database latches failed and the swap never happens: memory and disk stay on the
-prior state. On reopen the log
+to where it was, the database refuses every further write and the swap never happens: memory and disk
+stay on the prior state, which can still be read. On reopen the log
 is replayed into sorted blocks in memory; a torn tail record (a crash mid-append) fails its
 length/CRC check and is truncated away (and reported via `onRecovery`), leaving exactly the committed
 prefix — while a bad record with intact records after it refuses the open as corruption.

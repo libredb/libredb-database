@@ -156,8 +156,8 @@ import-time side effects, so this lets consumer bundlers tree-shake unused expor
 
 The runtime analog of the line-count discipline: a checked-in byte ceiling on the shipped public entry.
 size-limit bundles + treeshakes + minifies + brotli-compresses exactly as a consumer's bundler would and
-exits non-zero on regression. As implemented, the public entry measures **8.939 kB** (min+brotli, all
-deps) against a **9 kB** budget, and the browser entry measures **8.234 kB** against an **8.25 kB** budget -
+exits non-zero on regression. As implemented, the public entry measures **8.942 kB** (min+brotli, all
+deps) against a **9 kB** budget, and the browser entry measures **8.243 kB** against an **8.25 kB** budget -
 room for the features named below, not for an accidental heavy dep or a non-treeshakeable import.
 Raising the limit must be a conscious edit, the same discipline as the core LOC budget. The public
 entry's went from 6 to 6.5 kB on 2026-12-28: the lock, `compact()`, recovery in pieces and the checks on
@@ -462,7 +462,7 @@ Each phase ended green through the gate, committed individually.
 1. **Lint + format (done):** Oxlint + Biome (formatter only), ESLint reduced to type-aware, `@eslint/js` removed.
 2. **Build (done):** `isolatedDeclarations` in `tsconfig.build.json`, `catalog.ts` annotation added.
 3. **Packaging (done):** attw + publint + `prepublishOnly` + `sideEffects: false` (no knip entries needed - scripts suffice).
-4. **Size budget (done):** size-limit, measured budget 9 kB public entry (8.939 kB actual) and 8.25 kB browser entry (8.234 kB actual), gate reordered (build before size).
+4. **Size budget (done):** size-limit, measured budget 9 kB public entry (8.942 kB actual) and 8.25 kB browser entry (8.243 kB actual), gate reordered (build before size).
 5. **Environment (done):** `.editorconfig`, `.bun-version`, `bunfig.toml [install] exact`, CI reads `.bun-version` (preinstall guard dropped; `.npmrc` token remediation advised).
 6. **Security + hooks (done):** `bun audit` + secretlint + `.githooks` + `core.hooksPath` (secrets + audit also in CI).
 7. **Commit quality (done):** commitlint + config-conventional + `commit-msg` hook.

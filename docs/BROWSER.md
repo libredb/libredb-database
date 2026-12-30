@@ -501,10 +501,13 @@ Concretely:
   with Playwright's build on Linux);
 - its writes are **not** applied: memory keeps the last good state, and the log is
   cut back to where it was before the commit;
-- the database **latches**. Every later `transact()` throws `FAILED` too,
-  **including read-only ones** (every read runs inside a transaction), until you
-  `close()` and open again. `close()` also closes the sync access handle, so the
-  next `open()` needs a new one;
+- the database **latches**. Every later `transact()` that writes, and `compact()`,
+  throws `FAILED` with the same `cause`, until you `close()` and open again.
+  `close()` also closes the sync access handle, so the next `open()` needs a new
+  one;
+- **reads go on**, through `transact()` and through every lens, and give what was
+  committed before the failure. So a read that works does not mean that a write
+  would: look at the write;
 - after the reopen, everything committed before the failure is there and can be
   read. `onRecovery` reports something only if cutting the log back failed as
   well and left a torn record at its end.
@@ -518,9 +521,9 @@ try {
   if (error instanceof LibreDbError && error.code === "FAILED") {
     const cause = error.cause as { name?: string; code?: unknown } | undefined;
     if (cause?.name === "QuotaExceededError" || cause?.code === "INCOMPLETE_WRITE") {
-      // Out of quota (in Firefox perhaps a disk that is full or fails). This
-      // instance is done: close() it, create a new sync access handle and open
-      // again. Reads work then; writes keep failing until the origin has room.
+      // Out of quota (in Firefox perhaps a disk that is full or fails). Reads go
+      // on, so the application can keep showing its data. To write again, make
+      // room, close() this instance, create a new sync access handle and open.
     }
   }
 }
