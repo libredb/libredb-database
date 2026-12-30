@@ -17,7 +17,9 @@
   
   Writing still needs a new open. A transaction that writes is refused when it would commit and changes nothing, and `compact()` is refused before it writes anything. Both throw `FAILED` with the `cause` of the first failure, so a full disk, for example, can be seen on every later one.
   
-  A program that took a successful read for a sign that writes work again has to look at the write now.
+  A program that took a successful read for a sign that writes work again has to look at the write now. So has a loop that reads a job, does it and then marks it as done: when the mark cannot be written it does the same job again and again, where 0.4.0 stopped at the read.
+  
+  Before you close the database to write again, make room on the disk: while it is full `open()` can throw. The texts of `FAILED` are new, and say `reads go on, close and reopen to write` in place of `close and reopen to recover`. The code is the same.
   
   If the file may be damaged as well, the open database is the way to the data: `docs/RELIABILITY.md` has a few lines that copy everything into a new file on another disk.
 

@@ -123,8 +123,10 @@ The failure modes *outside* the clean-crash model are handled explicitly rather 
 ## Getting the data out of a database that cannot write
 
 A database that refuses every write with `FAILED` still has all that was acknowledged. When its file
-is whole, closing and reopening it is enough. When the file may be damaged, or its disk is failing,
-copy everything into a new file on another disk first, from the program that has it open:
+is whole and its disk has room again, closing and reopening it is enough. While the disk is full
+`open()` can throw, because it writes a lock; `open({ path, fs: readonlyFileSystem() })` still reads
+the file then. When the file may be damaged, or its disk is failing, copy everything into a new file on
+another disk first, from the program that has it open:
 
 ```ts
 import { open } from "@libredb/libredb";
