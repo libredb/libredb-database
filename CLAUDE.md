@@ -74,6 +74,8 @@ by commit messages.
   DST harness (`src/sim/`), or internal refactors with no API change. Only `dist/` is published
   (`files: ["dist"]`), so everything else is repo-only. Most PRs fall here — that is expected, not an
   omission, so do not add an empty changeset just to have one.
+- **Before a release:** 5,000 seeds for each suite of the simulation, on the commit that is released.
+  [`docs/RELIABILITY.md`](./docs/RELIABILITY.md), "Running it", has the commands.
 - **Releasing** (maintainer): `bun run changeset:version` consumes the pending changesets — it bumps
   `package.json`, writes `CHANGELOG.md`, and runs `sync-version` to update the `version` constant in
   `core.ts` (package.json is the single source of truth; a test backstops the sync). Commit that, then

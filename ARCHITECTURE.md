@@ -817,9 +817,9 @@ section is honest about three different things, because they are not the same:
   (which would reopen a locked decision).
 
 A note on sourcing: 10.1 and 10.2 are the locked "honest deferrals" recorded in
-[`DESIGN.md`](./docs/DESIGN.md). 10.3's hardening checklist is the open "production arc"
-from that same document; the scaling discussion is architectural reasoning about
-what reopening each decision would entail, not a committed roadmap.
+[`DESIGN.md`](./docs/DESIGN.md). 10.3's hardening checklist is part of the "production arc"
+in that same document, which also names what 1.0.0 has to meet; the scaling discussion is
+architectural reasoning about what reopening each decision would entail, not a committed roadmap.
 
 ### 10.1 Current limits (the cost of the design today)
 
