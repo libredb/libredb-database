@@ -1,5 +1,28 @@
 # @libredb/libredb
 
+## 0.5.0
+
+### Minor Changes
+
+- 7c3049c: Five small corrections. Two can stop a program or a script that ran before: `createIndex(field, { unique: 1 })` from JavaScript throws, also when the index is there already, so pass `true`; and `libredb export` prints `export 4 keys` to stderr, so a script that reads it from stdout finds nothing there.
+  
+  - The `NOT_UNIQUE` error of a unique index shows at most the first 100 characters of the value. It carried the whole one, so a text of a million characters made a message of that length.
+  - `createIndex(field, { unique })` refuses a `unique` that is no boolean with `INVALID_ARGUMENT`. From JavaScript a `1` was stored as it was, and `{ unique: true }` was then refused as if the index were not unique. An index that was created with a `1` stays a unique one. The call for it is `{ unique: true }` now, and the old call throws.
+  - `libredb export` prints its confirmation, `export 4 keys`, to stderr. So `libredb export app.libredb /dev/stdout | jq .` works, and so does `>`, where the confirmation was written over the JSON.
+  - `libredb doctor` says of a file of 0 bytes that it may be a new database that nothing was written to, and not only that it may have lost its data.
+  - When the disk does not give a file back, `libredb doctor` now says not to stop a running application, because it may still have the data.
+  
+  The texts of `STALE_INDEX`, and of the refusal when an index is there with the other `unique`, are shorter. Their codes are the same.
+- 252d424: Reads go on after a write that failed on the disk. When a commit could not be written, because the disk or the browser's quota was full, or when the last step of `db.compact()` failed, every later `transact()` threw `FAILED` until the database was closed and opened again, a mere read included. Now `transact()` with a body that only reads returns, and so does every read of `kv`, `doc` and `table`. They give exactly what was committed before, without the write that failed.
+  
+  Writing still needs a new open. A transaction that writes is refused when it would commit and changes nothing, and `compact()` is refused before it writes anything. Both throw `FAILED` with the `cause` of the first failure, so a full disk, for example, can be seen on every later one.
+  
+  A program that took a successful read for a sign that writes work again has to look at the write now. So has a loop that reads a job, does it and then marks it as done: when the mark cannot be written it does the same job again and again, where 0.4.0 stopped at the read.
+  
+  Before you close the database to write again, make room on the disk: while it is full `open()` can throw. The texts of `FAILED` are new, and say `reads go on, close and reopen to write` in place of `close and reopen to recover`. The code is the same.
+  
+  If the file may be damaged as well, the open database is the way to the data: `docs/RELIABILITY.md` has a few lines that copy everything into a new file on another disk.
+
 ## 0.4.0
 
 ### Minor Changes
