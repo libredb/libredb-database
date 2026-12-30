@@ -1053,6 +1053,95 @@ test.each(HALF_WAY)("a write that ends half way gives no wrong answer: %s", (_, 
   expect(wrong).toEqual([]);
 });
 
+// --- 12a3. a commit that the disk refuses, and the open database that goes on ---
+
+/** What the indexes were before: known to agree, not compared yet, or left behind by kv. */
+const KNOWN = ["trusted", "not compared", "stale"] as const;
+const NOT_COMMITTED: [what: string, states: readonly (typeof KNOWN)[number][], act: (store: Store) => void][] = [
+  ...HALF_WAY.map(([what, , act]): (typeof NOT_COMMITTED)[number] => [what, KNOWN, act]),
+  ["dropIndex, unique", KNOWN, (s) => doc(s, "c").dropIndex("n")],
+  ["createIndex, unique", KNOWN, (s) => doc(s, "c").createIndex("tag", { unique: true })],
+  // Of an index that is right it writes nothing, so there is nothing to refuse.
+  ["createIndex, which builds it again", ["stale"], (s) => doc(s, "c").createIndex("email")],
+];
+
+describe.each(NOT_COMMITTED)("a write that the disk refuses gives no wrong answer: %s", (_, states, act) => {
+  test.each(states)("indexes %s", (known) => {
+    for (const fault of ["append", "fsync"] as const) {
+      const fs = new SimFS(1);
+      const db = open({ path: "db", fs });
+      const c = doc(db, "c");
+      for (const [id, email] of Object.entries({ 1: "a", 2: "a", 3: "b" })) {
+        c.put(id, { email, n: Number(id), tag: `t${id}` });
+      }
+      c.createIndex("email");
+      c.createIndex("n", { unique: true });
+      const lookups: [Parameters<DocCollection["find"]>[0], string[]][] = [
+        [{ email: "a" }, ["1", "2"]],
+        [{ email: "b" }, ["3"]],
+        [{ email: "new" }, []],
+        [{ n: 1 }, ["1"]],
+        [{ n: 9 }, []],
+        [{ n: 11 }, []],
+        [{ tag: "t1" }, ["1"]],
+      ];
+      if (known === "trusted") for (const [predicate, found] of lookups) expect(ids(c, predicate)).toEqual(found);
+      if (known === "stale") {
+        kv(db).set("c:4", '{"email":"a","n":4,"tag":"t4"}');
+        lookups[0]?.[1].push("4");
+      }
+      const [held, kept] = [c.all().toArray(), entries(db)];
+
+      /** Whatever is asked, the answer is that of the acknowledged documents, or STALE_INDEX where kv is to blame. */
+      const ask = (from: DocCollection, when: string): void => {
+        expect(from.all().toArray(), when).toEqual(held);
+        expect(entries(db), when).toEqual(kept);
+        expect(
+          catalog(db)
+            .get("c")
+            ?.indexes?.map(({ field }) => field),
+        ).toEqual(["email", "n"]);
+        for (const [predicate, found] of lookups) {
+          const what = `${fault}, ${when}: ${JSON.stringify(predicate)}`;
+          if (known === "stale" && !("tag" in predicate)) {
+            expect(
+              refusal(() => ids(from, predicate)),
+              what,
+            ).toStartWith("STALE_INDEX: ");
+          } else expect(ids(from, predicate), what).toEqual(found);
+        }
+      };
+
+      if (fault === "append") fs.armAppendError();
+      else fs.armFsyncError();
+      // A unique index that is stale refuses a put before there is anything to commit.
+      const refused = (write: () => void): void =>
+        expect(refusal(write)).toMatch(known === "stale" ? /^(FAILED|STALE_INDEX): / : /^FAILED: /);
+      refused(() => act(db)); // the write that finds the disk full
+      expect(refusal(() => kv(db).set("other", "x"))).toStartWith("FAILED: ");
+      ask(c, "after it");
+      refused(() => act(db)); // the same one on the latched database
+      ask(c, "after the second");
+      // In a transaction of the caller, whose lookups see its own writes and are of no worth outside.
+      refused(() =>
+        db.transact((tx) => {
+          const inside: Store = { transact: (run) => run(tx), within: db };
+          act(inside);
+          for (const [predicate] of lookups) {
+            try {
+              ids(doc(inside, "c"), predicate);
+            } catch (error) {
+              expect((error as LibreDbError).code).toBe("STALE_INDEX");
+            }
+          }
+        }),
+      );
+      ask(c, "after a transaction");
+      ask(doc(db, "c"), "through a new handle");
+    }
+  });
+});
+
 // --- 12b. within ---
 
 describe("a lens over a transaction", () => {

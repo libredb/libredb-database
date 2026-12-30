@@ -33,7 +33,7 @@ export const version = "0.4.0";
  *   - NESTED_TRANSACTION   transact() or compact() called inside a transaction body
  *   - ASYNC_TRANSACTION    the transaction body returned a Promise/thenable, or wrote after its transaction committed
  *   - CLOSE_IN_TRANSACTION close() called inside a transaction body
- *   - FAILED               a commit or compaction hit an IO error; reopen to recover
+ *   - FAILED               a commit or compaction hit an IO error; reads go on, reopen to write
  *   - NOT_A_DATABASE       the file at `path` is not a LibreDB database
  *   - UNSUPPORTED_VERSION  the file was written by a newer format version
  *   - CORRUPT_WAL          mid-log corruption; refusing to destroy data
@@ -175,11 +175,14 @@ export interface Database {
    * transaction at runtime with {@link ErrorCode} ASYNC_TRANSACTION.
    *
    * If a commit fails to reach the disk (the append or fsync throws), the
-   * database LATCHES into a failed state: every later transact() throws with
-   * code FAILED until the database is closed and reopened. Continuing to
-   * append after a torn write could let recovery silently discard later,
-   * acknowledged commits — refusing further writes is what keeps "a returned
-   * transact() is durable" true.
+   * database LATCHES into a failed state: until it is closed and reopened, every
+   * later transact() that wrote something throws that same error, with code FAILED,
+   * when it would commit, and applies nothing. Continuing to append after a torn
+   * write could let recovery silently discard later, acknowledged commits:
+   * refusing further writes is what keeps "a returned transact() is durable" true.
+   * One that only reads goes on as before and sees exactly the acknowledged state,
+   * which is whole in memory: should the file be damaged as well, this is the way
+   * to get the data out.
    */
   transact<T>(run: (tx: Transaction) => T & (T extends PromiseLike<unknown> ? never : unknown)): T;
   /**
@@ -192,7 +195,8 @@ export interface Database {
    * A crash leaves the old log or the new one, each complete. Failing to write
    * the new log (a full disk) surfaces the filesystem's own error, and the
    * database goes on with the old one; failing to put it in the old one's place
-   * latches with code FAILED, as a failed commit does. A value of 2 GiB or more,
+   * latches with code FAILED, as a failed commit does, and on a latched database
+   * it throws that error before it writes anything. A value of 2 GiB or more,
    * which only a file system of the caller's own can have written, is refused with
    * code INVALID_ARGUMENT and the database goes on: delete its key first. A no-op
    * for an in-memory database, which has no log. Throws if called from inside a
@@ -1094,15 +1098,17 @@ export const open: Open = (options) => {
   }
 
   let closed = false;
-  // Latched on the first commit that fails to reach the disk. It is taken back
+  // The error of the first commit that failed to reach the disk, which latches the
+  // database; every later write is refused with it. The commit is taken back
   // off the log, but on a disk that has just failed that can fail as well and
   // leave a torn record at the tail; appending MORE records after it would let
   // the next recovery truncate them away even though their transact() returned
   // success. Refusing all further writes until reopen (which cuts that one off)
   // is what keeps an acknowledged commit durable. Compaction latches for the
   // same reason when the new log fails to take the old one's place: the next
-  // commit could go to the one the path does not name.
-  let failed = false;
+  // commit could go to the one the path does not name. Reads need no disk, and
+  // `committed` holds what was acknowledged and nothing else, so they go on.
+  let failed: LibreDbError | undefined;
   // Guards against re-entrancy. The API is synchronous and single-threaded, so
   // a transaction body runs to completion before the next one begins — making
   // the schedule serial (hence serializable) by construction. The only way to
@@ -1112,12 +1118,9 @@ export const open: Open = (options) => {
   // this guard the serializable guarantee is a fact, not an assumption.
   let inTransaction = false;
 
-  /** Refuse to start on a database that is closed, latched or in a transaction. */
+  /** Refuse to start on a database that is closed or in a transaction. */
   const assertReady = (): void => {
     if (closed) throw new LibreDbError("CLOSED", "database is closed");
-    if (failed) {
-      throw new LibreDbError("FAILED", "a previous write failed to reach the disk; close and reopen to recover");
-    }
     if (inTransaction) {
       throw new LibreDbError("NESTED_TRANSACTION", "nested transactions are not supported");
     }
@@ -1131,13 +1134,13 @@ export const open: Open = (options) => {
     try {
       step();
     } catch (error) {
-      failed = true;
-      throw new LibreDbError(
+      failed = new LibreDbError(
         "FAILED",
         `${what} failed to reach the disk (${error instanceof Error ? error.message : String(error)}); ` +
-          `close and reopen to recover`,
+          `reads go on, close and reopen to write`,
         { cause: error },
       );
+      throw failed;
     }
   };
 
@@ -1172,7 +1175,10 @@ export const open: Open = (options) => {
         // back to where it was, memory keeps the prior state, and the database
         // latches (see `failed`). Failing to make the record (it is too long, or
         // there is no memory for it) only aborts: the disk had no part in it.
+        // On a latched database a write is refused here and not in tx.set(), where
+        // the body could catch the error and return as if it had written.
         if (log !== null && journal.length > 0) {
+          if (failed) throw failed;
           const record = log.encode(journal);
           persist("commit", () => log.append(record));
         }
@@ -1191,6 +1197,7 @@ export const open: Open = (options) => {
     },
     compact() {
       assertReady();
+      if (failed) throw failed;
       if (log === null) return; // in memory: there is no log to shrink
       const fresh = log.rewrite(committed.flat());
       persist("compaction", () => log.replaceWith(fresh));

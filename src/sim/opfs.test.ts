@@ -118,6 +118,14 @@ const isFault = (error: unknown): boolean =>
       String(e).includes("injected fault") ||
       (e instanceof LibreDbError && ["INCOMPLETE_READ", "INCOMPLETE_WRITE"].includes(e.code)),
   );
+const faultOf = (step: () => void): unknown => {
+  try {
+    step();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+};
 const isLatched = (error: unknown): boolean => error instanceof LibreDbError && error.code === "FAILED";
 
 /** How a compaction with failing calls ended, and what came of the commit after
@@ -167,6 +175,9 @@ function compactWithFaults(
   do fault = faultIn(() => db.compact());
   while (--tries > 0 && fault !== undefined && !isLatched(fault));
   const latched = isLatched(fault);
+  // However it ended, and before anything is opened again: the open database has all that it had.
+  expect(mapEqual(dump(db), from.holds)).toBe(true);
+  if (latched) expect(faultOf(() => runWorkload(db, NEXT_COMMIT))).toBe(fault);
 
   handle.tears = "at the end"; // now for a commit, of which the kernel takes that for granted
   handle.cutPowerAfter(cutAfter);
@@ -286,6 +297,11 @@ function anyOrder(seed: number, quiet: boolean, seen: Encounters): void {
     try {
       goOn();
     } catch (error) {
+      // Until it is closed or the process is gone with the power, a latched database answers with what was acknowledged.
+      if (isLatched(error)) {
+        expect(mapEqual(dump(db as Database), state)).toBe(true);
+        expect(faultOf(() => (db as Database).compact())).toBe(error);
+      }
       if (String(error).includes("power")) {
         seen.power++;
         handle.crash();

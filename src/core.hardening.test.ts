@@ -9,7 +9,7 @@
  *   - mid-log corruption refuses to open instead of silently truncating
  *   - an async transact() body is rejected before it can half-commit
  *   - a write to a transaction that has committed is refused
- *   - a failed append/fsync latches the database (fsyncgate)
+ *   - a failed append/fsync latches the database (fsyncgate): reads go on, writes do not
  *   - keys and values are copied at the API boundary (no aliasing)
  *   - getRange snapshots, so delete-while-scanning visits every entry
  *   - close() during a transaction is a named error, not a raw EBADF
@@ -55,6 +55,8 @@ const errorFrom = (thunk: () => unknown): LibreDbError => {
 
 interface FaultFile {
   data: number[];
+  /** How many calls reached the file, whatever became of them. */
+  calls: number;
   /** When set, the next append persists only this many bytes, then throws. */
   failAppendAfter: number | undefined;
   /** When true, the next fsync throws (the bytes stay in `data`). */
@@ -68,6 +70,7 @@ interface FaultFile {
 function faultFs(): { fs: FileSystem; file: FaultFile } {
   const file: FaultFile = {
     data: [],
+    calls: 0,
     failAppendAfter: undefined,
     failNextFsync: undefined,
     failTruncate: undefined,
@@ -76,8 +79,12 @@ function faultFs(): { fs: FileSystem; file: FaultFile } {
   const fs: FileSystem = {
     open(): WalFile {
       return {
-        size: () => file.data.length,
+        size() {
+          file.calls++;
+          return file.data.length;
+        },
         read(offset, length) {
+          file.calls++;
           let end = Math.min(offset + length, file.data.length);
           if (file.shortReadBy !== undefined) {
             end -= file.shortReadBy;
@@ -86,6 +93,7 @@ function faultFs(): { fs: FileSystem; file: FaultFile } {
           return Uint8Array.from(file.data.slice(offset, end));
         },
         append(b) {
+          file.calls++;
           if (file.failAppendAfter !== undefined) {
             const kept = file.failAppendAfter;
             file.failAppendAfter = undefined;
@@ -95,16 +103,24 @@ function faultFs(): { fs: FileSystem; file: FaultFile } {
           for (const byte of b) file.data.push(byte);
         },
         fsync() {
+          file.calls++;
           if (file.failNextFsync === true) {
             file.failNextFsync = undefined;
             throw new Error("injected: EIO on fsync");
           }
         },
         truncate(length) {
+          file.calls++;
           if (file.failTruncate === true) throw new Error("injected: EIO on truncate");
           file.data.length = length;
         },
-        close() {},
+        close() {
+          file.calls++;
+        },
+        rewrite() {
+          file.calls++;
+          throw new Error("no test here has a rewrite");
+        },
       };
     },
   };
@@ -660,9 +676,9 @@ test("a partially-written append latches the database; the torn tail cannot pois
 
   // The database is latched: it refuses commit C outright instead of appending
   // it after the torn bytes (where the next recovery would destroy it).
-  expect(errorFrom(() => db.transact((tx) => tx.set(bytes(3), bytes(30)))).code).toBe("FAILED");
-  // Reads-in-memory are also refused: the instance is done until reopen.
-  expect(errorFrom(() => db.transact((tx) => tx.get(bytes(1)))).code).toBe("FAILED");
+  expect(errorFrom(() => db.transact((tx) => tx.set(bytes(3), bytes(30))))).toBe(commitError);
+  // What was acknowledged is whole in memory, and can be read.
+  expect(db.transact((tx) => [1, 2, 3].map((n) => tx.get(bytes(n))))).toEqual([bytes(10), undefined, undefined]);
   db.close();
 
   // Reopen repairs the tail: commit A survives, B and C never happened.
@@ -672,7 +688,7 @@ test("a partially-written append latches the database; the torn tail cannot pois
   reopened.close();
 });
 
-test("after a failed fsync the database refuses further work until reopened", () => {
+test("after a failed fsync the database refuses further writes until reopened", () => {
   const { fs, file } = faultFs();
   const db = open({ path: "wal", fs });
   db.transact((tx) => tx.set(bytes(1), bytes(10)));
@@ -714,8 +730,114 @@ test("a failed commit that cannot be taken back either is reported with the erro
   const commitError = errorFrom(() => db.transact((tx) => tx.set(bytes(2), bytes(20))));
   expect(commitError.code).toBe("FAILED");
   expect((commitError.cause as Error).message).toMatch(/EIO on fsync/);
-  expect(errorFrom(() => db.transact((tx) => tx.get(bytes(1)))).code).toBe("FAILED");
+  expect(db.transact((tx) => [tx.get(bytes(1)), tx.get(bytes(2))])).toEqual([bytes(10), undefined]);
 });
+
+/** The ways a commit can fail, by what the file does. */
+const COMMIT_FAULTS: readonly [string, RegExp, Partial<FaultFile>][] = [
+  ["an append that wrote nothing", /ENOSPC/, { failAppendAfter: 0 }],
+  ["an append that stopped half way", /ENOSPC/, { failAppendAfter: 5 }],
+  ["an fsync", /EIO on fsync/, { failNextFsync: true }],
+  ["an append that cannot be taken back", /ENOSPC/, { failAppendAfter: 5, failTruncate: true }],
+  ["an fsync that cannot be taken back", /EIO on fsync/, { failNextFsync: true, failTruncate: true }],
+];
+
+for (const [name, reason, fault] of COMMIT_FAULTS) {
+  test(`after ${name} reads give the acknowledged state, and nothing reaches the file until close()`, () => {
+    const { fs, file } = faultFs();
+    const db = open({ path: "wal", fs });
+    db.transact((tx) => {
+      for (const n of [1, 2, 3]) tx.set(bytes(n), bytes(n * 10));
+    });
+    db.transact((tx) => tx.delete(bytes(3)));
+    const acknowledged = [
+      { key: bytes(1), value: bytes(10) },
+      { key: bytes(2), value: bytes(20) },
+    ];
+    const everything = (tx: Transaction) => [...tx.getRange(bytes(0), bytes(255))];
+
+    Object.assign(file, fault);
+    const first = errorFrom(() =>
+      db.transact((tx) => {
+        tx.set(bytes(1), bytes(99)); // over a value,
+        tx.delete(bytes(2)); // over a key,
+        tx.set(bytes(4), bytes(40)); // and one that is new
+      }),
+    );
+    expect(first.code).toBe("FAILED");
+    expect((first.cause as Error).message).toMatch(reason);
+
+    const { calls } = file;
+    const onDisk = [...file.data];
+    /** Refused with the first error itself, so with its cause, and without a trace. */
+    const refused = (act: () => unknown): void => {
+      expect(errorFrom(act)).toBe(first);
+      expect(db.transact(everything)).toEqual(acknowledged);
+    };
+    expect(db.transact(everything)).toEqual(acknowledged);
+    expect(db.transact((tx) => [1, 2, 3, 4].map((n) => tx.get(bytes(n))))).toEqual([
+      bytes(10),
+      bytes(20),
+      undefined,
+      undefined,
+    ]);
+    refused(() => db.transact((tx) => tx.set(bytes(5), bytes(50))));
+    refused(() => db.transact((tx) => tx.delete(bytes(1))));
+    refused(() => db.compact());
+
+    // The refusal comes where the body cannot catch it and go on as if it had written.
+    let ended = false;
+    refused(() =>
+      db.transact((tx) => {
+        try {
+          tx.set(bytes(1), bytes(11));
+          tx.delete(bytes(2));
+        } catch {
+          // nothing to catch
+        }
+        expect(everything(tx)).toEqual([{ key: bytes(1), value: bytes(11) }]); // it reads its own writes, as ever
+        ended = true;
+        return "written";
+      }),
+    );
+    expect(ended).toBe(true);
+
+    // The other refusals are what they were, and none of them ends the reading.
+    const own = new Error("the body's own");
+    const throws = (): never =>
+      db.transact((tx) => {
+        tx.set(bytes(1), bytes(11));
+        throw own;
+      });
+    expect(throws).toThrow(own);
+    expect(errorFrom(() => db.transact(() => db.transact(everything))).code).toBe("NESTED_TRANSACTION");
+    expect(errorFrom(() => db.transact((() => Promise.resolve()) as () => unknown as () => void)).code).toBe(
+      "ASYNC_TRANSACTION",
+    );
+    expect(db.transact(everything)).toEqual(acknowledged);
+    expect(file.calls).toBe(calls);
+    expect(file.data).toEqual(onDisk);
+
+    file.failTruncate = undefined; // the disk is well again
+    db.close();
+    expect(errorFrom(() => db.transact(everything)).code).toBe("CLOSED");
+    expect(errorFrom(() => db.compact()).code).toBe("CLOSED");
+    const reopened = open({ path: "wal", fs });
+    // What no reopen can see: a record that neither the fsync nor the truncate got off the log reads back whole.
+    const back = fault.failNextFsync === true && fault.failTruncate === true;
+    expect(reopened.transact(everything)).toEqual(
+      back
+        ? [
+            { key: bytes(1), value: bytes(99) },
+            { key: bytes(4), value: bytes(40) },
+          ]
+        : acknowledged,
+    );
+    reopened.transact((tx) => tx.set(bytes(5), bytes(50)));
+    reopened.close();
+    expect(open({ path: "wal", fs }).transact((tx) => tx.get(bytes(5)))).toEqual(bytes(50));
+  });
+}
 
 // --- a commit whose record cannot be made never gets near the disk ---
 

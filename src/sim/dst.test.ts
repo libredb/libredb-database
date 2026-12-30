@@ -20,7 +20,7 @@
  */
 import { expect, test } from "bun:test";
 
-import { open } from "../core.ts";
+import { type Database, open } from "../core.ts";
 import { SimFS } from "./simfs.ts";
 import {
   committedPrefixStates,
@@ -44,6 +44,11 @@ const WAL = "wal";
 
 const SEED_BASE = Number(process.env.LIBREDB_DST_BASE ?? 0) || 0;
 const SEED_COUNT = Number(process.env.LIBREDB_DST_SEEDS ?? 50) || 50;
+/** The limit of every test here that runs SEED_COUNT seeds: a floor, and more for
+ * each seed of a soak. Bun fails a synchronous test like these after its limit and
+ * does not end it, so the limit stops no hang and has to stand far above what a slow
+ * runner needs: a test fails on a broken invariant, never on the clock. */
+const LIMIT = Math.max(60_000, SEED_COUNT * 30);
 
 test(
   `the crash/recovery invariant holds across ${SEED_COUNT} seeds`,
@@ -57,11 +62,7 @@ test(
       expect(isCommittedPrefix(result.recovered, states)).toBe(true);
     }
   },
-  // The limit of every test here that runs SEED_COUNT seeds: a floor, and more for
-  // each seed of a soak. Bun fails a synchronous test like these after its limit and
-  // does not end it, so the limit stops no hang and has to stand far above what a slow
-  // runner needs: a test fails on a broken invariant, never on the clock.
-  Math.max(60_000, SEED_COUNT * 30),
+  LIMIT,
 );
 
 test("runSeed is deterministic: the same seed yields the same recovery", () => {
@@ -195,70 +196,109 @@ function applySteps(model: Map<string, string>, steps: readonly WorkloadStep[]):
   }
 }
 
-test("a partial-append fault latches the database and never destroys acknowledged commits", () => {
-  for (let seed = 0; seed < 10; seed++) {
-    const fs = new SimFS(seed);
-    const db = open({ path: WAL, fs });
-    const steps = generateWorkload(seed, { steps: 30, abortRate: 0 });
-    runWorkload(db, steps);
-    const expected = modelAfter(steps);
+/** What a fault leaves of the open database: exactly the acknowledged state, for as long as it is open, and no way to
+ * write. The keys that are refused begin like those of a workload, or {@link dump} would not see them. */
+function expectLatched(db: Database, acknowledged: Map<string, string>, failed: unknown, seed: number): void {
+  expect(mapEqual(dump(db), acknowledged), `seed ${seed}, after the fault`).toBe(true);
+  // Error-then-continue: the database refuses further writes (the latch). Appending after torn bytes would poison
+  // every later commit.
+  const refused = [() => commit(db, "k-later"), () => db.compact()].map(errorOf);
+  expect(
+    refused.every((error) => error === failed),
+    `seed ${seed}: ${refused.join()}`,
+  ).toBe(true);
+  expect(mapEqual(dump(db), acknowledged), `seed ${seed}, after what was refused`).toBe(true);
+}
 
-    // The next commit's append persists only a torn prefix, then throws.
-    fs.armAppendError();
-    expect(() => db.transact((tx) => tx.set(utf8.encode("doomed"), utf8.encode("x")))).toThrow(/ENOSPC/);
-    // Error-then-continue: the database refuses further work (the latch) —
-    // appending after the torn bytes would poison every later commit.
-    expect(() => db.transact((tx) => tx.set(utf8.encode("later"), utf8.encode("y")))).toThrow(/reopen/);
+const commit = (db: Database, key: string): void => db.transact((tx) => tx.set(utf8.encode(key), utf8.encode("x")));
 
-    // Crash, reopen: every acknowledged commit survives; the doomed one never
-    // appears (its record is torn by construction).
-    fs.crash();
-    const recovered = dump(open({ path: WAL, fs }));
-    expect(mapEqual(recovered, expected)).toBe(true);
+const errorOf = (act: () => void): unknown => {
+  try {
+    act();
+  } catch (error) {
+    return error;
   }
-});
+  throw new Error("nothing was refused");
+};
 
-test("a failed fsync latches the database, and the commit it failed is not there afterwards", () => {
-  for (let seed = 0; seed < 10; seed++) {
-    const fs = new SimFS(seed);
-    const db = open({ path: WAL, fs });
-    const steps = generateWorkload(seed, { steps: 30, abortRate: 0 });
-    runWorkload(db, steps);
-    const expected = modelAfter(steps);
+test(
+  `a partial-append fault latches the database and never destroys acknowledged commits (${SEED_COUNT} seeds)`,
+  () => {
+    for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) {
+      const fs = new SimFS(seed);
+      const db = open({ path: WAL, fs });
+      const steps = generateWorkload(seed, { steps: 30, abortRate: 0 });
+      runWorkload(db, steps);
+      const expected = modelAfter(steps);
 
-    fs.armFsyncError();
-    expect(() => db.transact((tx) => tx.set(utf8.encode("doomed"), utf8.encode("x")))).toThrow(/EIO/);
-    expect(() => db.transact((tx) => tx.set(utf8.encode("later"), utf8.encode("y")))).toThrow(/reopen/);
+      // The next commit's append persists only a torn prefix, then throws.
+      fs.armAppendError();
+      const failed = errorOf(() => commit(db, "k-doomed"));
+      expect(String(failed)).toMatch(/ENOSPC/);
+      expectLatched(db, expected, failed, seed);
 
-    // Its whole record was in the file, and the caller was told that it failed:
-    // the database takes it back before it says so. The power may go or not.
-    if (seed % 2 === 0) fs.crash();
-    expect(mapEqual(dump(open({ path: WAL, fs })), expected)).toBe(true);
-  }
-});
+      // Crash, reopen: every acknowledged commit survives; the doomed one never
+      // appears (its record is torn by construction).
+      fs.crash();
+      const recovered = dump(open({ path: WAL, fs }));
+      expect(mapEqual(recovered, expected), `seed ${seed}, recovered`).toBe(true);
+    }
+  },
+  LIMIT,
+);
 
-test("commits made after a failed fsync, by the reopened database, survive a crash", () => {
-  // Fsyncgate: the failed record still reads back whole, so a database that went by what it reads would go on behind
-  // it. No later fsync writes it, and after the crash there would be a hole in front of the acknowledged commits.
-  for (let seed = 0; seed < 25; seed++) {
-    const fs = new SimFS(seed);
-    const before = generateWorkload(seed, { steps: 10, abortRate: 0 });
-    const db = open({ path: WAL, fs });
-    runWorkload(db, before);
-    fs.armFsyncError();
-    expect(() => db.transact((tx) => tx.set(utf8.encode("doomed"), utf8.encode("x")))).toThrow(/EIO/);
-    db.close();
+test(
+  `a failed fsync latches the database, and the commit it failed is not there afterwards (${SEED_COUNT} seeds)`,
+  () => {
+    for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) {
+      const fs = new SimFS(seed);
+      const db = open({ path: WAL, fs });
+      const steps = generateWorkload(seed, { steps: 30, abortRate: 0 });
+      runWorkload(db, steps);
+      const expected = modelAfter(steps);
 
-    const after = generateWorkload(seed + 1000, { steps: 10, abortRate: 0 });
-    runWorkload(open({ path: WAL, fs }), after);
-    fs.crash();
+      fs.armFsyncError();
+      const failed = errorOf(() => commit(db, "k-doomed"));
+      expect(String(failed)).toMatch(/EIO/);
+      expectLatched(db, expected, failed, seed);
 
-    const expected = new Map<string, string>();
-    applySteps(expected, before);
-    applySteps(expected, after);
-    expect(mapEqual(dump(open({ path: WAL, fs })), expected)).toBe(true);
-  }
-});
+      // Its whole record was in the file, and the caller was told that it failed:
+      // the database takes it back before it says so. The power may go or not.
+      if (seed % 2 === 0) fs.crash();
+      expect(mapEqual(dump(open({ path: WAL, fs })), expected), `seed ${seed}, recovered`).toBe(true);
+    }
+  },
+  LIMIT,
+);
+
+test(
+  `commits made after a failed fsync, by the reopened database, survive a crash (${SEED_COUNT} seeds)`,
+  () => {
+    // Fsyncgate: the failed record still reads back whole, so a database that went by what it reads would go on behind
+    // it. No later fsync writes it, and after the crash there would be a hole in front of the acknowledged commits.
+    for (let seed = SEED_BASE; seed < SEED_BASE + SEED_COUNT; seed++) {
+      const fs = new SimFS(seed);
+      const before = generateWorkload(seed, { steps: 10, abortRate: 0 });
+      const db = open({ path: WAL, fs });
+      runWorkload(db, before);
+      fs.armFsyncError();
+      const failed = errorOf(() => commit(db, "k-doomed"));
+      expect(String(failed)).toMatch(/EIO/);
+      expectLatched(db, modelAfter(before), failed, seed);
+      db.close();
+
+      const after = generateWorkload(seed + 1000, { steps: 10, abortRate: 0 });
+      runWorkload(open({ path: WAL, fs }), after);
+      fs.crash();
+
+      const expected = new Map<string, string>();
+      applySteps(expected, before);
+      applySteps(expected, after);
+      expect(mapEqual(dump(open({ path: WAL, fs })), expected), `seed ${seed}, recovered`).toBe(true);
+    }
+  },
+  LIMIT,
+);
 
 test("crash-recover-write cycles preserve every acknowledged commit across generations", () => {
   for (let seed = 100; seed < 105; seed++) {
