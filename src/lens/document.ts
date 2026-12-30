@@ -355,16 +355,17 @@ export function collectionHandle(
     },
     createIndex(field, { unique = false } = {}) {
       assertUserName(field, "index field"); // the same place in a key as a collection's name
+      if (typeof unique !== "boolean") throw new LibreDbError("INVALID_ARGUMENT", "unique is no boolean");
       return run((tx, indexes, entry) => {
         const definition = { field, unique };
-        const others = indexes.filter((index) => index.field !== field);
-        if (others.length < indexes.length) {
-          if (!indexes.some((index) => index.field === field && index.unique === unique)) {
+        const existing = indexes.find((index) => index.field === field);
+        if (existing !== undefined) {
+          // Not compared as they are: up to 0.4.0 the catalog took a 1 for true from JavaScript.
+          if (Boolean(existing.unique) !== unique) {
             const name = JSON.stringify(field);
             throw new LibreDbError(
               "INVALID_ARGUMENT",
-              `the index on ${name} is ${unique ? "not unique: leave out" : "unique: pass"} { unique: true } ` +
-                `to keep it so, or call dropIndex(${name}) first`,
+              `the index on ${name} is there with { unique: ${!unique} }: pass that, or call dropIndex(${name}) first`,
             );
           }
           if (check(store, tx, collection, definition, rows(tx))) return { changed: 0 };
@@ -376,6 +377,7 @@ export function collectionHandle(
           assertUnique(tx, collection, definition, id, doc);
           changed += maintain(tx, collection, field, id, undefined, doc);
         }
+        const others = indexes.filter((index) => index.field !== field);
         writeEntry(tx, collection, { kind: "document", ...entry, indexes: [...others, definition] });
         return { changed };
       });

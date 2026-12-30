@@ -812,14 +812,13 @@ section is honest about three different things, because they are not the same:
 
 - **10.1 Current limits** -- the operational cost of the design as it stands.
 - **10.2 Deliberate omissions** -- features left out on purpose, with the reason.
-- **10.3 The road to production** -- what must still be added, split into
-  *durability hardening* (required, and already tracked) and *scaling features*
-  (which would reopen a locked decision).
+- **10.3 The road to production** -- the *durability hardening* it took, which is
+  done, and the *scaling features* that would reopen a locked decision.
 
 A note on sourcing: 10.1 and 10.2 are the locked "honest deferrals" recorded in
-[`DESIGN.md`](./docs/DESIGN.md). 10.3's hardening checklist is part of the "production arc"
-in that same document, which also names what 1.0.0 has to meet; the scaling discussion is
-architectural reasoning about what reopening each decision would entail, not a committed roadmap.
+[`DESIGN.md`](./docs/DESIGN.md). What 1.0.0 has to meet is the list "Production arc" in
+that same document. The scaling discussion in 10.3 is architectural reasoning about
+what reopening each decision would entail, not a committed roadmap.
 
 ### 10.1 Current limits (the cost of the design today)
 
@@ -891,8 +890,7 @@ every-line-tested discipline, not to be capped at toy status. Getting there spli
 cleanly into two kinds of work.
 
 **Durability hardening (required; does not change the architecture).**
-These close real correctness gaps on the existing design. They are tracked as
-known limitations, not new directions:
+These closed real correctness gaps on the existing design, and all of them are done:
 
 - **Directory fsync on first file creation** -- done. The `node:fs` adapter
   fsyncs the parent directory when it creates the database file, so a power

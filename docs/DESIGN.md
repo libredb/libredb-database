@@ -235,21 +235,30 @@ The real reliability bar (DESIGN principle 4). The first lens shipped on standar
 - **Production arc. (RESOLVED 2026-12-30, #58.)** "Production" means data that somebody would be sorry to lose,
   written by one process, inside the limits that `README.md` names. LibreDB earns the word when every line of this
   list holds:
-  - The file does not grow without a bound: `compact()`, on Node since 0.3.0, in the browser since 0.4.0.
-  - A crash loses nothing that was acknowledged: the simulation in the gate, and 5,000 seeds for each of its suites
-    before every release (`docs/RELIABILITY.md`).
-  - Damage is refused and never misread, and a backup can be checked before it is needed: `libredb doctor <copy>`.
-  - The browsers we name run it: `bun run e2e` in Chromium, Firefox and WebKit.
+  - The file need not grow without a bound: `compact()`, on Node since 0.3.0, in the browser since 0.4.0.
+  - A crash loses nothing that was acknowledged: the simulation in the gate, and before every release 5,000 seeds for
+    each of the five suites that `docs/RELIABILITY.md` lists. After a power cut in the browser that holds only as far
+    as `flush()` reaches the disk.
+  - Damage in front of a later commit is refused and never misread (in a file of 0.1.x only once `compact()` has
+    rewritten it). At the end of the file it cannot be told from a crash: it is cut off and reported (`onRecovery`).
+  - A backup can be checked before it is needed: `libredb doctor <copy>`, and a comparison with the original for a
+    copy that was cut short (`docs/CLI.md`).
+  - The engines of the browsers we name run it: `bun run e2e` in Chromium, Firefox and WebKit. Safari itself is not
+    tested (`docs/BROWSER.md`, section 9).
   - Limits are numbers: "Performance envelope" in `README.md`.
   - The file format is a promise, see below.
   - It is in use: LibreDB Studio can keep its own store in it since 2.8.0.
   - 30 days pass after the release that meets the lines above, without a report of lost or changed data. 0.4.0
     (2026-12-30) meets them.
 
-  **The file format.** Every version reads every file that an earlier release wrote, back to 0.1.0. A version that
-  does not know a format refuses the file and leaves it as it is (`UNSUPPORTED_VERSION`, from 0.2.0 on). A change of
-  the format raises the version in the header and comes with a test that opens the files of all formats before it.
-  There is no way back: a file that a newer version has written need not open in an older one.
+  **The file format** is the header and the records of the log. Every version reads all that an earlier release has
+  committed, back to 0.1.0. After a compaction in the browser was cut short only the OPFS adapter does: Node and the
+  CLI refuse the file until that adapter has opened it once. A version that does not know a format refuses the file and
+  leaves it as it is (`UNSUPPORTED_VERSION`, from 0.2.0 on; 0.1.3 and older cut it to nothing). A change of the format
+  raises the version in the header and comes with a test that opens the files of all formats before it. There is no
+  way back: a file that a newer version has written need not open in an older one. What the lenses keep in the records
+  is not covered by the version: 0.3.1 opens a file of 0.4.0, writes to it and leaves its indexes behind
+  (`STALE_INDEX`).
 
   **Not on the list, because it is the design:** one process writes, the data fits in memory, the API is synchronous,
   there is no server.

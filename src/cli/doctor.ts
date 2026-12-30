@@ -54,6 +54,10 @@ interface Surroundings {
   readonly rewrite: { readonly path: string; readonly size: number } | undefined;
 }
 
+const UNREADABLE =
+  "could not be read to its end, which says nothing about the data; look at the disk and try again, " +
+  "but do not stop a running application, which may still have the data";
+
 /** What a refusal means to whoever has the file. The kernel's own words come behind
  * it, because they say where. */
 const REFUSALS: Partial<Record<ErrorCode, string>> = {
@@ -64,7 +68,7 @@ const REFUSALS: Partial<Record<ErrorCode, string>> = {
   CORRUPT_WAL:
     "damaged; every open refuses it and leaves it as it is, so work on a copy, " +
     "and restore a backup only when no running application still has the data",
-  INCOMPLETE_READ: "could not be read to its end, which says nothing about the data; look at the disk and try again",
+  INCOMPLETE_READ: UNREADABLE,
 };
 
 /** Above every key but one that begins with 64 KiB of 0xff, which no text does. */
@@ -140,6 +144,8 @@ function examine(path: string, fs: FileSystem): Finding {
     return { ...found, refusal: undefined };
   } catch (error) {
     if (error instanceof LibreDbError && error.code in REFUSALS) return { ...found, refusal: error };
+    const { code, message } = error as NodeJS.ErrnoException;
+    if (code === "EIO") throw new Error(`${path} ${UNREADABLE} (${message})`, { cause: error });
     throw error;
   }
 }
@@ -327,8 +333,8 @@ function describe(path: string, file: Settled<Finding>, wrong: boolean, { lock, 
       `${path}  0 bytes`,
       line(
         "integrity",
-        "empty; every open takes it for a new database; if it held data, restore a backup, " +
-          "but only when no running application still has it",
+        "empty: a new database that nothing was written to, or one that was emptied; if it held data, " +
+          "restore a backup, but only when no running application still has it",
       ),
     );
   } else {

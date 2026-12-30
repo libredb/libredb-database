@@ -327,7 +327,8 @@ test("export dumps the kv layer in the shape import consumes, and the round trip
   const dump = `${source}.export.json`;
   const exported = cli("export", source, dump);
   expect(exported.code).toBe(0);
-  expect(exported.out).toEqual(["export 10 keys"]);
+  // On stderr, so that a dump to /dev/stdout is JSON and nothing else.
+  expect([exported.out, exported.err]).toEqual([[], ["export 10 keys"]]);
 
   const dumped = readDump(dump);
   // Raw kv pairs, plus document and table rows as their internal prefixed
@@ -374,7 +375,7 @@ test("a leading U+FEFF is a part of a key and of a value: get, export and import
   expect(cli("get", source, "key", "--raw").out).toEqual(["\ufeffvalue"]);
 
   const dump = `${source}.export.json`;
-  expect(cli("export", source, dump).out).toEqual(["export 2 keys"]);
+  expect(cli("export", source, dump).err).toEqual(["export 2 keys"]);
   expect(readDump(dump)).toEqual(pairs);
   const restored = `${source}.restored`;
   expect(cli("import", restored, dump).code).toBe(0);

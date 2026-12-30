@@ -341,6 +341,24 @@ describe("a unique index", () => {
     expect(entries(db)).toEqual(['c:e:3:"x":1']);
   });
 
+  test("shows no more than the first 100 characters of a value", () => {
+    const { c } = filled({});
+    c.createIndex("e", { unique: true });
+    // The quote is the first character of the text that is cut.
+    for (const [value, shown] of [
+      ["a".repeat(98), `"${"a".repeat(98)}"`],
+      ["a".repeat(99), `"${"a".repeat(99)}...`],
+      ["a".repeat(1_000_000), `"${"a".repeat(99)}...`],
+      [`${"a".repeat(97)}\u{1f600}\u{1f600}`, `"${"a".repeat(97)}\u{1f600}...`],
+      ["\u2028".repeat(200), `"${"\u2028".repeat(99)}...`],
+    ] as const) {
+      c.put("1", { e: value });
+      expect(refusal(() => c.put("2", { e: value }))).toBe(
+        `NOT_UNIQUE: libredb: "e" is unique in "c": "2" cannot have ${shown}, which "1" has`,
+      );
+    }
+  });
+
   test("lets the same document be written again, and gives a value free", () => {
     const { db, c } = filled({ 1: { e: "x" } });
     c.createIndex("e", { unique: true });
@@ -392,8 +410,7 @@ describe("createIndex again", () => {
     const isUnique = (): boolean | undefined => catalog(db).get("c")?.indexes?.[0]?.unique;
     c.createIndex("e", { unique: true });
     expect(refusal(() => c.createIndex("e"))).toBe(
-      'INVALID_ARGUMENT: libredb: the index on "e" is unique: pass { unique: true } to keep it so, ' +
-        'or call dropIndex("e") first',
+      'INVALID_ARGUMENT: libredb: the index on "e" is there with { unique: true }: pass that, or call dropIndex("e") first',
     );
     follow(c, 'createIndex("e", { unique: true })');
     expect(isUnique()).toBe(true);
@@ -401,14 +418,54 @@ describe("createIndex again", () => {
     c.createIndex("e");
     expect(isUnique()).toBe(false);
     expect(refusal(() => c.createIndex("e", { unique: true }))).toBe(
-      'INVALID_ARGUMENT: libredb: the index on "e" is not unique: leave out { unique: true } to keep it so, ' +
-        'or call dropIndex("e") first',
+      'INVALID_ARGUMENT: libredb: the index on "e" is there with { unique: false }: pass that, or call dropIndex("e") first',
     );
     follow(c, 'createIndex("e")');
     expect(isUnique()).toBe(false);
     follow(c, 'dropIndex("e")');
     c.createIndex("e", { unique: true });
     expect(isUnique()).toBe(true);
+  });
+
+  test("a `unique` that is no boolean is refused, and nothing is written", () => {
+    const { db, c } = filled({ 1: { id: "1", v: "x" } });
+    const t = table(db, "t", { primaryKey: "id", columns: { id: "string", v: "string" } });
+    const before = kv(db).prefix("\x00").toArray();
+    for (const unique of [1, 0, "true", null, {}] as unknown as boolean[]) {
+      for (const from of [c, t]) {
+        expect(refusal(() => from.createIndex("v", { unique }))).toBe(
+          "INVALID_ARGUMENT: libredb: unique is no boolean",
+        );
+      }
+    }
+    expect(kv(db).prefix("\x00").toArray()).toEqual(before);
+    for (const from of [c, t]) from.createIndex("v", { unique: undefined } as object);
+    expect(["c", "t"].map((name) => catalog(db).get(name)?.indexes)).toEqual([
+      [{ field: "v", unique: false }],
+      [{ field: "v", unique: false }],
+    ]);
+  });
+
+  test("an index that 0.4.0 wrote down with a 1 for true is a unique one", () => {
+    const { db, c } = filled({ 1: { v: "x" } });
+    c.createIndex("v", { unique: true });
+    const key = "\x00libredb:catalog:c";
+    const written = kv(db).get(key) as string;
+    kv(db).set(key, written.replace('"unique":true', '"unique":1'));
+    expect(kv(db).get(key)).not.toBe(written);
+
+    expect(c.createIndex("v", { unique: true })).toEqual({ changed: 0 });
+    expect(refusal(() => c.createIndex("v"))).toStartWith(
+      'INVALID_ARGUMENT: libredb: the index on "v" is there with { unique: true }: pass that',
+    );
+    expect(refusal(() => c.put("2", { v: "x" }))).toStartWith("NOT_UNIQUE");
+
+    kv(db).set("c:3", '{"v":"y"}'); // past the index, which createIndex() then builds again
+    const stale = refusal(() => c.find({ v: "y" }).toArray());
+    expect(stale).toContain('createIndex("v", { unique: true }) builds it again');
+    expect(c.createIndex("v", { unique: true })).toEqual({ changed: 3 });
+    expect(ids(c, { v: "y" })).toEqual(["3"]);
+    expect(kv(db).get(key)).toBe(written);
   });
 
   test("a field that the key layout cannot hold is refused", () => {
@@ -444,8 +501,8 @@ test("dropIndex removes the definition and the entries of that index alone", () 
 // --- 9. somebody else wrote ---
 
 const STALE =
-  'STALE_INDEX: libredb: the index on "v" of "c" does not agree with its documents: something that does not maintain ' +
-  "it has written to them (kv, transact(), the CLI, an older version), or a new column took over the path; createIndex(";
+  'STALE_INDEX: libredb: the index on "v" of "c" does not agree with its documents, ' +
+  "which kv, transact(), the CLI, an older version or a new column can cause; createIndex(";
 const STALE_PLAIN = `${STALE}"v") builds it again`;
 const STALE_UNIQUE = `${STALE}"v", { unique: true }) builds it again`;
 

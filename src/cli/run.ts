@@ -259,7 +259,7 @@ function exportKeys({ path, args, io }: Ctx): number {
   // humans read and diff. The write TRUNCATES an existing file, like a shell
   // redirect; this is the only thing export writes.
   writeFileSync(file, `${JSON.stringify(Object.fromEntries(pairs), null, 2)}\n`);
-  io.out(`export ${pairs.length} keys`);
+  io.err(`export ${pairs.length} keys`); // stdout may be where the dump goes: /dev/stdout
   return 0;
 }
 
