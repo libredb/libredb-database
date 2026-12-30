@@ -242,8 +242,9 @@ db.close();
 - **Everything else is refused** and changes nothing: dropping or renaming a column, another type, a column
   that is nullable no longer. For such a change copy the rows into a table with another name. Nothing
   removes a table. While you are still trying things out, delete the file.
-- **There is no way back.** A program that still has the old schema cannot open the table any more, and nor
-  can version 0.3.1. Bring all programs that use the file up to date together.
+- **There is no way back.** A program that still has the old schema cannot open the table any more. Version
+  0.3.1 does not know a nullable column: it refuses the table, or every insert into it. Bring all programs that
+  use the file up to date together.
 - **`{ evolve: true }` may stay in the code.** With the schema that is in the file it does nothing.
 - **A handle from before throws** at every operation. Call `table()` again with the current schema.
 - **The indexes stay**, and are compared with the rows once more. A new column can take the name of an indexed

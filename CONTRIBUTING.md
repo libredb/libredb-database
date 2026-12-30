@@ -79,8 +79,8 @@ the OPFS adapter: [`docs/BROWSER.md`](./docs/BROWSER.md#9-what-is-tested-in-real
   changelog and version bump at release time. Semver policy for the bump: runtime behavior changes
   and new runtime capabilities are **minor**; documentation, tooling, and **type-only additions**
   (new exported types, widened annotations — anything with no runtime effect) are **patch**;
-  anything that breaks an existing consumer is **major** (and, pre-1.0, lands with loud changelog
-  warnings, as the 0.2.0 on-disk format change did).
+  anything that breaks an existing consumer is **major** from 1.0.0 on, and until then **minor** with
+  loud changelog warnings, as the 0.2.0 on-disk format change was.
 - The CI gate mirrors `bun run gate` and runs on every PR, including forks.
 
 ## Reporting bugs and proposing features

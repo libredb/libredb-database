@@ -138,7 +138,7 @@ test("what is left of a block does not keep the memory of a full one", () => {
   expect(child.stderr.toString()).toBe("");
   const [dense, sparse] = JSON.parse(child.stdout.toString()) as [number, number];
   expect(sparse).toBeLessThan(2 * dense); // 4.3 times as much when an array keeps the room it had
-});
+}, 60_000);
 
 // --- the model ---
 

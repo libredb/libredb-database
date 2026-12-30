@@ -308,9 +308,10 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 - **The whole store lives in memory** in sorted blocks; the file on disk is the append-only log
   that rebuilds it on open. The practical ceiling is data that comfortably fits in RAM — the test/dev
   beachhead, not a server working set. Count the data plus 750 to 1,500 bytes for each record under
-  Node, and 250 to 650 under Bun (from 100,000 records on). The file is read a piece at a time, so its
-  length costs time and not memory; only a single transaction is read whole, however long it is. The table
-  below has the times. Nothing else runs in the process while a file is opened or compacted.
+  Node, and 240 to 650 under Bun (from 100,000 records on). While it opens a file, Bun takes up to half
+  as much again. The file is read a piece at a time, so its length costs time and not memory; only a
+  single transaction is read whole, however long it is. The table below has the times. Nothing else runs
+  in the process while a file is opened or compacted.
 - **Each `transact()` that writes to a file waits for the disk** (one fsync), so a loop with one commit
   for each row will look hung on large seeds: 10,000 rows took 28 seconds here under Node 24, nearly
   all of it fsync, and 0.04 in a single transaction. **Wrap bulk loads in one `transact()`** (or use
@@ -339,7 +340,7 @@ Honesty about scale (comprehension is the budget in v1, not throughput):
 What a file of a given size costs, under Node 24 / Bun 1.5 (LibreDB 0.4.0, one run each, on a laptop with an
 NVMe disk, keys of 15 bytes):
 
-| Records | Value | File | Open, keys written in order | Open, in random order | Memory held | `compact()` |
+| Records | Value | File after `compact()` | Open, keys written in order | Open, in random order | Memory held | `compact()` |
 | --- | --- | --- | --- | --- | --- | --- |
 | 10,000 | 100 B | 1 MB | 0.03 / 0.02 s | 0.03 / 0.03 s | 20 / 15 MB | 0.04 / 0.03 s |
 | 100,000 | 100 B | 14 MB | 0.22 / 0.14 s | 0.34 / 0.24 s | 136 / 48 MB | 0.33 / 0.23 s |
@@ -350,6 +351,9 @@ NVMe disk, keys of 15 bytes):
 
 At every size, reading one key took 0.05 ms or less and a commit of one key 2.4 to 2.9 ms, nearly all of it the
 disk (medians of 300). After `compact()` a file opens as if its keys had been written in order.
+
+The files that were opened had 10,000 records in each transaction, which makes those with values of 100 B 9%
+smaller. Memory and `compact()` are from the files in order; in random order `compact()` took up to 30% longer.
 
 ## Documentation
 
