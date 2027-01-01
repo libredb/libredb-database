@@ -89,7 +89,7 @@
     "knip": "^6.59.0",
     "playwright": "1.66.1",
     "publint": "^0.3.25",
-    "secretlint": "15.4.0",
+    "secretlint": "15.5.0",
     "size-limit": "^14.3.0",
     "typescript": "^7.1.2"
   }
